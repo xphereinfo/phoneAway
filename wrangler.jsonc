@@ -51,7 +51,7 @@
   ],
   "vars": {
     "ENVIRONMENT": "development",
-    "CONFIG_VERSION": "v0.1-phase1",
+    "CONFIG_VERSION": "v0.1-phase2",
     "STT_MODEL": "@cf/deepgram/flux",
     "TTS_MODEL": "@cf/deepgram/aura-2-en",
     "TTS_VOICE": "asteria",

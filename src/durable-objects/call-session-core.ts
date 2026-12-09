@@ -58,7 +58,7 @@ const SEVERE_ALLERGY_REGEX =
   /\b(anaphylactic|anaphylaxis|epipen|epi-pen|severe\s+\w*\s*allerg|life[- ]threatening|deadly\s+\w*\s*allerg|guarantee\s+(it'?s|it is)\s+(completely\s+)?(nut|peanut|gluten|shellfish|dairy|allergen)[- ]free)\b/i;
 
 const AFFIRMATIVE_FAST_PATH_REGEX =
-  /^(yes|yeah|yep|yup|correct|that'?s right|sounds good|sounds right|looks good|go ahead|confirm|yes please)[.!?\s]*$/i;
+  /^(?:(?:yes|yeah|yep|yup)(?:[,\s]+(?:please|sounds good|sounds right|that'?s right|looks good|go ahead|confirm(?:\s+it)?))?|correct|that'?s right|sounds good|sounds right|looks good|go ahead|confirm(?:\s+it)?)[.!?\s]*$/i;
 
 const ABUSE_REGEX =
   /\b(fuck you|f\*\*\* you|go to hell|stupid bot|shut the fuck up|idiot bitch)\b/i;

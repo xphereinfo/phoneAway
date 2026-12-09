@@ -527,7 +527,7 @@ export class D1KvCallStore implements CallStore {
     const itemRows = (
       await this.db
         .prepare(
-          `SELECT * FROM order_item WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+          `SELECT * FROM order_item WHERE order_id = ? AND restaurant_id = ? ORDER BY rowid ASC`
         )
         .bind(orderId, restaurantId)
         .all<Record<string, unknown>>()
@@ -536,7 +536,7 @@ export class D1KvCallStore implements CallStore {
     const modRows = (
       await this.db
         .prepare(
-          `SELECT * FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+          `SELECT * FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ? ORDER BY rowid ASC`
         )
         .bind(orderId, restaurantId)
         .all<Record<string, unknown>>()

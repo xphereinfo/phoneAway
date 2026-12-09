@@ -507,13 +507,13 @@ export class SqliteCallStore implements CallStore {
 
     const itemRows = this.db
       .prepare(
-        `SELECT * FROM order_item WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+        `SELECT * FROM order_item WHERE order_id = ? AND restaurant_id = ? ORDER BY rowid ASC`
       )
       .all(orderId, restaurantId) as Array<Record<string, unknown>>;
 
     const modRows = this.db
       .prepare(
-        `SELECT * FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+        `SELECT * FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ? ORDER BY rowid ASC`
       )
       .all(orderId, restaurantId) as Array<Record<string, unknown>>;
 
