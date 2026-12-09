@@ -1,0 +1,176 @@
+import type { WorkersAiRunner } from "./flux-stt.js";
+import type {
+  LlmAdapter,
+  LlmMessage,
+  LlmRespondOptions,
+  LlmResponse,
+  LlmToolCall,
+  LlmToolDefinition,
+} from "./llm.js";
+
+export class WorkersAiQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkersAiQuotaError";
+  }
+}
+
+export class LlmTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`LLM request exceeded ${timeoutMs} ms timeout`);
+    this.name = "LlmTimeoutError";
+  }
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return msg.includes("quota") || msg.includes("neuron") || msg.includes("429") || msg.includes("rate limit");
+}
+
+function approximateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+/**
+ * Config-driven Cloudflare Workers AI LLM adapter (Section 6.1, PA-004).
+ * No model is locked in here — `options.model` is supplied from runtime configuration
+ * once the Week 1 benchmark selects the winning model.
+ */
+export class WorkersAiLlmAdapter implements LlmAdapter {
+  readonly name = "workers-ai-llm";
+
+  constructor(private readonly ai: WorkersAiRunner) {}
+
+  async respond(
+    messages: LlmMessage[],
+    tools: LlmToolDefinition[],
+    options: LlmRespondOptions
+  ): Promise<LlmResponse> {
+    if (!options.model || options.model === "benchmark-pending") {
+      throw new Error(
+        "LLM model is not configured yet (LLM_MODEL=benchmark-pending). Run the Week 1 model benchmark and set LLM_MODEL in config."
+      );
+    }
+
+    const startedAt = Date.now();
+    const timeoutMs = options.timeoutMs ?? 1500;
+
+    const input: Record<string, unknown> = {
+      messages: messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+      })),
+      temperature: options.temperature ?? 0.3,
+      max_tokens: options.maxTokens ?? 180,
+    };
+
+    if (tools.length > 0) {
+      input["tools"] = tools.map((t) => ({
+        type: "function",
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }));
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(new LlmTimeoutError(timeoutMs)), timeoutMs);
+    });
+
+    try {
+      const raw = (await Promise.race([
+        this.ai.run(options.model, input),
+        timeoutPromise,
+      ])) as Record<string, unknown>;
+
+      if (options.signal?.aborted) {
+        throw new DOMException("LLM call aborted", "AbortError");
+      }
+
+      const ttftMs = Math.max(0, Date.now() - startedAt);
+
+      // Handle both Cloudflare native `{ response, tool_calls, usage }` and OpenAI-style `{ choices }`
+      let text = "";
+      const toolCalls: LlmToolCall[] = [];
+
+      if (typeof raw["response"] === "string") {
+        text = raw["response"].trim();
+      } else if (Array.isArray(raw["choices"]) && raw["choices"].length > 0) {
+        const firstChoice = raw["choices"][0] as Record<string, unknown>;
+        const msgObj = (firstChoice["message"] ?? {}) as Record<string, unknown>;
+        if (typeof msgObj["content"] === "string") {
+          text = msgObj["content"].trim();
+        }
+        if (Array.isArray(msgObj["tool_calls"])) {
+          for (const tc of msgObj["tool_calls"] as Array<Record<string, unknown>>) {
+            const fn = (tc["function"] ?? tc) as Record<string, unknown>;
+            const rawArgs = fn["arguments"];
+            let parsedArgs: Record<string, unknown> = {};
+            if (typeof rawArgs === "string") {
+              try {
+                parsedArgs = JSON.parse(rawArgs) as Record<string, unknown>;
+              } catch {
+                parsedArgs = {};
+              }
+            } else if (rawArgs && typeof rawArgs === "object") {
+              parsedArgs = rawArgs as Record<string, unknown>;
+            }
+            toolCalls.push({
+              id: String(tc["id"] ?? crypto.randomUUID()),
+              name: String(fn["name"] ?? ""),
+              arguments: parsedArgs,
+            });
+          }
+        }
+      }
+
+      if (Array.isArray(raw["tool_calls"])) {
+        for (const tc of raw["tool_calls"] as Array<Record<string, unknown>>) {
+          toolCalls.push({
+            id: String(tc["id"] ?? crypto.randomUUID()),
+            name: String(tc["name"] ?? ""),
+            arguments:
+              tc["arguments"] && typeof tc["arguments"] === "object"
+                ? (tc["arguments"] as Record<string, unknown>)
+                : {},
+          });
+        }
+      }
+
+      const usageRaw = (raw["usage"] ?? {}) as Record<string, unknown>;
+      const promptText = messages.map((m) => m.content).join("\n");
+      const inputTokens =
+        typeof usageRaw["prompt_tokens"] === "number"
+          ? usageRaw["prompt_tokens"]
+          : approximateTokens(promptText);
+      const outputTokens =
+        typeof usageRaw["completion_tokens"] === "number"
+          ? usageRaw["completion_tokens"]
+          : approximateTokens(text);
+
+      return {
+        text,
+        toolCalls,
+        model: options.model,
+        usage: {
+          inputTokens,
+          outputTokens,
+          ttftMs,
+        },
+      };
+    } catch (err) {
+      if (isQuotaError(err)) {
+        throw new WorkersAiQuotaError(err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  }
+}
