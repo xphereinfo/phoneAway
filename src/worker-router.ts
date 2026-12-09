@@ -1,0 +1,260 @@
+import type { TelephonyAdapter } from "./adapters/telephony.js";
+import { CACHED_LINES } from "./menu/spoken-format.js";
+import {
+  computeRetentionUntil,
+  hashPhoneNumber,
+  maskPhoneNumber,
+} from "./security/privacy.js";
+import { mintStreamToken, verifyStreamToken } from "./security/stream-token.js";
+import type { CallStore } from "./storage/call-store.js";
+import { logStructured } from "./telemetry/metrics.js";
+import type { RuntimeConfig } from "./types/env.js";
+
+export interface WorkerRouterDeps {
+  telephony: TelephonyAdapter;
+  store: CallStore;
+  config: RuntimeConfig;
+  twilioAuthToken?: string;
+  streamTokenSecret: string;
+  callerHashSalt: string;
+  /** Route WebSocket upgrade to the per-call CallSession Durable Object. */
+  forwardToCallSession: (callSid: string, request: Request) => Promise<Response>;
+  nowMs?: () => number;
+}
+
+/**
+ * Stateless Edge Worker request router (Section 6.1, Steps 1–4 & Step 12–13):
+ * - GET  /health
+ * - POST /webhooks/twilio/voice   (verify signature, map `To` -> restaurant, budget guard, mint 60s token, return TwiML)
+ * - GET  /call/:callSid           (verify stream token & CallSid binding, forward WebSocket upgrade to CallSession DO)
+ * - POST /webhooks/twilio/action  (return <Dial> on transfer or <Hangup/>)
+ * - POST /webhooks/twilio/status  (deduplicated call status callback)
+ */
+export async function handleWorkerFetch(
+  request: Request,
+  deps: WorkerRouterDeps
+): Promise<Response> {
+  const url = new URL(request.url);
+  const nowMs = deps.nowMs ?? (() => Date.now());
+
+  if (request.method === "GET" && url.pathname === "/health") {
+    return Response.json({
+      service: "phoneAway",
+      status: "ok",
+      environment: deps.config.environment,
+      configVersion: deps.config.configVersion,
+      sttModel: deps.config.sttModel,
+      ttsModel: deps.config.ttsModel,
+      llmModel: deps.config.llmModel,
+    });
+  }
+
+  // Step 1–4: Inbound Twilio voice webhook
+  if (request.method === "POST" && url.pathname === "/webhooks/twilio/voice") {
+    const inbound = await deps.telephony.parseInbound(request);
+
+    if (deps.twilioAuthToken) {
+      const validSig = await deps.telephony.verify(
+        request,
+        inbound.rawParams,
+        deps.twilioAuthToken
+      );
+      if (!validSig) {
+        return new Response("Invalid Twilio signature", { status: 403 });
+      }
+    }
+
+    if (!inbound.providerCallId || !inbound.toE164) {
+      return new Response("Missing CallSid or To", { status: 400 });
+    }
+
+    // Step 2: Identify restaurant strictly by `To` (never `ForwardedFrom`, never default restaurant)
+    const lookup = await deps.store.lookupRestaurantByNumber(inbound.toE164);
+    if (!lookup || lookup.restaurant.status === "paused" || lookup.restaurant.status === "offboarded") {
+      return deps.telephony.sayAndHangup(CACHED_LINES.unknownNumber);
+    }
+
+    const { restaurant, phoneNumber } = lookup;
+    const nowDate = new Date(nowMs());
+    const utcDate = nowDate.toISOString().slice(0, 10);
+
+    // Step 3: Guard daily Workers AI neuron budget before admitting a new call (Section 10 & 14.4)
+    const usedToday = await deps.store.getDailyNeurons(restaurant.id, utcDate);
+    if (usedToday >= deps.config.dailyNeuronBudget) {
+      logStructured("warn", "budget.guard_triggered", {
+        restaurantId: restaurant.id,
+        provider_call_id: inbound.providerCallId,
+        neurons_used_today: usedToday,
+        daily_budget: deps.config.dailyNeuronBudget,
+      });
+
+      if (restaurant.transferE164) {
+        return deps.telephony.transfer(restaurant.transferE164, CACHED_LINES.quotaFallback);
+      }
+      return deps.telephony.sayAndHangup(CACHED_LINES.quotaFallbackNoTransfer);
+    }
+
+    // Idempotent call record creation by providerCallId (handles Twilio webhook retry, Section 10)
+    const fromHash = await hashPhoneNumber(inbound.fromE164, restaurant.id, deps.callerHashSalt);
+    const fromMasked = maskPhoneNumber(inbound.fromE164);
+    const forwardedFromMasked = inbound.forwardedFromE164
+      ? maskPhoneNumber(inbound.forwardedFromE164)
+      : null;
+
+    const { call } = await deps.store.upsertCallStart({
+      id: crypto.randomUUID(),
+      restaurantId: restaurant.id,
+      phoneNumberId: phoneNumber.id,
+      provider: inbound.provider,
+      providerCallId: inbound.providerCallId,
+      fromHash,
+      fromMasked,
+      forwardedFromMasked,
+      startedAt: nowDate.toISOString(),
+      answeredAt: nowDate.toISOString(),
+      endedAt: null,
+      durationS: null,
+      outcome: null,
+      transferReason: null,
+      menuSnapshotId: null,
+      sttModel: deps.config.sttModel,
+      llmModel: deps.config.llmModel,
+      ttsModel: deps.config.ttsModel,
+      voice: deps.config.ttsVoice,
+      configVersion: deps.config.configVersion,
+      latencyP50Ms: null,
+      latencyP95Ms: null,
+      bargeIns: 0,
+      falseBargeIns: 0,
+      neuronsUsed: 0,
+      estCostMicrousd: 0,
+      recordingR2Key: null,
+      retentionUntil: computeRetentionUntil(nowDate, deps.config.retentionDays),
+      evalConsent: false,
+      createdAt: nowDate.toISOString(),
+    });
+
+    // Step 4: Mint single-use 60 s token bound to CallSid + restaurantId
+    const token = await mintStreamToken(
+      inbound.providerCallId,
+      restaurant.id,
+      deps.streamTokenSecret,
+      60,
+      nowMs()
+    );
+
+    const wsProtocol = url.protocol === "http:" ? "ws:" : "wss:";
+    const streamUrl = `${wsProtocol}//${url.host}/call/${encodeURIComponent(inbound.providerCallId)}?t=${encodeURIComponent(token)}`;
+    const actionUrl = `${url.origin}/webhooks/twilio/action`;
+
+    logStructured("info", "webhook.voice_answered", {
+      restaurantId: restaurant.id,
+      callId: call.id,
+      provider_call_id: inbound.providerCallId,
+      from_masked: fromMasked,
+    });
+
+    return deps.telephony.answerWithStream(streamUrl, actionUrl, {
+      callId: call.id,
+      restaurantId: restaurant.id,
+    });
+  }
+
+  // WebSocket upgrade route: GET /call/:callSid?t={token}
+  if (request.method === "GET" && url.pathname.startsWith("/call/")) {
+    const callSid = decodeURIComponent(url.pathname.slice("/call/".length));
+    const token = url.searchParams.get("t") ?? "";
+
+    if (!callSid || !token) {
+      return new Response("Missing CallSid or stream token", { status: 401 });
+    }
+
+    const verification = await verifyStreamToken(
+      token,
+      callSid,
+      deps.streamTokenSecret,
+      nowMs()
+    );
+    if (!verification.valid) {
+      return new Response(`Invalid stream token: ${verification.reason}`, { status: 403 });
+    }
+
+    const callRecord = await deps.store.getCallByProviderId(callSid);
+    if (!callRecord || callRecord.restaurantId !== verification.payload.restaurantId) {
+      return new Response("Call record not found", { status: 404 });
+    }
+
+    // Forward upgrade request with authenticated internal routing headers to CallSession DO
+    const headers = new Headers(request.headers);
+    headers.set("X-PhoneAway-Call-Id", callRecord.id);
+    headers.set("X-PhoneAway-Provider-Call-Id", callSid);
+    headers.set("X-PhoneAway-Restaurant-Id", callRecord.restaurantId);
+    headers.set("X-PhoneAway-Token-Nonce", verification.payload.nonce);
+
+    const forwardedReq = new Request(request.url, {
+      method: request.method,
+      headers,
+    });
+
+    return deps.forwardToCallSession(callSid, forwardedReq);
+  }
+
+  // Step 12: Twilio Connect action URL — hangup or transfer via <Dial>
+  if (request.method === "POST" && url.pathname === "/webhooks/twilio/action") {
+    const inbound = await deps.telephony.parseInbound(request);
+    if (deps.twilioAuthToken) {
+      const validSig = await deps.telephony.verify(
+        request,
+        inbound.rawParams,
+        deps.twilioAuthToken
+      );
+      if (!validSig) {
+        return new Response("Invalid Twilio signature", { status: 403 });
+      }
+    }
+
+    const call = inbound.providerCallId
+      ? await deps.store.getCallByProviderId(inbound.providerCallId)
+      : null;
+
+    if (call && call.outcome === "transfer") {
+      const restaurant = await deps.store.getRestaurantById(call.restaurantId);
+      if (restaurant?.transferE164) {
+        return deps.telephony.transfer(restaurant.transferE164);
+      }
+    }
+
+    return deps.telephony.hangup();
+  }
+
+  // Step 13: Twilio status callback (deduplicated)
+  if (request.method === "POST" && url.pathname === "/webhooks/twilio/status") {
+    const inbound = await deps.telephony.parseInbound(request);
+    if (deps.twilioAuthToken) {
+      const validSig = await deps.telephony.verify(
+        request,
+        inbound.rawParams,
+        deps.twilioAuthToken
+      );
+      if (!validSig) {
+        return new Response("Invalid Twilio signature", { status: 403 });
+      }
+    }
+
+    const call = inbound.providerCallId
+      ? await deps.store.getCallByProviderId(inbound.providerCallId)
+      : null;
+
+    if (call) {
+      logStructured("info", "webhook.status_callback", {
+        restaurantId: call.restaurantId,
+        callId: call.id,
+        call_status: inbound.callStatus,
+      });
+    }
+
+    return new Response(null, { status: 204 });
+  }
+
+  return new Response("Not Found", { status: 404 });
+}
