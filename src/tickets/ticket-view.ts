@@ -154,3 +154,42 @@ export function renderTicketListHtml(
 </body>
 </html>`;
 }
+
+/**
+ * Renders the browser login form at `/tickets/login` for reviewer ticket access.
+ */
+export function renderTicketLoginHtml(options: { error?: string; next?: string } = {}): string {
+  const errorBlock = options.error
+    ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>`
+    : "";
+  const nextInput = options.next
+    ? `<input type="hidden" name="next" value="${escapeHtml(options.next)}" />`
+    : "";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>phoneAway Reviewer Login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 380px; margin: 64px auto; padding: 16px; color: #111; }
+    form { border: 1px solid #ccc; border-radius: 6px; padding: 20px; }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    label { display: block; font-size: 13px; margin-bottom: 6px; }
+    input[type="password"] { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 12px; }
+    button { padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .error { color: #b91c1c; font-size: 13px; margin: 0 0 12px; }
+  </style>
+</head>
+<body>
+  <form method="POST" action="/tickets/login">
+    <h1>phoneAway Tickets Login</h1>
+    ${errorBlock}
+    ${nextInput}
+    <label for="token">Admin Token</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" required />
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>`;
+}

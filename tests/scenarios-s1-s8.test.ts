@@ -204,6 +204,7 @@ async function createScenarioCall(opts: {
     );
   };
 
+  const scenarioAdminToken = "scenario-admin-token";
   const routerDeps = {
     telephony: new TwilioTelephonyAdapter(),
     store,
@@ -211,13 +212,15 @@ async function createScenarioCall(opts: {
     twilioAuthToken: "scenario-auth",
     streamTokenSecret: "scenario-stream",
     callerHashSalt: "scenario-salt",
+    adminToken: scenarioAdminToken,
     forwardToCallSession: async () => new Response("ok"),
   };
 
   const fetchTicketHtml = async (orderId: string) => {
     const res = await handleWorkerFetch(
       new Request(
-        `https://phoneaway.example.workers.dev/tickets/${orderId}?restaurantId=${TEST_RESTAURANT.id}`
+        `https://phoneaway.example.workers.dev/tickets/${orderId}?restaurantId=${TEST_RESTAURANT.id}`,
+        { headers: { Authorization: `Bearer ${scenarioAdminToken}` } }
       ),
       routerDeps
     );

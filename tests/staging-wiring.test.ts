@@ -104,8 +104,9 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
     );
     expect(validJwt.allowed).toBe(true);
 
-    // End-to-end router check on /tickets
+    // End-to-end router check on /tickets (both ADMIN_TOKEN and optional Cloudflare Access)
     const store = await SqliteCallStore.create();
+    const adminToken = "staging-cf-access-test-token";
     const routerDeps = {
       telephony: new TwilioTelephonyAdapter(),
       store,
@@ -115,6 +116,7 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
       }),
       streamTokenSecret: "test-secret",
       callerHashSalt: "test-salt",
+      adminToken,
       forwardToCallSession: async () => new Response("ok"),
     };
 
@@ -127,6 +129,7 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
     const wrongDomain = await handleWorkerFetch(
       new Request("https://phoneaway-staging.example.workers.dev/tickets?restaurantId=123", {
         headers: {
+          Authorization: `Bearer ${adminToken}`,
           "Cf-Access-Jwt-Assertion": "hdr.payload.sig",
           "Cf-Access-Authenticated-User-Email": "stranger@other.com",
         },

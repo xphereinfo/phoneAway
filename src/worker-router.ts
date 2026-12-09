@@ -11,15 +11,25 @@ import {
   hashPhoneNumber,
   maskPhoneNumber,
 } from "./security/privacy.js";
+import {
+  buildAdminSessionSetCookieHeader,
+  constantTimeEqualStrings,
+  mintAdminSessionCookieValue,
+  sanitizeTicketsRedirect,
+  verifyAdminAuth,
+} from "./security/admin-auth.js";
 import { verifyReviewerAccess } from "./security/reviewer-access.js";
 import {
-  constantTimeEqual,
   mintStreamToken,
   verifyStreamToken,
 } from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
-import { renderOrderTicketHtml, renderTicketListHtml } from "./tickets/ticket-view.js";
+import {
+  renderOrderTicketHtml,
+  renderTicketListHtml,
+  renderTicketLoginHtml,
+} from "./tickets/ticket-view.js";
 import type { RuntimeConfig } from "./types/env.js";
 
 const DEFAULT_TEST_RESTAURANT_ID = "11111111-1111-4111-8111-111111111111";
@@ -279,9 +289,90 @@ export async function handleWorkerFetch(
     return new Response(null, { status: 204 });
   }
 
+  // Browser login form for /tickets (sets HttpOnly, Secure, SameSite=Strict HMAC cookie, 12h expiry)
+  if (url.pathname === "/tickets/login") {
+    if (request.method === "GET") {
+      const next = sanitizeTicketsRedirect(url.searchParams.get("next"));
+      return new Response(renderTicketLoginHtml({ next }), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (request.method === "POST") {
+      let submittedToken = "";
+      let nextPath: string | null = null;
+      const contentType = request.headers.get("Content-Type") ?? "";
+
+      if (contentType.includes("application/json")) {
+        try {
+          const body = (await request.json()) as { token?: unknown; next?: unknown };
+          if (typeof body.token === "string") submittedToken = body.token;
+          if (typeof body.next === "string") nextPath = body.next;
+        } catch {
+          return new Response(renderTicketLoginHtml({ error: "Invalid request." }), {
+            status: 400,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+      } else {
+        const form = new URLSearchParams(await request.text());
+        submittedToken = form.get("token") ?? "";
+        nextPath = form.get("next");
+      }
+
+      const safeNext = sanitizeTicketsRedirect(nextPath);
+      if (
+        !deps.adminToken ||
+        !submittedToken ||
+        !constantTimeEqualStrings(submittedToken, deps.adminToken)
+      ) {
+        return new Response(
+          renderTicketLoginHtml({ error: "Invalid admin token.", next: safeNext }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
+
+      const cookieValue = await mintAdminSessionCookieValue(deps.adminToken, nowMs());
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: safeNext,
+          "Set-Cookie": buildAdminSessionSetCookieHeader(cookieValue),
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
   // Phase 2 Reviewer Ticket View (PA-008, Section 6.1 & 13: paginated, restaurant-scoped)
-  // Protected behind Cloudflare Access in staging/production (Section 15).
+  // Always protected by ADMIN_TOKEN (Bearer header or signed 12h cookie from /tickets/login).
   if (request.method === "GET" && (url.pathname === "/tickets" || url.pathname.startsWith("/tickets/"))) {
+    const auth = await verifyAdminAuth(request, deps.adminToken, {
+      allowCookie: true,
+      nowMs: nowMs(),
+    });
+    if (!auth.ok) {
+      return new Response("Unauthorized. Sign in at /tickets/login or pass Authorization: Bearer <token>.", {
+        status: 401,
+        headers: {
+          "WWW-Authenticate": 'Bearer realm="phoneAway"',
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     const access = verifyReviewerAccess(request, {
       requireCloudflareAccess: deps.config.requireCloudflareAccess,
       allowedEmailSuffix: deps.config.cfAccessAllowedEmailSuffix,
@@ -306,11 +397,17 @@ export async function handleWorkerFetch(
     const orders = await deps.store.listOrders(restaurantId, limit, offset);
 
     if ((request.headers.get("Accept") ?? "").includes("application/json")) {
-      return Response.json({ restaurantId, limit, offset, orders });
+      return Response.json(
+        { restaurantId, limit, offset, orders },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
     return new Response(renderTicketListHtml(orders, restaurant, { limit, offset }), {
       status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
     });
   }
 
@@ -332,11 +429,14 @@ export async function handleWorkerFetch(
     }
 
     if ((request.headers.get("Accept") ?? "").includes("application/json")) {
-      return Response.json({ order });
+      return Response.json({ order }, { headers: { "Cache-Control": "no-store" } });
     }
     return new Response(renderOrderTicketHtml(order, restaurant), {
       status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
     });
   }
 
@@ -356,8 +456,7 @@ export async function handleWorkerFetch(
       return Response.json({ error: "missing_admin_token" }, { status: 401 });
     }
 
-    const enc = new TextEncoder();
-    if (!constantTimeEqual(enc.encode(providedToken), enc.encode(deps.adminToken))) {
+    if (!constantTimeEqualStrings(providedToken, deps.adminToken)) {
       return Response.json({ error: "invalid_admin_token" }, { status: 403 });
     }
 

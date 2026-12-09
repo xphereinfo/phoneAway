@@ -197,18 +197,22 @@ describe("OrderToolExecutor, idempotent confirm, and reviewer ticket view (Phase
     expect(orderCount).toBe(1);
 
     // Reviewer ticket view routes (HTML + JSON + pagination + tenant isolation)
+    const testAdminToken = "test-admin-token-for-tickets";
+    const authHeaders = { Authorization: `Bearer ${testAdminToken}` };
     const routerDeps = {
       telephony: new TwilioTelephonyAdapter(),
       store,
       config: parseRuntimeConfig({}),
       streamTokenSecret: "test-secret",
       callerHashSalt: "test-salt",
+      adminToken: testAdminToken,
       forwardToCallSession: async () => new Response("ok"),
     };
 
     const htmlRes = await handleWorkerFetch(
       new Request(
-        `https://phoneaway.example.workers.dev/tickets/${confirmedOrder.id}?restaurantId=${TEST_RESTAURANT.id}`
+        `https://phoneaway.example.workers.dev/tickets/${confirmedOrder.id}?restaurantId=${TEST_RESTAURANT.id}`,
+        { headers: authHeaders }
       ),
       routerDeps
     );
@@ -223,7 +227,7 @@ describe("OrderToolExecutor, idempotent confirm, and reviewer ticket view (Phase
     const listRes = await handleWorkerFetch(
       new Request(
         `https://phoneaway.example.workers.dev/tickets?restaurantId=${TEST_RESTAURANT.id}&limit=10&offset=0`,
-        { headers: { Accept: "application/json" } }
+        { headers: { ...authHeaders, Accept: "application/json" } }
       ),
       routerDeps
     );
@@ -234,7 +238,8 @@ describe("OrderToolExecutor, idempotent confirm, and reviewer ticket view (Phase
     // Cross-tenant isolation: querying with wrong restaurantId returns 404
     const wrongTenant = await handleWorkerFetch(
       new Request(
-        `https://phoneaway.example.workers.dev/tickets/${confirmedOrder.id}?restaurantId=99999999-9999-4999-8999-999999999999`
+        `https://phoneaway.example.workers.dev/tickets/${confirmedOrder.id}?restaurantId=99999999-9999-4999-8999-999999999999`,
+        { headers: authHeaders }
       ),
       routerDeps
     );
