@@ -8,7 +8,7 @@ Billing rule: **free Cloudflare allowance only** during development (D1, PA-009)
 - **Worker:** `phoneaway-staging`
 - **D1 (`DB`):** `phoneaway-staging-db` (`09c113f1-d6d2-47aa-870b-3d0f98a2038d`)
 - **KV (`KV`):** `phoneaway-staging` (`2cd2e54a293747bcada6d6bfd2a1381c`)
-- **R2:** Not enabled on this account yet (`r2_buckets` omitted from `wrangler.jsonc`). Call audio recording stays off while transcripts, orders, tickets, greeting caching (via KV), and telemetry work normally.
+- **R2:** Not enabled on this account yet (`r2_buckets` omitted from `wrangler.jsonc`). With no R2 binding, TTS audio caching is skipped (no cache) and call audio recording stays off while transcripts, orders, tickets, and telemetry work normally.
 - **LLM:** `LLM_MODEL` stays `"benchmark-pending"` until Step 6 measures the candidate models.
 
 ---
@@ -77,7 +77,7 @@ npx wrangler secret put TWILIO_AUTH_TOKEN
 Notes:
 - `STREAM_TOKEN_SECRET`: signs single-use 60 s Media Stream tokens.
 - `CALLER_HASH_SALT`: salts per-restaurant SHA-256 caller phone hashes.
-- `ADMIN_TOKEN`: protects `POST /admin/benchmark/llm` via the `X-Admin-Token` header (never logged).
+- `ADMIN_TOKEN`: protects `/tickets`, `/tickets/:orderId`, and `POST /admin/benchmark` via `Authorization: Bearer <token>` (constant-time compare, `401` otherwise, never logged). For browser review of `/tickets`, sign in at `/tickets/login` to receive a 12-hour `HttpOnly`, `Secure`, `SameSite=Strict` HMAC-signed cookie.
 - `TWILIO_AUTH_TOKEN`: verifies `X-Twilio-Signature` on Twilio webhooks. Set once Mahmudul upgrades Twilio (D2); if not yet available, you may omit it until Twilio is connected (note `/webhooks/twilio/voice` will skip signature validation only when `TWILIO_AUTH_TOKEN` is unset, and rejects unknown numbers with `<Hangup/>`).
 
 ---
@@ -106,25 +106,25 @@ Confirm `GET /health` returns:
 
 ## Step 6 — Run the Week 1 LLM Benchmark on Staging
 
-Trigger the protected admin benchmark route against the candidate Workers AI models from Section 14.2 (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `@cf/openai/gpt-oss-20b`, `@cf/qwen/qwen3-30b-a3b-fp8`). The daily neuron budget guard (`DAILY_NEURON_BUDGET=8000`) stays active and records benchmark usage in `usage_daily`.
+Trigger `POST /admin/benchmark` through the Worker's own `AI` binding (no external AI token needed). Defaults to `@cf/meta/llama-3.3-70b-instruct-fp8-fast` and `@cf/openai/gpt-oss-20b`. The daily neuron budget guard (`DAILY_NEURON_BUDGET=8000`) stays active, refuses with `429` when over budget, and records benchmark usage in `usage_daily`.
 
 ```bash
-curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark/llm" \
+curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark" \
   -H "Content-Type: application/json" \
-  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{}' | jq .
 ```
 
-You can also benchmark a subset of models to conserve free daily neurons:
+You can also pass a custom `models` list in the request body:
 
 ```bash
-curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark/llm" \
+curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark" \
   -H "Content-Type: application/json" \
-  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"models":["@cf/meta/llama-3.3-70b-instruct-fp8-fast"]}' | jq .
 ```
 
-Review the returned JSON (`qaPassed`, `avgLatencyMs`, `p50LatencyMs`, `p95LatencyMs`, `estimatedNeurons`, `toolCallCheck`), record the benchmark results in `docs/`, and then set the winning `LLM_MODEL` in `wrangler.jsonc`.
+Review the returned JSON per model (`correctAnswers`, `totalQuestions`, `toolCallPass`, `ttftMs`, `totalTimeMs`, `tokens`, `estimatedNeurons`), record the benchmark results in `docs/`, and then set the winning `LLM_MODEL` in `wrangler.jsonc`.
 
 ---
 
@@ -135,5 +135,5 @@ Review the returned JSON (`qaPassed`, `avgLatencyMs`, `p50LatencyMs`, `p95Latenc
   npm run seed:staging -- --twilio-number "+1XXXXXXXXXX" --transfer-e164 "+1YYYYYYYYYY"
   ```
   and set the Twilio Voice Webhook to `https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/webhooks/twilio/voice`.
-- **Enable R2 call audio recording later:** Once R2 is enabled on the XphereInfo Cloudflare account, create bucket `phoneaway-staging-media`, add `"r2_buckets": [{ "binding": "R2", "bucket_name": "phoneaway-staging-media" }]` back into `wrangler.jsonc`, and redeploy. Recording activates automatically (`recordingEnabled: true` on `/health`).
-- **Protect `/tickets` behind Cloudflare Access (Section 15):** Create an Access policy for `/tickets*` and flip `"REQUIRE_CLOUDFLARE_ACCESS": "true"` in `wrangler.jsonc`.
+- **Enable R2 call audio recording & TTS cache later:** Once R2 is enabled on the XphereInfo Cloudflare account, create bucket `phoneaway-staging-media`, add `"r2_buckets": [{ "binding": "R2", "bucket_name": "phoneaway-staging-media" }]` back into `wrangler.jsonc`, and redeploy. Recording and R2 TTS audio caching activate automatically (`recordingEnabled: true` on `/health`).
+- **Optional additional Cloudflare Access layer on `/tickets` (Section 15):** Create an Access policy for `/tickets*` and flip `"REQUIRE_CLOUDFLARE_ACCESS": "true"` in `wrangler.jsonc` (in addition to `ADMIN_TOKEN`).

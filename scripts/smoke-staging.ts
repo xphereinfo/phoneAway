@@ -50,12 +50,19 @@ async function main(): Promise<void> {
     throw new Error(`Unexpected /webhooks/twilio/voice status ${voiceRes.status}`);
   }
 
-  // 3. Tickets route check
+  // 3. Tickets route auth check (must never be readable without auth)
   const ticketsRes = await fetch(`${baseUrl}/tickets`);
-  if (ticketsRes.status !== 400 && ticketsRes.status !== 401) {
-    throw new Error(`Unexpected /tickets status ${ticketsRes.status} (expected 400 or 401)`);
+  if (ticketsRes.status !== 401) {
+    throw new Error(`Unexpected unauthenticated /tickets status ${ticketsRes.status} (expected 401)`);
   }
-  console.log(`PASS /tickets returned expected status ${ticketsRes.status}.`);
+  console.log("PASS /tickets rejected unauthenticated request with 401.");
+
+  // 4. Admin benchmark route auth check
+  const benchRes = await fetch(`${baseUrl}/admin/benchmark`, { method: "POST" });
+  if (benchRes.status !== 401) {
+    throw new Error(`Unexpected unauthenticated /admin/benchmark status ${benchRes.status} (expected 401)`);
+  }
+  console.log("PASS POST /admin/benchmark rejected unauthenticated request with 401.");
   console.log("Staging smoke test PASSED.");
 }
 
