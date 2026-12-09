@@ -8,6 +8,7 @@ import {
 import { mintStreamToken, verifyStreamToken } from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
+import { renderOrderTicketHtml, renderTicketListHtml } from "./tickets/ticket-view.js";
 import type { RuntimeConfig } from "./types/env.js";
 
 export interface WorkerRouterDeps {
@@ -254,6 +255,57 @@ export async function handleWorkerFetch(
     }
 
     return new Response(null, { status: 204 });
+  }
+
+  // Phase 2 Reviewer Ticket View (PA-008, Section 6.1 & 13: paginated, restaurant-scoped)
+  // In staging/production, protect `/tickets*` behind Cloudflare Access (Section 15).
+  if (request.method === "GET" && url.pathname === "/tickets") {
+    const restaurantId = url.searchParams.get("restaurantId") ?? "";
+    if (!restaurantId) {
+      return new Response("restaurantId query parameter is required", { status: 400 });
+    }
+    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    if (!restaurant) {
+      return new Response("Restaurant not found", { status: 404 });
+    }
+
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? "20") || 20));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") ?? "0") || 0);
+    const orders = await deps.store.listOrders(restaurantId, limit, offset);
+
+    if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+      return Response.json({ restaurantId, limit, offset, orders });
+    }
+    return new Response(renderTicketListHtml(orders, restaurant, { limit, offset }), {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
+
+  if (request.method === "GET" && url.pathname.startsWith("/tickets/")) {
+    const orderId = decodeURIComponent(url.pathname.slice("/tickets/".length));
+    const restaurantId = url.searchParams.get("restaurantId") ?? "";
+    if (!orderId || !restaurantId) {
+      return new Response("orderId and restaurantId are required", { status: 400 });
+    }
+
+    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    if (!restaurant) {
+      return new Response("Restaurant not found", { status: 404 });
+    }
+
+    const order = await deps.store.getOrderById(orderId, restaurantId);
+    if (!order) {
+      return new Response("Order not found", { status: 404 });
+    }
+
+    if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+      return Response.json({ order });
+    }
+    return new Response(renderOrderTicketHtml(order, restaurant), {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
   }
 
   return new Response("Not Found", { status: 404 });

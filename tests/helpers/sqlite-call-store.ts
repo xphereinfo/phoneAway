@@ -10,6 +10,9 @@ import type {
   CallOutcome,
   CallRecord,
   CallTurnRecord,
+  CartItem,
+  CartItemModifier,
+  ConfirmedOrder,
   PhoneNumberMapping,
   Restaurant,
   WeeklyHours,
@@ -371,6 +374,220 @@ export class SqliteCallStore implements CallStore {
 
   async putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void> {
     this.greetingCache.set(cacheKey, mulawAudio);
+  }
+
+  async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(order_number), 0) AS max_num
+         FROM "order"
+         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?`
+      )
+      .get(restaurantId, utcDate) as { max_num: number } | undefined;
+    return (row?.max_num ?? 0) + 1;
+  }
+
+  async saveOrderIdempotent(
+    order: ConfirmedOrder
+  ): Promise<{ order: ConfirmedOrder; created: boolean }> {
+    const existing = this.db
+      .prepare(`SELECT id FROM "order" WHERE idempotency_key = ? AND restaurant_id = ? LIMIT 1`)
+      .get(order.idempotencyKey, order.restaurantId) as { id: string } | undefined;
+
+    if (existing) {
+      const full = await this.getOrderById(existing.id, order.restaurantId);
+      if (full) return { order: full, created: false };
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO "order" (
+           id, restaurant_id, call_id, order_number, status, idempotency_key,
+           customer_first_name, callback_hash, pickup_at, is_scheduled,
+           subtotal_cents, tax_cents, total_cents, payment, menu_snapshot_id,
+           readback_confirmed_at, external_ref, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        order.id,
+        order.restaurantId,
+        order.callId,
+        order.orderNumber,
+        order.status,
+        order.idempotencyKey,
+        order.customerFirstName,
+        order.callbackHash,
+        order.pickupAt,
+        order.isScheduled ? 1 : 0,
+        order.subtotalCents,
+        order.taxCents,
+        order.totalCents,
+        order.payment,
+        order.menuSnapshotId,
+        order.readbackConfirmedAt || null,
+        order.externalRef,
+        order.createdAt
+      );
+
+    for (const item of order.items) {
+      const orderItemId = crypto.randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO order_item (
+             id, order_id, restaurant_id, item_ref, name_copy, size_copy,
+             qty, unit_price_cents, note, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          orderItemId,
+          order.id,
+          order.restaurantId,
+          item.itemRef,
+          item.nameCopy,
+          item.sizeCopy,
+          item.qty,
+          item.unitPriceCents,
+          item.note,
+          order.createdAt
+        );
+
+      for (const mod of item.modifiers) {
+        this.db
+          .prepare(
+            `INSERT INTO order_item_modifier (
+               id, order_item_id, order_id, restaurant_id, modifier_ref,
+               name_copy, price_cents, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            crypto.randomUUID(),
+            orderItemId,
+            order.id,
+            order.restaurantId,
+            mod.modifierOptionId,
+            mod.nameCopy,
+            mod.priceCents,
+            order.createdAt
+          );
+      }
+    }
+
+    return { order, created: true };
+  }
+
+  async markOrderSubmitted(
+    orderId: string,
+    restaurantId: string,
+    externalRef: string,
+    submittedAt: string
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `UPDATE "order" SET status = 'submitted', external_ref = ?
+         WHERE id = ? AND restaurant_id = ?`
+      )
+      .run(externalRef, orderId, restaurantId);
+
+    this.db
+      .prepare(
+        `INSERT INTO audit_log (id, restaurant_id, who, what, detail, occurred_at)
+         VALUES (?, ?, 'order_sink', 'order.submitted', ?, ?)`
+      )
+      .run(
+        crypto.randomUUID(),
+        restaurantId,
+        JSON.stringify({ orderId, externalRef }),
+        submittedAt
+      );
+  }
+
+  private hydrateOrder(row: Record<string, unknown>): ConfirmedOrder {
+    const orderId = String(row["id"]);
+    const restaurantId = String(row["restaurant_id"]);
+
+    const itemRows = this.db
+      .prepare(
+        `SELECT * FROM order_item WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+      )
+      .all(orderId, restaurantId) as Array<Record<string, unknown>>;
+
+    const modRows = this.db
+      .prepare(
+        `SELECT * FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ? ORDER BY created_at, id`
+      )
+      .all(orderId, restaurantId) as Array<Record<string, unknown>>;
+
+    const modsByItemId = new Map<string, CartItemModifier[]>();
+    for (const m of modRows) {
+      const oiId = String(m["order_item_id"]);
+      const list = modsByItemId.get(oiId) ?? [];
+      list.push({
+        modifierGroupId: "",
+        modifierOptionId: String(m["modifier_ref"]),
+        nameCopy: String(m["name_copy"]),
+        priceCents: Number(m["price_cents"]),
+      });
+      modsByItemId.set(oiId, list);
+    }
+
+    const items: CartItem[] = itemRows.map((it) => ({
+      lineId: String(it["id"]),
+      itemRef: String(it["item_ref"]),
+      nameCopy: String(it["name_copy"]),
+      sizeId: null,
+      sizeCopy: (it["size_copy"] as string | null) ?? null,
+      qty: Number(it["qty"]),
+      unitPriceCents: Number(it["unit_price_cents"]),
+      modifiers: modsByItemId.get(String(it["id"])) ?? [],
+      note: (it["note"] as string | null) ?? null,
+    }));
+
+    return {
+      id: orderId,
+      restaurantId,
+      callId: String(row["call_id"]),
+      orderNumber: Number(row["order_number"]),
+      status: row["status"] as ConfirmedOrder["status"],
+      idempotencyKey: String(row["idempotency_key"]),
+      customerFirstName: String(row["customer_first_name"] ?? ""),
+      callbackHash: (row["callback_hash"] as string | null) ?? null,
+      pickupAt: String(row["pickup_at"] ?? ""),
+      isScheduled: Number(row["is_scheduled"]) === 1,
+      subtotalCents: Number(row["subtotal_cents"]),
+      taxCents: Number(row["tax_cents"]),
+      totalCents: Number(row["total_cents"]),
+      payment: "pay_at_pickup",
+      menuSnapshotId: String(row["menu_snapshot_id"]),
+      readbackConfirmedAt: String(row["readback_confirmed_at"] ?? ""),
+      externalRef: (row["external_ref"] as string | null) ?? null,
+      items,
+      createdAt: String(row["created_at"]),
+    };
+  }
+
+  async getOrderById(orderId: string, restaurantId: string): Promise<ConfirmedOrder | null> {
+    const row = this.db
+      .prepare(`SELECT * FROM "order" WHERE id = ? AND restaurant_id = ? LIMIT 1`)
+      .get(orderId, restaurantId) as Record<string, unknown> | undefined;
+    return row ? this.hydrateOrder(row) : null;
+  }
+
+  async listOrders(
+    restaurantId: string,
+    limit: number,
+    offset: number
+  ): Promise<ConfirmedOrder[]> {
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM "order"
+         WHERE restaurant_id = ?
+         ORDER BY created_at DESC, order_number DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(restaurantId, safeLimit, safeOffset) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.hydrateOrder(r));
   }
 
   close(): void {
