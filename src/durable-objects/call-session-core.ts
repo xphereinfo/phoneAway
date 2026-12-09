@@ -89,6 +89,7 @@ export class CallSessionCore {
   private readonly history: LlmMessage[] = [];
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
+  private readonly recordedInboundMulaw: Uint8Array[] = [];
 
   private startedAtMs = 0;
   private lastActivityMs = 0;
@@ -315,6 +316,9 @@ export class CallSessionCore {
    */
   private onInboundMulawAudio(mulawPayload: Uint8Array): void {
     this.metrics.addSttAudioSeconds(mulawDurationSeconds(mulawPayload.byteLength));
+    if (this.deps.store.isRecordingEnabled()) {
+      this.recordedInboundMulaw.push(new Uint8Array(mulawPayload));
+    }
     const pcmBytes = mulawToFluxPcmBytes(mulawPayload, this.deps.config.sttSampleRate);
     this.audioRingBuffer.push(pcmBytes);
     if (this.sttSession) {
@@ -995,12 +999,26 @@ export class CallSessionCore {
     );
     const summary = this.metrics.summarize(durationS);
 
+    let recordingR2Key: string | null = null;
+    if (this.deps.store.isRecordingEnabled() && this.recordedInboundMulaw.length > 0) {
+      const totalLen = this.recordedInboundMulaw.reduce((s, c) => s + c.byteLength, 0);
+      const merged = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const chunk of this.recordedInboundMulaw) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const key = `${this.ctx.restaurant.id}/recordings/${this.ctx.callId}.mulaw`;
+      recordingR2Key = await this.deps.store.saveCallRecording(key, merged);
+    }
+
     await this.deps.store.finalizeCall(this.ctx.callId, this.ctx.restaurant.id, utcDate, {
       endedAt,
       durationS,
       outcome: this.outcome,
       transferReason: this.transferReason,
       menuSnapshotId: this.activeMenu?.snapshotId ?? null,
+      recordingR2Key,
       retentionUntil,
       metrics: summary,
     });
@@ -1011,6 +1029,8 @@ export class CallSessionCore {
       reason,
       outcome: this.outcome,
       transfer_reason: this.transferReason,
+      recording_enabled: this.deps.store.isRecordingEnabled(),
+      recording_r2_key: recordingR2Key,
       duration_s: durationS,
       latency_p50_ms: summary.latencyP50Ms,
       latency_p95_ms: summary.latencyP95Ms,

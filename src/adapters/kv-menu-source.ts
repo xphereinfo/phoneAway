@@ -2,8 +2,9 @@ import type { ActiveMenuSnapshot, MenuSourceAdapter } from "./menu-source.js";
 import type { MenuSnapshotV1 } from "../types/menu.js";
 
 /**
- * KV + D1/R2 menu snapshot adapter (Section 6.1, 6.3, 11.1).
+ * KV + optional D1/R2 menu snapshot adapter (Section 6.1, 6.3, 11.1).
  * Key convention: `{restaurantId}:menu:active` (every KV key starts with restaurant_id).
+ * When R2 is not bound on the account yet, reads the active `menu.v1` snapshot directly from KV.
  */
 export class KvD1MenuSourceAdapter implements MenuSourceAdapter {
   readonly name = "kv-d1-menu-source";
@@ -11,7 +12,7 @@ export class KvD1MenuSourceAdapter implements MenuSourceAdapter {
   constructor(
     private readonly kv: KVNamespace,
     private readonly db: D1Database,
-    private readonly r2: R2Bucket
+    private readonly r2?: R2Bucket
   ) {}
 
   async activeSnapshot(restaurantId: string): Promise<ActiveMenuSnapshot | null> {
@@ -21,7 +22,11 @@ export class KvD1MenuSourceAdapter implements MenuSourceAdapter {
       return cached as ActiveMenuSnapshot;
     }
 
-    // Fallback: D1 active snapshot index + R2 JSON blob
+    // Fallback to D1 + R2 only when an R2 binding is configured
+    if (!this.r2) {
+      return null;
+    }
+
     const row = await this.db
       .prepare(
         `SELECT id, checksum, r2_key

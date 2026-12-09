@@ -1,9 +1,11 @@
 {
-  // phoneAway Cloudflare Worker configuration (local / staging development only).
+  // phoneAway Cloudflare Worker configuration (staging on existing XphereInfo account).
   // Per approved architecture v0.1 (D1, D3, PA-009, PA-011):
   // - Development stays on the free Cloudflare allowance. Do not enable Workers Paid.
-  // - Uses the existing XphereInfo Cloudflare account when staging resources are provisioned.
+  // - Uses the existing XphereInfo Cloudflare account.
   // - Never deploy to production from main; no production routes or Tap Away bindings here.
+  // - R2 is not enabled on this account yet; omit r2_buckets so call audio recording stays off
+  //   until R2 is enabled and the binding is re-added.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "phoneaway-staging",
   "main": "src/index.ts",
@@ -33,24 +35,18 @@
     {
       "binding": "DB",
       "database_name": "phoneaway-staging-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "09c113f1-d6d2-47aa-870b-3d0f98a2038d",
       "migrations_dir": "migrations"
     }
   ],
   "kv_namespaces": [
     {
       "binding": "KV",
-      "id": "00000000000000000000000000000000"
-    }
-  ],
-  "r2_buckets": [
-    {
-      "binding": "R2",
-      "bucket_name": "phoneaway-staging-media"
+      "id": "2cd2e54a293747bcada6d6bfd2a1381c"
     }
   ],
   "vars": {
-    "ENVIRONMENT": "development",
+    "ENVIRONMENT": "staging",
     "CONFIG_VERSION": "v0.1-phase2",
     "STT_MODEL": "@cf/deepgram/flux",
     "TTS_MODEL": "@cf/deepgram/aura-2-en",

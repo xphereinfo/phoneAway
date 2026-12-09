@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  BenchmarkUsageDelta,
   CallFinalizationUpdate,
   CallStore,
   RestaurantLookupResult,
@@ -312,6 +313,7 @@ export class SqliteCallStore implements CallStore {
         `UPDATE call
          SET ended_at = ?, duration_s = ?, outcome = ?, transfer_reason = ?,
              menu_snapshot_id = COALESCE(?, menu_snapshot_id),
+             recording_r2_key = COALESCE(?, recording_r2_key),
              latency_p50_ms = ?, latency_p95_ms = ?,
              barge_ins = ?, false_barge_ins = ?,
              neurons_used = ?, est_cost_microusd = ?, retention_until = ?
@@ -323,6 +325,7 @@ export class SqliteCallStore implements CallStore {
         update.outcome,
         update.transferReason,
         update.menuSnapshotId,
+        update.recordingR2Key ?? null,
         m.latencyP50Ms,
         m.latencyP95Ms,
         m.bargeIns,
@@ -365,6 +368,53 @@ export class SqliteCallStore implements CallStore {
         callMinutes,
         estCostCents,
         update.endedAt
+      );
+  }
+
+  private recordingEnabled = false;
+  public readonly savedRecordings = new Map<string, Uint8Array>();
+
+  setRecordingEnabled(enabled: boolean): void {
+    this.recordingEnabled = enabled;
+  }
+
+  isRecordingEnabled(): boolean {
+    return this.recordingEnabled;
+  }
+
+  async saveCallRecording(r2Key: string, audioBytes: Uint8Array): Promise<string | null> {
+    if (!this.recordingEnabled) return null;
+    this.savedRecordings.set(r2Key, new Uint8Array(audioBytes));
+    return r2Key;
+  }
+
+  async recordBenchmarkUsage(
+    restaurantId: string,
+    utcDate: string,
+    delta: BenchmarkUsageDelta
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO usage_daily (
+           id, restaurant_id, date, calls, minutes, stt_minutes, tts_chars,
+           llm_in_tokens, llm_out_tokens, neurons, twilio_minutes, est_cost_cents, updated_at
+         ) VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(restaurant_id, date) DO UPDATE SET
+           llm_in_tokens = llm_in_tokens + excluded.llm_in_tokens,
+           llm_out_tokens = llm_out_tokens + excluded.llm_out_tokens,
+           neurons = neurons + excluded.neurons,
+           est_cost_cents = est_cost_cents + excluded.est_cost_cents,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        crypto.randomUUID(),
+        restaurantId,
+        utcDate,
+        delta.inputTokens,
+        delta.outputTokens,
+        delta.neurons,
+        Math.round((delta.neurons * 11) / 10_000),
+        delta.updatedAt
       );
   }
 

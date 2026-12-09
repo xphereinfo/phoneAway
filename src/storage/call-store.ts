@@ -1,3 +1,4 @@
+import { base64ToBytes, bytesToBase64 } from "../audio/mulaw.js";
 import type {
   CallOutcome,
   CallRecord,
@@ -22,8 +23,16 @@ export interface CallFinalizationUpdate {
   outcome: CallOutcome;
   transferReason: string | null;
   menuSnapshotId: string | null;
+  recordingR2Key?: string | null;
   retentionUntil: string;
   metrics: CallMetricsSummary;
+}
+
+export interface BenchmarkUsageDelta {
+  inputTokens: number;
+  outputTokens: number;
+  neurons: number;
+  updatedAt: string;
 }
 
 /**
@@ -34,6 +43,11 @@ export interface CallStore {
   lookupRestaurantByNumber(e164: string): Promise<RestaurantLookupResult | null>;
   getRestaurantById(restaurantId: string): Promise<Restaurant | null>;
   getDailyNeurons(restaurantId: string, utcDate: string): Promise<number>;
+  recordBenchmarkUsage(
+    restaurantId: string,
+    utcDate: string,
+    delta: BenchmarkUsageDelta
+  ): Promise<void>;
   getCallByProviderId(providerCallId: string): Promise<CallRecord | null>;
   upsertCallStart(record: CallRecord): Promise<{ call: CallRecord; created: boolean }>;
   recordCallTurn(turn: CallTurnRecord): Promise<void>;
@@ -43,6 +57,8 @@ export interface CallStore {
     utcDate: string,
     update: CallFinalizationUpdate
   ): Promise<void>;
+  isRecordingEnabled(): boolean;
+  saveCallRecording(r2Key: string, audioBytes: Uint8Array): Promise<string | null>;
   getCachedGreetingAudio(cacheKey: string): Promise<Uint8Array | null>;
   putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void>;
 
@@ -96,13 +112,14 @@ function mapRestaurantRow(row: RestaurantRow): Restaurant {
 }
 
 /**
- * Production/staging Cloudflare D1 + KV + R2 implementation of `CallStore`.
+ * Production/staging Cloudflare D1 + KV + optional R2 implementation of `CallStore`.
+ * When `r2` is omitted, call audio recording is disabled and greeting audio caches in KV.
  */
 export class D1KvCallStore implements CallStore {
   constructor(
     private readonly db: D1Database,
     private readonly kv: KVNamespace,
-    private readonly r2: R2Bucket
+    private readonly r2?: R2Bucket
   ) {}
 
   async lookupRestaurantByNumber(e164: string): Promise<RestaurantLookupResult | null> {
@@ -316,6 +333,7 @@ export class D1KvCallStore implements CallStore {
           `UPDATE call
            SET ended_at = ?, duration_s = ?, outcome = ?, transfer_reason = ?,
                menu_snapshot_id = COALESCE(?, menu_snapshot_id),
+               recording_r2_key = COALESCE(?, recording_r2_key),
                latency_p50_ms = ?, latency_p95_ms = ?,
                barge_ins = ?, false_barge_ins = ?,
                neurons_used = ?, est_cost_microusd = ?, retention_until = ?
@@ -327,6 +345,7 @@ export class D1KvCallStore implements CallStore {
           update.outcome,
           update.transferReason,
           update.menuSnapshotId,
+          update.recordingR2Key ?? null,
           m.latencyP50Ms,
           m.latencyP95Ms,
           m.bargeIns,
@@ -372,16 +391,70 @@ export class D1KvCallStore implements CallStore {
     ]);
   }
 
+  async recordBenchmarkUsage(
+    restaurantId: string,
+    utcDate: string,
+    delta: BenchmarkUsageDelta
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO usage_daily (
+           id, restaurant_id, date, calls, minutes, stt_minutes, tts_chars,
+           llm_in_tokens, llm_out_tokens, neurons, twilio_minutes, est_cost_cents, updated_at
+         ) VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(restaurant_id, date) DO UPDATE SET
+           llm_in_tokens = llm_in_tokens + excluded.llm_in_tokens,
+           llm_out_tokens = llm_out_tokens + excluded.llm_out_tokens,
+           neurons = neurons + excluded.neurons,
+           est_cost_cents = est_cost_cents + excluded.est_cost_cents,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        crypto.randomUUID(),
+        restaurantId,
+        utcDate,
+        delta.inputTokens,
+        delta.outputTokens,
+        delta.neurons,
+        Math.round((delta.neurons * 11) / 10_000),
+        delta.updatedAt
+      )
+      .run();
+  }
+
+  isRecordingEnabled(): boolean {
+    return Boolean(this.r2);
+  }
+
+  async saveCallRecording(r2Key: string, audioBytes: Uint8Array): Promise<string | null> {
+    if (!this.r2) {
+      return null;
+    }
+    await this.r2.put(r2Key, audioBytes, {
+      httpMetadata: { contentType: "audio/wav" },
+    });
+    return r2Key;
+  }
+
   async getCachedGreetingAudio(cacheKey: string): Promise<Uint8Array | null> {
-    const obj = await this.r2.get(cacheKey);
-    if (!obj) return null;
-    return new Uint8Array(await obj.arrayBuffer());
+    if (this.r2) {
+      const obj = await this.r2.get(cacheKey);
+      if (!obj) return null;
+      return new Uint8Array(await obj.arrayBuffer());
+    }
+    // No R2 binding: fall back to KV base64 cache for small pre-rendered greeting audio
+    const b64 = await this.kv.get(cacheKey, "text");
+    return b64 ? base64ToBytes(b64) : null;
   }
 
   async putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void> {
-    await this.r2.put(cacheKey, mulawAudio, {
-      httpMetadata: { contentType: "audio/basic" },
-    });
+    if (this.r2) {
+      await this.r2.put(cacheKey, mulawAudio, {
+        httpMetadata: { contentType: "audio/basic" },
+      });
+      return;
+    }
+    await this.kv.put(cacheKey, bytesToBase64(mulawAudio));
   }
 
   async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {

@@ -15,8 +15,9 @@ export interface Env {
   // KV store: active menu pointer and called-number-to-restaurant cache
   KV: KVNamespace;
 
-  // R2 object store: menu JSON snapshots, stereo call recordings, transcript exports
-  R2: R2Bucket;
+  // R2 object store (optional until enabled on the Cloudflare account):
+  // stereo call recordings & menu archival. When absent, audio recording stays off.
+  R2?: R2Bucket;
 
   // Non-secret runtime configuration (wrangler.jsonc vars)
   ENVIRONMENT: string;
@@ -42,6 +43,7 @@ export interface Env {
   TWILIO_AUTH_TOKEN?: string;
   STREAM_TOKEN_SECRET?: string;
   CALLER_HASH_SALT?: string;
+  ADMIN_TOKEN?: string;
 }
 
 export interface RuntimeConfig {

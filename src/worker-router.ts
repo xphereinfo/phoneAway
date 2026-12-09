@@ -48,6 +48,7 @@ export async function handleWorkerFetch(
       sttModel: deps.config.sttModel,
       ttsModel: deps.config.ttsModel,
       llmModel: deps.config.llmModel,
+      recordingEnabled: deps.store.isRecordingEnabled(),
     });
   }
 
