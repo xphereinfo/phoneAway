@@ -1,0 +1,68 @@
+{
+  // phoneAway Cloudflare Worker configuration (local / staging development only).
+  // Per approved architecture v0.1 (D1, D3, PA-009, PA-011):
+  // - Development stays on the free Cloudflare allowance. Do not enable Workers Paid.
+  // - Uses the existing XphereInfo Cloudflare account when staging resources are provisioned.
+  // - Never deploy to production from main; no production routes or Tap Away bindings here.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "phoneaway-staging",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-09",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CALL_SESSION",
+        "class_name": "CallSession"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CallSession"]
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "phoneaway-staging-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "R2",
+      "bucket_name": "phoneaway-staging-media"
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "development",
+    "CONFIG_VERSION": "v0.1-phase1",
+    "STT_MODEL": "@cf/deepgram/flux",
+    "TTS_MODEL": "@cf/deepgram/aura-2-en",
+    "TTS_VOICE": "asteria",
+    // Language model is selected by the Week 1 benchmark (Section 6.1, PA-004);
+    // kept configurable and not locked in here.
+    "LLM_MODEL": "benchmark-pending",
+    // 80% of 10,000 daily free neurons (Section 14.4 Cliff 1)
+    "DAILY_NEURON_BUDGET": "8000",
+    "STT_SAMPLE_RATE": "8000",
+    "FLUX_EOT_THRESHOLD": "0.7",
+    "FLUX_EOT_TIMEOUT_MS": "5000",
+    "RETENTION_DAYS": "30"
+  }
+}

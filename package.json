@@ -1,0 +1,23 @@
+{
+  "name": "phoneaway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI phone receptionist for restaurants on Cloudflare Workers, Durable Objects, and Workers AI.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "validate:menu": "tsx scripts/validate-menu.ts data/menus/test-restaurant-menu.v1.json",
+    "check": "npm run typecheck && npm run validate:menu && npm test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261208.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.1.4",
+    "wrangler": "^4.172.1"
+  }
+}

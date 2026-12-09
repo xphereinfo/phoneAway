@@ -1,0 +1,67 @@
+/**
+ * Language model adapter boundary (Section 6.2, Table 10).
+ * The active Workers AI model is selected by the Week 1 benchmark and configured
+ * via runtime config — never locked in at the code level (PA-004).
+ */
+
+export type LlmRole = "system" | "user" | "assistant" | "tool";
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface LlmMessage {
+  role: LlmRole;
+  content: string;
+  toolCallId?: string;
+  toolCalls?: LlmToolCall[];
+}
+
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface LlmRespondOptions {
+  model: string;
+  stream?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface LlmUsage {
+  inputTokens: number;
+  outputTokens: number;
+  /** Time to first token in milliseconds (if measured). */
+  ttftMs?: number;
+  /** Estimated Workers AI neurons consumed by this call (if known). */
+  estimatedNeurons?: number;
+}
+
+export interface LlmResponse {
+  text: string;
+  toolCalls: LlmToolCall[];
+  usage: LlmUsage;
+  model: string;
+}
+
+export interface LlmStreamChunk {
+  type: "token" | "tool_call" | "done";
+  token?: string;
+  toolCall?: LlmToolCall;
+  usage?: LlmUsage;
+}
+
+export interface LlmAdapter {
+  readonly name: string;
+  respond(
+    messages: LlmMessage[],
+    tools: LlmToolDefinition[],
+    options: LlmRespondOptions
+  ): Promise<LlmResponse>;
+}

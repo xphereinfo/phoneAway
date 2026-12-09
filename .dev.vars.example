@@ -1,0 +1,7 @@
+# Local Wrangler secrets template (copy to .dev.vars for local dev only).
+# NEVER commit .dev.vars or real secrets to the repository.
+# Production and staging secrets are set via `wrangler secret put`.
+
+TWILIO_AUTH_TOKEN=
+STREAM_TOKEN_SECRET=
+CALLER_HASH_SALT=
