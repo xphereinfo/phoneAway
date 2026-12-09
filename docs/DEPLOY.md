@@ -1,0 +1,139 @@
+# Deploying `phoneaway-staging`
+
+Target account: existing XphereInfo Cloudflare account (D3, PA-011).
+Billing rule: **free Cloudflare allowance only** during development (D1, PA-009). Do **not** enable Workers Paid, do **not** create another Cloudflare account, and do **not** touch Tap Away Workers, databases, or domains.
+
+## Provisioned Staging Resources (Already Configured in `wrangler.jsonc`)
+
+- **Worker:** `phoneaway-staging`
+- **D1 (`DB`):** `phoneaway-staging-db` (`09c113f1-d6d2-47aa-870b-3d0f98a2038d`)
+- **KV (`KV`):** `phoneaway-staging` (`2cd2e54a293747bcada6d6bfd2a1381c`)
+- **R2:** Not enabled on this account yet (`r2_buckets` omitted from `wrangler.jsonc`). Call audio recording stays off while transcripts, orders, tickets, greeting caching (via KV), and telemetry work normally.
+- **LLM:** `LLM_MODEL` stays `"benchmark-pending"` until Step 6 measures the candidate models.
+
+---
+
+## Step 1 — Install Dependencies & Verify Checks Locally
+
+```bash
+npm ci
+npm run check
+```
+
+Authenticate Wrangler against the existing XphereInfo Cloudflare account (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`, or `npx wrangler login`), and verify with:
+
+```bash
+npx wrangler whoami
+```
+
+---
+
+## Step 2 — Apply D1 Migrations
+
+```bash
+npx wrangler d1 migrations apply phoneaway-staging-db --remote
+```
+
+This applies `migrations/0001_initial_schema.sql` (all 12 Section 13 tables and indexes).
+
+---
+
+## Step 3 — Run the Staging Seed (D1 + KV, No R2)
+
+The staging seed loads the test restaurant (`Cedar & Spice Kitchen`) and the validated 70-item `menu.v1` snapshot (`data/menus/test-restaurant-menu.v1.json`). It intentionally leaves `restaurant.transfer_e164` as `NULL` and does **not** insert any invented Twilio `phone_number` row (D2, D5).
+
+Recommended (runs both D1 seed and KV active menu load, skipping R2 automatically):
+
+```bash
+npm run seed:staging
+```
+
+Equivalent D1-only SQL file (if applying D1 separately; note KV key `11111111-1111-4111-8111-111111111111:menu:active` is still required for the Worker to read the menu without R2):
+
+```bash
+npx wrangler d1 execute phoneaway-staging-db --remote --file seeds/staging-seed.sql
+```
+
+Verify seeded rows in D1:
+
+```bash
+npx wrangler d1 execute phoneaway-staging-db --remote \
+  --command "SELECT id, name, status, transfer_e164 FROM restaurant; SELECT version, item_count, is_active FROM menu_snapshot;"
+```
+
+---
+
+## Step 4 — Set Worker Secrets
+
+Never commit secrets to git or paste them into logs. Generate strong random values locally (for example `openssl rand -hex 32`) and set each secret on `phoneaway-staging`:
+
+```bash
+npx wrangler secret put STREAM_TOKEN_SECRET
+npx wrangler secret put CALLER_HASH_SALT
+npx wrangler secret put ADMIN_TOKEN
+npx wrangler secret put TWILIO_AUTH_TOKEN
+```
+
+Notes:
+- `STREAM_TOKEN_SECRET`: signs single-use 60 s Media Stream tokens.
+- `CALLER_HASH_SALT`: salts per-restaurant SHA-256 caller phone hashes.
+- `ADMIN_TOKEN`: protects `POST /admin/benchmark/llm` via the `X-Admin-Token` header (never logged).
+- `TWILIO_AUTH_TOKEN`: verifies `X-Twilio-Signature` on Twilio webhooks. Set once Mahmudul upgrades Twilio (D2); if not yet available, you may omit it until Twilio is connected (note `/webhooks/twilio/voice` will skip signature validation only when `TWILIO_AUTH_TOKEN` is unset, and rejects unknown numbers with `<Hangup/>`).
+
+---
+
+## Step 5 — Deploy to Staging
+
+```bash
+npx wrangler deploy
+```
+
+This deploys `phoneaway-staging` only (replacing the placeholder Worker).
+
+Verify the live deployment:
+
+```bash
+npm run smoke:staging -- https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev
+```
+
+Confirm `GET /health` returns:
+- `"service": "phoneAway"`
+- `"status": "ok"`
+- `"llmModel": "benchmark-pending"`
+- `"recordingEnabled": false`
+
+---
+
+## Step 6 — Run the Week 1 LLM Benchmark on Staging
+
+Trigger the protected admin benchmark route against the candidate Workers AI models from Section 14.2 (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `@cf/openai/gpt-oss-20b`, `@cf/qwen/qwen3-30b-a3b-fp8`). The daily neuron budget guard (`DAILY_NEURON_BUDGET=8000`) stays active and records benchmark usage in `usage_daily`.
+
+```bash
+curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark/llm" \
+  -H "Content-Type: application/json" \
+  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -d '{}' | jq .
+```
+
+You can also benchmark a subset of models to conserve free daily neurons:
+
+```bash
+curl -sS -X POST "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/admin/benchmark/llm" \
+  -H "Content-Type: application/json" \
+  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -d '{"models":["@cf/meta/llama-3.3-70b-instruct-fp8-fast"]}' | jq .
+```
+
+Review the returned JSON (`qaPassed`, `avgLatencyMs`, `p50LatencyMs`, `p95LatencyMs`, `estimatedNeurons`, `toolCallCheck`), record the benchmark results in `docs/`, and then set the winning `LLM_MODEL` in `wrangler.jsonc`.
+
+---
+
+## Later Steps (Not Needed for Initial Staging Deploy)
+
+- **Add Twilio number & transfer number (D2, D5):** Once Mahmudul supplies them, run:
+  ```bash
+  npm run seed:staging -- --twilio-number "+1XXXXXXXXXX" --transfer-e164 "+1YYYYYYYYYY"
+  ```
+  and set the Twilio Voice Webhook to `https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/webhooks/twilio/voice`.
+- **Enable R2 call audio recording later:** Once R2 is enabled on the XphereInfo Cloudflare account, create bucket `phoneaway-staging-media`, add `"r2_buckets": [{ "binding": "R2", "bucket_name": "phoneaway-staging-media" }]` back into `wrangler.jsonc`, and redeploy. Recording activates automatically (`recordingEnabled: true` on `/health`).
+- **Protect `/tickets` behind Cloudflare Access (Section 15):** Create an Access policy for `/tickets*` and flip `"REQUIRE_CLOUDFLARE_ACCESS": "true"` in `wrangler.jsonc`.
