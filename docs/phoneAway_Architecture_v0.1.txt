@@ -1,0 +1,2601 @@
+XPHEREINFO   Software architecture document                                                 v0.1
+
+
+
+
+phone
+Away
+             An AI phone receptionist for restaurants. This is the architecture
+             for a one-number test that tells us whether our own agent is
+             ready for market, and for how it later plugs into Tap Away.
+
+
+
+
+VERSION      STATUS                     FACTS CHECKED     PREPARED FOR
+
+0.1          Draft for approval         9 December 2026   Mahmudul Hoque, CEO, XphereInfo
+ARCHITECTURE                PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+00                          Contents and how to read this
+
+                            Sections 1 to 5 are the decisions in plain words: what we are testing, why it fits
+                            Tap Away, how we will judge it and which option we pick. Sections 6 to 13 are
+                            the design. Sections 14 to 17 are cost, security, the market-ready test and later
+                            tuning. Sections 18 to 22 are the delivery plan, the decision records, the risks, the
+                            decisions you recorded and the sources.
+
+
+#         SECTION                                                    #     SECTION
+
+01        Summary                                                    12    Restaurant phone numbers
+
+02        Purpose, scope, requirements and assumptions               13    Data model for xphereinfo/phoneAway
+
+03        How phoneAway fits the Tap Away vision                     14    Hosting, free-tier limits, cost and growth
+
+04        Success criteria: natural sound first                      15    Security, privacy, recordings and secrets
+
+05        Options compared and the recommendation                    16    Market-readiness evaluation plan
+
+06        System architecture: the test and the later shape          17    Future improvement: tuning versus fine-tuning
+
+07        Call flow, step by step                                    18    Repo and delivery plan, with the approval gate
+
+08        Latency, turn-taking and barge-in                          19    Phased plan and the planning estimate
+
+09        Order capture rules                                        20    Decision log (ADRs)
+
+10        Failure cases and what the agent does                      21    Risks, and decisions from Mahmudul
+
+11        Menu: where it lives and how it updates                    22    Sources
+
+Table 1                     Contents. Every price and limit in this document was read on its official page on 9 December 2026 unless
+                            it is marked NOT VERIFIED or Estimate.
+
+
+
+REVISION                    v0.1, with Mahmudul's decisions recorded 9 December 2026. His answers to D1 to D12 and the
+                            five high-impact items are now in the sections they affect and in Section 21. The architecture
+                            itself is still a draft for approval, and development has not started.
+
+
+LABELS                      Estimate means our own arithmetic on stated assumptions. Assumption means something we
+
+                            believe but have not measured. NOT VERIFIED means no official page confirmed it today. COST
+
+                            FLAG marks anything that costs money.
+
+
+STATUS                      Nothing in this document has been built. The private repository xphereinfo/phoneAway now
+                            exists and is empty. Antigravity is not installed, nothing was bought, and the Tap Away
+                            Architect has not been contacted. This document is for Mahmudul and Alfred only.
+
+
+
+
+2                           PHONEAWAY / ARCHITECTURE / V0.1                                                             XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+01             Summary
+
+               phoneAway is an AI phone receptionist that answers a restaurant's calls and
+               takes food orders. Before we offer it to anyone, we want to know one thing: can
+               an agent we build ourselves, without ElevenLabs, sound natural enough and
+               take orders accurately enough to be ready for market? This document designs
+               the smallest honest test of that question, and leaves the right seams so that a
+               pass leads straight into Tap Away.
+
+               — The test is one Twilio number of ours acting as a test restaurant's line, one structured test
+                  menu, and our own agent on Cloudflare. No owner dashboard, no Square, no payments on
+                  the call, and no real restaurant.
+
+               — The voice pipeline is Twilio Media Streams into a Cloudflare Worker and one Durable Object
+                  per call. Deepgram Flux on Workers AI listens to the caller and decides when they have
+                  finished speaking. A language model chosen by benchmark decides what to say. Deepgram
+                  Aura-2 on Workers AI speaks, in the phone audio format Twilio needs. Each of Twilio,
+                  speech-to-text, the language model and the voice sits behind its own adapter.
+
+               — Prices, modifiers, the cart, taxes and opening hours are handled by ordinary code, not by the
+                  language model. The model understands the caller and phrases the reply. This is cheaper,
+                  faster and safer than letting the model do arithmetic.
+
+               — The called number identifies the restaurant. The menu is never stored on the number: it is a
+                  versioned snapshot in phoneAway storage, linked to the number. Later the snapshot comes
+                  from the menu the owner already manages in Tap Away, so there are never two menus to
+                  keep in step.
+
+               — Sounding natural is the first test criterion. Section 16 defines the calls we will place, what we
+                  listen for, and pass or fail lines for naturalness, response time and order accuracy.
+
+               — Development, when you approve it, goes in the private repository xphereinfo/phoneAway,
+                  which already exists and is empty, separate from xphereinfo/Tapaway and
+                  xphereinfo/client-dash-tapaway. It is meant to run as its own Google Antigravity project.
+                  Antigravity is not installed yet.
+
+               — Planning estimate (not a measured schedule): about 4 to 6 weeks from start to a market-
+                  ready judgment. First answered call about a week; a real food order with items, changes and
+                  read-back another 1 to 2 weeks; the rest is naturalness and accuracy tuning.
+
+               — Decisions recorded 9 December 2026 (Section 21): Workers Paid only when we are ready to
+                  test; the Twilio upgrade approved, with auto-recharge off, and you sign up yourself;
+                  phoneAway on the existing XphereInfo Cloudflare account, shared with Tap Away and the
+                  website; a sample menu of 50 to 100 items; you place the test calls and agree to be
+
+
+
+
+3              PHONEAWAY / ARCHITECTURE / V0.1                                                            XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+                  recorded; scheduled orders for later when the restaurant is closed; a brief automated-
+                  assistant line in the greeting; a one-off listening comparison; 30-day retention; pass lines
+                  approved as written. The architecture itself is still a draft for approval, and development has
+                  not started.
+
+
+
+1.1            Three things found while checking the facts today
+
+               — A Twilio trial account cannot run this test. Twilio's trial blocks the <Stream> verb, which is
+                  how live call audio reaches our agent, and trial calls are limited to 10 minutes each, 75
+                  minutes in total, verified callers only and 30 days [S2, S3]. The test needs an upgraded, paid
+                  Twilio account. COST FLAG. You approved the upgrade (D2), with auto-recharge off, and you
+                  will sign up yourself; nothing has been created or upgraded yet. The paid step comes at
+                  setup, before the first real call, not later.
+
+               — The free Workers AI allowance runs out after about 4 minutes of realistic conversation a day
+                  (Estimate, Section 14). That is enough to build and wire up the first call. Realistic testing
+                  needs Workers Paid, a $5 monthly minimum plus usage [S9, S16]. COST FLAG. You approved
+                  it (D1) only for when we are ready to test the product; development stays on the free
+                  allowance. You expect the free allowance to be enough to test phoneAway while Tap Away
+                  has no first client yet, and any quota clash comes to you first.
+
+               — The Tap Away architecture currently says the opposite of phoneAway in two places:
+                  ADR-007 rejects an AI receptionist in favour of human call takers, and Section 12 chose
+                  Telnyx rather than Twilio [I1]. A saved note from the earlier phone discussion also describes
+                  Tap Away as using human reception during hours and AI after hours. phoneAway is
+                  consistent with a hybrid in which AI covers after-hours or overflow and humans cover peak
+                  hours, but the Tap Away record has to be updated by a superseding ADR when integration
+                  starts. We have not touched the Tap Away documents and have not contacted the
+                  Architect.
+
+
+
+
+4              PHONEAWAY / ARCHITECTURE / V0.1                                                           XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+02             Purpose, scope, requirements and
+               assumptions
+
+               This section restates what you asked for, the rules we must keep, and what we
+               are assuming, so that every later choice can be checked against it.
+
+
+2.1            Purpose
+
+               Find out, cheaply and quickly, whether an agent we build ourselves can answer a restaurant's
+               phone and take a food order as smoothly as a good human, with natural sound as the first and
+               most important bar. If it passes, phoneAway becomes a feature that subscribed Tap Away
+               owners can switch on in the same dashboard. If it fails, we learn which part failed (voice, timing,
+               understanding or ordering) and what it would cost to fix, before any restaurant is involved.
+
+
+
+2.2            In scope for the test
+
+               — One Twilio local number, owned by us, acting as the line of one test restaurant. It is not any
+                  restaurant's published number.
+
+               — Inbound calls only, in English, placed by you, who agree to be recorded (D6).
+
+               — A structured test menu: categories, items, sizes, prices, modifier groups, and unavailable (86)
+                  items, loaded into phoneAway storage and linked to the test number. It is a real-looking
+                  sample of 50 to 100 items with sizes and modifier groups (D4). If the source is a PDF or
+                  photo, it is converted and checked by a person first.
+
+               — Taking a pickup order end to end: items, sizes, modifiers, changes, a read-back with prices,
+                  the caller's name and a pickup time, and a confirmed order record. When the restaurant is
+                  closed, the agent takes a scheduled order for later (D7).
+
+               — Answering simple questions from the menu and the test restaurant's configured hours.
+
+               — Transfer to a person when the caller asks for one or the agent cannot help, to a phone you
+                  answer yourself (D5). No number has been given yet; it is supplied before test calls.
+
+               — Recording and transcripts of test calls, so we can listen, score and improve.
+
+               — Measurement of response time, interruptions, accuracy and cost on every call.
+
+
+
+2.3            Out of scope for the test
+
+               OUT OF SCOPE                WHY, AND WHAT WE LEAVE INSTEAD
+
+               Tap Away owner dashboard    Not until the agent is judged market ready. We define the interface now
+               integration                 (Section 6.4) so the later work is wiring, not redesign.
+
+
+
+
+5              PHONEAWAY / ARCHITECTURE / V0.1                                                            XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               OUT OF SCOPE                      WHY, AND WHAT WE LEAVE INSTEAD
+
+               Several restaurants and           The data model is multi-tenant from day one, but we load one test
+               onboarding                        restaurant by hand.
+
+               Payments on the call              Never card numbers by voice. The test order is marked pay at pickup. Pay
+                                                 links by email stay a Tap Away feature for later.
+
+               Square, the kitchen tablet,       Orders go to a phoneAway ticket view in the test. Later they go through the
+               delivery                          Tap Away ordering engine, which already routes to Square or the tablet.
+
+               Porting or forwarding a real      Explained in Section 12 so the path is clear, but not done in the test.
+               restaurant number
+
+               Outbound calls, SMS, other        Not needed to judge market readiness. SMS also costs money.
+               languages
+
+               ElevenLabs or any                 You asked us to build it ourselves. A packaged platform is compared in
+               packaged voice platform           Section 5 only as a fallback and a cost benchmark.
+
+Table 2        What the test leaves out on purpose.
+
+
+
+
+2.4            Requirements
+
+               ID       REQUIREMENT                                                                       SOURCE
+
+               R1       Sound natural on the phone. This is the first and foremost criterion.             Mahmudul, 9 Dec
+                                                                                                          2026
+
+               R2       Take restaurant food orders as seamlessly as possible, with an accurate           Mahmudul, 9 Dec
+                        read-back.                                                                        2026
+
+               R3       Built by us, without ElevenLabs, to judge whether our own agent is market         Mahmudul, 9 Dec
+                        ready.                                                                            2026
+
+               R4       Private between Mahmudul and Alfred. The Tap Away Architect stays out             Mahmudul, 9 Dec
+                        until integration.                                                                2026
+
+               R5       Separate private repo xphereinfo/phoneAway; connects to Tap Away later            Mahmudul, 9 Dec
+                        through an agreed interface, so agent code never lives inside Tap Away.           2026
+
+               R6       Scalability is a core requirement; later paid changes must be easy. Today         Standing rule
+                        prefer services that are free forever, not trials.
+
+               R7       Never take card numbers on the phone: pay at pickup, or an optional pay           Tap Away, approved
+                        link by email.                                                                    30 Oct 2026 [I1]
+
+               R8       The called number identifies the restaurant, so the agent uses the right          Tap Away Section 12.2
+                        menu.                                                                             [I1]
+
+               R9       Multi-tenant: every row, key, log line and limit scoped to a restaurant.          Tap Away goal G7 [I1]
+
+               R10      Customer data belongs to the restaurant; phoneAway is a processor.                Tap Away Section 13.1
+                                                                                                          [I1]
+
+Table 3        Requirements and where each comes from.
+
+
+
+
+2.5            Constraints
+
+               — Budget: Twilio is the one paid service you agreed for the test, and Workers Paid is approved
+                    only for when we are ready to test the product (D1). Everything else should be free forever
+
+
+
+6              PHONEAWAY / ARCHITECTURE / V0.1                                                                       XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+                    where possible. Anything else that costs money is marked COST FLAG and needs your
+                    approval. You do every paid signup yourself.
+
+               — Twilio trial cannot run Media Streams (Section 1.1), so the Twilio account must be upgraded
+                    before the first real call. You approved the upgrade (D2) and will do the signup.
+
+               — Workers AI free allowance is 10,000 neurons a day, reset at 00:00 UTC, and requests fail once
+                    it is used up [S9].
+
+               — Phone audio is 8 kHz mu-law in both directions [S4]. Any voice, however good, is heard
+                    through that narrow band.
+
+               — Flux accepts only 16-bit linear PCM, so the agent must convert the caller's mu-law audio
+                    before sending it [S10]. Aura-2 can produce mu-law directly [S11].
+
+
+
+2.6            Assumptions
+
+               #      ASSUMPTION                                                              HOW WE WILL CHECK IT
+
+               A1     An average order call lasts about 3 minutes, the figure the Tap         Measured on every test call.
+                      Away phone model already uses [I1].
+
+               A2     The agent speaks about half of each call, at roughly 850                Measured from TTS character
+                      characters a minute of speech.                                          counts.
+
+               A3     About 5 caller turns a minute, each needing one language                Logged per turn in the test.
+                      model call of about 4,000 input tokens (instructions, the
+                      relevant part of the menu, the cart and recent turns) and about
+                      60 output tokens.
+
+               A4     Load later follows the Tap Away planning table: 10 to 20 calls a        Replaced by real call data once a
+                      restaurant a day in a pilot, 20 at year 1, 60 at the ceiling, with 25   pilot runs.
+                      to 35% in the peak hour [I1].
+
+               A5     Twilio sends caller audio in small frames, about 50 a second.           NOT VERIFIED; measured in week
+                                                                                              1. It changes Durable Object
+                                                                                              request counts, not the design.
+
+               A6     Mahmudul places the test calls himself and agrees to be                 Decided (D6). Limitation: the first
+                      recorded.                                                               results mostly reflect one voice, so
+                                                                                              accent coverage stays untested
+                                                                                              until someone else calls.
+
+               A7     The test restaurant is a pickup-only US restaurant with one             Set in the test configuration.
+                      location and one tax rate.
+
+Table 4        Assumptions behind the estimates.
+
+
+
+
+7              PHONEAWAY / ARCHITECTURE / V0.1                                                                         XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+03             How phoneAway fits the Tap Away vision
+
+               Tap Away gives each independent restaurant its own site, its own customers
+               and commission-free ordering, with one owner dashboard and one ordering
+               engine behind every channel. phoneAway is designed to become one more
+               channel into that engine, not a second platform.
+
+
+               TAP AWAY PRINCIPLE [I1]                HOW PHONEAWAY FITS
+
+               Every channel uses the same            In the test, a small local order engine stands in. Later the same
+               ordering engine (G6)                   adapter calls the Tap Away quote and place_order API with source
+                                                      phone, so prices, taxes, pay-at-pickup rules, Square injection and
+                                                      the kitchen tablet all stay in Tap Away.
+
+               Multi-tenant, safe isolation (G7,      Every phoneAway table and key carries a restaurant id, and later
+               ADR-003)                               the Tap Away tenant and location ids. No shared database with Tap
+                                                      Away.
+
+               The menu model (Section 8.1)           phoneAway reads the same published, versioned JSON menu
+                                                      snapshot that the storefront and MCP read, including sizes,
+                                                      modifier groups, allergens, availability and 86. It never edits the
+                                                      menu.
+
+               The DID identifies the restaurant      Same rule: the Twilio number that was called maps to exactly one
+               (Section 12.2)                         restaurant location.
+
+               Restaurant keeps its published         Same rule: forward calls from the existing carrier to the restaurant's
+               number (Section 12.2)                  Twilio number. Porting is optional.
+
+               Never take card numbers by phone       The agent never asks for or accepts card numbers. Orders are pay
+               (approved 30 Oct 2026)                 at pickup; later Tap Away may send its optional pay link by email.
+
+               Allergy questions follow the           The agent reads only what the owner wrote, uses the proposed
+               restaurant's written policy (Section   standard phone line, adds an allergy note, and transfers when in
+               12.4, MN-6 pending)                    doubt (Section 9).
+
+               Owner dashboard: Phone tab with        phoneAway emits a call.completed event so the existing Phone tab
+               call log, outcome, linked order,       can show AI-handled calls next to human ones.
+               recording (Section 8)
+
+               Customer data belongs to the           phoneAway stores callers per restaurant only, masks numbers in
+               restaurant (Section 13.1)              logs, and can export or delete a restaurant's data.
+
+               $0 where possible; name the cost       Free tiers for plumbing; the first cost cliff (Workers AI) is named
+               cliff (Section 16)                     with a trigger and 1x, 10x and 100x costs (Section 14).
+
+Table 5        Tap Away principles and how phoneAway keeps them.
+
+
+
+
+3.1            Owner access later, without the agent living inside Tap Away
+
+               When the agent is market ready, a subscribed owner switches phoneAway on for a location in
+               the Tap Away dashboard. Tap Away then tells phoneAway that the restaurant is enabled, sends
+
+
+
+8              PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               the published menu and hours, and receives orders and call records back. The owner sees AI
+               calls in the same Phone tab, the orders in the same order list, and the kitchen gets them
+               through the same Square or tablet path. The agent code, its models and its call runtime stay in
+               xphereinfo/phoneAway. Section 6.4 lists the interface.
+
+
+
+3.2            Why this is a fresh look after the earlier AI receptionist
+
+               The earlier prototype was a Claude tool-calling phone agent on Twilio, Deepgram and
+               ElevenLabs over a WebSocket backend. In the earlier cost model the AI receptionist was 46 to
+               66% of the cost of serving each client, so Tap Away moved to human offshore call takers
+               (ADR-007) [I1, I3]. phoneAway asks whether a pipeline we run ourselves on Cloudflare changes
+               that. Our estimate is roughly $0.04 per connected minute all-in, about $0.12 for a 3-minute call,
+               against about $0.09 a minute plus language model for a packaged voice platform (Section 5).
+               Whether that is a small enough share of each client's cost depends on plan prices that are still
+               placeholders, so the business case stays an open question; the test answers the quality
+               question first.
+
+
+
+3.3            Conflicts with the current Tap Away record
+
+               TAP AWAY SAYS [I1]                    PHONEAWAY POSITION                        RESOLUTION
+
+               ADR-007: human call takers; no AI     phoneAway is that later AI handler,       A superseding Tap Away
+               receptionist (non-goal 2.2). An AI    built separately. It can cover after-     ADR when integration
+               handler "may plug in later behind     hours, overflow, or full hours, decided   starts, written with the
+               the same interface, but it is not     per plan.                                 Architect at that time.
+               planned."
+
+               Section 12.1 recommends Telnyx;       The test uses Twilio because you          Re-compare Twilio and
+               Twilio is listed as "more expensive   chose it and its Media Streams tooling    Telnyx prices before any
+               than A; no advantage here."           is widely documented. Telephony sits      restaurant goes live (risk
+                                                     behind an adapter, so Telnyx stays        K9).
+                                                     possible later.
+
+               Section 13 calls table holds Telnyx   phoneAway keeps provider-neutral          Covered by the interface;
+               call ids                              call ids plus provider name.              no change to Tap Away
+                                                                                               now.
+
+Table 6        Where today's Tap Away documents and phoneAway differ. Nothing in Tap Away was changed.
+
+
+
+
+9              PHONEAWAY / ARCHITECTURE / V0.1                                                                  XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+04             Success criteria: natural sound first
+
+               A pass means a caller would be happy to order this way again. We judge
+               naturalness first, and an agent that takes perfect orders but sounds robotic or
+               talks over people fails. Section 16 turns these into a test script and pass lines.
+
+
+               RANK   CRITERION           WHAT IT MEANS ON A CALL                        PASS LINE (APPROVED, D11)
+
+               1      Sounds natural      Pleasant voice, natural pacing, short          Average listener score at least 4.0
+                                          replies, no robotic phrasing, prices said      out of 5 on the naturalness scale,
+                                          the way people say them ("twelve ninety-       and no single dimension below
+                                          nine").                                        3.5.
+
+               1      Natural timing      Answers quickly after the caller stops,        Reply starts within 1.0 s at the
+                                          without cutting them off.                      median and 2.0 s at the 95th
+                                                                                         percentile, measured from the
+                                                                                         caller's end of speech to our first
+                                                                                         audio sent.
+
+               1      Handles             Stops talking when the caller talks over it,   Agent audio stops within 0.3 s of
+                      interruptions       and does not stop for a cough or an "mm- real barge-in; no more than 1 false
+                                          hm".                                           stop or talk-over per 10 calls.
+
+               2      Order accuracy      Every confirmed order matches what the         No confirmed order with an
+                                          caller wanted: items, sizes, modifiers,        uncorrected error across the
+                                          quantities, name, pickup time.                 scripted set; at least 98% of items
+                                                                                         right before read-back.
+
+               2      Price accuracy      Read-back prices and totals match the          100%. Prices come from code, not
+                                          menu and tax rule.                             from the model.
+
+               2      Completes           In-scope orders finish without a transfer.     At least 90% of in-scope scripted
+                      without help                                                       calls.
+
+               3      Knows its limits    Transfers when asked, when allergies           100% correct on those scenarios;
+                                          need a person, or when stuck; never takes zero card numbers captured.
+                                          card numbers.
+
+               3      Cost and            Stays inside the cost model; recovers          Measured cost within 25% of
+                      reliability         from errors without a dead line.               Section 14; no silent call longer
+                                                                                         than 5 s caused by our system.
+
+Table 7        Success criteria in priority order.
+
+
+
+
+10             PHONEAWAY / ARCHITECTURE / V0.1                                                                     XPHEREINFO
+ARCHITECTURE          PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+05                    Options compared and the
+                      recommendation
+
+                      You asked us to build it ourselves without ElevenLabs. We still compare the
+                      realistic alternatives, because the recommendation should hold up on cost, risk
+                      and the cost of being wrong, and because the fallback has to be known before
+                      we need it.
+
+
+5.1                   The options
+
+                      — Option A, our own pipeline on Cloudflare (recommended for the test): Twilio Media Streams
+                        into a Worker and a per-call Durable Object, Flux for listening, a Workers AI language model,
+                        Aura-2 for the voice.
+
+                      — Option B, a packaged voice agent platform: ElevenLabs Agents, with the Twilio number
+                        connected to it. The platform runs listening, turn-taking and the voice; we supply prompts,
+                        tools and a language model choice.
+
+                      — Option C, Twilio ConversationRelay: Twilio runs speech-to-text and text-to-speech and sends
+                        us text over a WebSocket; we run the language model and the order logic.
+
+                      — Option D, A with a premium voice swapped in: the same pipeline as A, with only the TTS
+                        adapter pointed at a more natural paid voice. This is the first fallback if A passes everything
+                        except voice quality.
+
+                        A      OWN PIPELINE ON CLOUDFLARE      B   ELEVENLABS AGENTS               C   TWILIO CONVERSATIONRELAY
+
+Cost per connected      About $0.040: Twilio $0.0129 plus      $0.08 platform plus language        $0.07 plus Twilio $0.0085 plus
+minute (Estimate,       Workers AI about $0.027 [S1, S9]       model plus Twilio $0.0085 to        our model about $0.0065 [S1,
+Section 14)                                                    $0.0129 [S28, S1]; about $0.09 to   S9]; about $0.085
+                                                               $0.10 before the model
+
+Fixed monthly           $0 on Workers Free; $5 minimum         Free plan 15 minutes; Creator       Number $1.15 [S1]; Workers Paid
+                        on Workers Paid [S16]; number $1.15    $22, Pro $99 and up [S28]           optional
+                        [S1]
+
+Naturalness             Unknown until tested. Aura-2 is the    Strongest out of the box; top       Depends on the TTS provider
+                        best current Cloudflare voice, not     voices and tuned turn-taking.       Twilio offers; voice list NOT
+                        the best voice overall. Flux turn                                          VERIFIED today.
+                        detection is strong [S24].
+
+Latency control         Full control: eager end of turn,       Good, but tuned by the vendor.      Medium; Twilio controls the
+                        cached phrases, streaming per                                              speech edges.
+                        sentence.
+
+Complexity to build     Highest: audio conversion, barge-in,   Lowest.                             Medium.
+                        turn manager are ours.
+
+
+
+
+11                    PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE                PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+                              A      OWN PIPELINE ON CLOUDFLARE        B    ELEVENLABS AGENTS            C   TWILIO CONVERSATIONRELAY
+
+Scalability                   Durable Objects scale per call; first    Plan concurrency 4 to 40 calls,   Twilio scale; our model rate
+                              limits are Workers AI rates (Section     burst at double price [S28].      limits still apply.
+                              14).
+
+Reliability                   We own the failure modes; more to        Vendor owns them; one more        Twilio owns speech; we own
+                              test.                                    vendor in the path.               the model.
+
+Security and data             Flux and Aura-2 on Workers AI are        Audio and transcripts pass        Audio passes through Twilio
+                              listed as zero data retention [S10,      through a third party; terms to   speech providers.
+                              S11]. Data stays in our accounts.        review.
+
+Operability                   One Cloudflare account; our              Vendor console plus ours.         Twilio console plus ours.
+                              dashboards and logs.
+
+Lock-in and exit cost         Low: every vendor behind an              High: prompts, tools and flows    Medium.
+                              adapter.                                 live in their platform.
+
+Fits "build it ourselves"     Yes                                      No                                Partly
+
+Table 8                     Options on the dimensions that matter. Prices read on 9 December 2026.
+
+
+
+
+5.2                         Recommendation
+
+                            Option A for the test. It is the only option that answers your question (can our own agent
+                            pass?), it is the cheapest per minute by a wide margin at every volume, and it keeps every
+                            vendor replaceable. Its weakness is that we own more hard engineering, especially turn-taking
+                            and barge-in, which is exactly what decides naturalness.
+
+TRADE-OFF                   At 100 restaurants (Section 14) Option A is about $7,300 a month against roughly $15,000 to
+                            $17,000 plus model costs for B or C (Estimate). The price of that saving is engineering time and
+                            the risk that our voice is less natural.
+
+
+IF WRONG                    If A fails only on voice quality, we switch the TTS adapter (Option D) and keep everything else. If
+                            it fails on turn-taking, we first tune Flux thresholds and the turn manager, then consider B. In
+                            both cases the telephony, menu, order engine, data model, evaluation harness and Tap Away
+                            interface are reused, so the loss is mostly the time spent on the parts we replace, about 1 to 2
+                            weeks of the plan (Estimate).
+
+
+SKEPTICAL NOTE              Flux plus Aura-2 may not reach the naturalness bar. Aura-2 is a good fast voice but not the
+                            most natural one available, and we should expect listeners to hear the difference against a top
+                            ElevenLabs voice even through 8 kHz phone audio. The test is designed to find that out by
+                            week 4, not week 8, and Section 16.4 says exactly what we switch to.
+
+
+
+5.3                         Why not the cheapest Cloudflare pair
+
+                            Flux with Aura-1 is the cheapest live pair on Workers AI: Aura-1 costs half of Aura-2 per character
+                            [S9]. We keep Aura-1 for plumbing and load tests to save neurons, and we include it in the voice
+                            comparison, but the naturalness test runs on Aura-2 because natural sound is the first criterion.
+                            MeloTTS is not an option: Cloudflare deprecated it on 20 November 2026 [S13].
+
+
+
+12                          PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE          PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+06                    System architecture: the test and the later
+                      shape
+
+                      Two pieces of compute and three stores. A stateless Edge Worker answers
+                      Twilio's webhook. A Durable Object, one per call, holds the live conversation. D1,
+                      KV and R2 hold restaurants, menus, calls, orders and recordings. Every outside
+                      service is behind an adapter.
+
+
+
+
+Figure 1              The test: one Twilio number, one test restaurant. Solid boxes are built in the test; dashed boxes are
+                      optional or later.
+
+
+
+
+6.1                   Components
+
+COMPONENT               JOB                                                             WHY THIS CHOICE
+
+Edge Worker             Receives Twilio voice webhooks, checks the Twilio signature,    Stateless and cheap; a webhook is one
+                        maps the called number to a restaurant, checks hours and        Worker request.
+                        budget, and answers with TwiML that opens a Media Stream to
+                        the call's Durable Object. Also receives status callbacks.
+
+CallSession Durable     One per call, named by the call id. Holds the WebSocket with    A Durable Object can hold
+Object                  Twilio, converts audio, keeps the Flux session open, runs the   WebSockets for the length of a call
+                        turn manager, calls the language model, streams TTS back,       and keep state in memory without a
+                        executes order tools, and writes the call record.               database round trip each turn [S17,
+                                                                                        S18]. The Cloudflare Agents voice
+                                                                                        pipeline uses the same pattern [S23].
+
+
+
+
+13                    PHONEAWAY / ARCHITECTURE / V0.1                                                               XPHEREINFO
+ARCHITECTURE             PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+COMPONENT                  JOB                                                                     WHY THIS CHOICE
+
+Order engine (code)        Cart, sizes, modifier rules (min, max, defaults), prices, tax, hours,   Deterministic code is cheaper, faster
+                           86 checks, read-back script, idempotent confirm.                        and more accurate than a model for
+                                                                                                   arithmetic and rules.
+
+STT adapter                Today @cf/deepgram/flux over WebSocket: transcripts plus                Turn detection built into the
+                           StartOfTurn, EagerEndOfTurn, TurnResumed and EndOfTurn                  recogniser; no separate silence
+                           events [S10].                                                           detector.
+
+LLM adapter                A Workers AI text model, picked by a benchmark in week 1 on             Model choice is a config value, so
+                           tool-calling accuracy and time to first token.                          changing it is not a code change.
+
+TTS adapter                Today @cf/deepgram/aura-2-en, mu-law 8 kHz output, one                  No audio re-encoding needed for
+                           voice from its speaker list [S11]. Aura-1 for cheap runs [S12].         Twilio.
+
+Telephony adapter          Twilio today: webhook parsing, signature check, TwiML, Media            Telnyx or a SIP trunk later without
+                           Streams protocol (media, mark, clear), transfer.                        touching the agent.
+
+Order sink adapter         Test: writes the order and shows a printable ticket page for            The one seam that turns the test into
+                           reviewers. Later: submits to the Tap Away order API.                    a Tap Away channel.
+
+D1                         Restaurants, numbers, calls, turns, orders, evaluations, usage.         SQL with indexes; free limits are far
+                                                                                                   above test volume [S19].
+
+KV                         Active menu snapshot per restaurant and the number-to-                  One fast read at call start [S20].
+                           restaurant cache.
+
+R2                         Call recordings (stereo WAV built from both audio tracks) and           10 GB-month free; no egress charge
+                           transcript exports.                                                     [S21].
+
+Table 9                  Components of the test build.
+
+
+
+
+6.2                      Adapters (the seams)
+
+                         Each adapter is a small TypeScript interface with one implementation per vendor, selected by
+                         configuration. The interfaces below are the contract; the method names are illustrative and will
+                         be fixed in the repo.
+
+ADAPTER               INTERFACE (SKETCH)                                         TODAY                       LATER OPTIONS
+
+Telephony             parseInbound(req), verify(req),                            Twilio                      Telnyx, SIP trunk
+                      answerWithStream(callId, token),
+                      sendAudio(frame), clearAudio(), mark(name),
+                      transfer(to), hangup()
+
+STT                   open(opts) -> session; events turnStart,                   Flux on Workers AI          Deepgram direct, another
+                      eagerEnd, turnResumed, turnEnd(text,                                                   streaming recogniser
+                      confidence)
+
+LLM                   respond(messages, tools, {stream}) -> tokens               Workers AI model            Another Workers AI model, a
+                      + toolCalls                                                chosen by                   LoRA-tuned model, an
+                                                                                 benchmark                   external API
+
+TTS                   speak(text, {voice, format:"mulaw",                        Aura-2 on Workers AI        Aura-1, a premium voice
+                      rate:8000}) -> audio stream                                                            provider (Option D)
+
+Ordering engine       quote(cart), validate(item, modifiers),                    Local test engine           Tap Away quote and
+                      place(order, idempotencyKey)                                                           place_order API
+
+
+
+
+14                       PHONEAWAY / ARCHITECTURE / V0.1                                                                           XPHEREINFO
+ARCHITECTURE        PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+ADAPTER          INTERFACE (SKETCH)                                   TODAY                      LATER OPTIONS
+
+Menu source      activeSnapshot(restaurantId) -> menu.v1              Snapshot loaded by         Tap Away published snapshot
+                                                                      hand
+
+Order sink       submit(order) -> externalRef                         Ticket view                Tap Away order API
+
+Table 10            Adapters. A provider change is a new implementation plus a config change, not a rewrite.
+
+
+
+
+6.3                 Multi-tenant from day one
+
+                    — Every table has restaurant_id; every KV key starts with it; every log line and metric carries
+                        it; budget and rate limits are per restaurant.
+
+                    — The called number resolves to exactly one restaurant location. An unknown number gets a
+                        polite message and the call ends; it never falls back to a default restaurant.
+
+                    — The test has one restaurant row, but nothing in the code assumes one.
+
+
+
+6.4                 The later shape and the Tap Away interface
+
+
+
+
+Figure 2            Later: phoneAway remains its own service; Tap Away and phoneAway exchange versioned events and calls.
+
+
+
+
+DIRECTION               MESSAGE                                      PURPOSE
+
+Tap Away to phoneAway   restaurant.enabled.v1 /                      Owner switched phoneAway on or off for a location;
+                        restaurant.disabled.v1                       carries tenant and location ids, plan, transfer number.
+
+Tap Away to phoneAway   menu.published.v1                            The same versioned JSON snapshot Tap Away writes
+                                                                     to KV on publish (Tap Away Section 8.1). phoneAway
+                                                                     stores a copy by version.
+
+Tap Away to phoneAway   availability.v1, hours.v1                    86 changes and hours changes, within seconds.
+
+
+
+15                  PHONEAWAY / ARCHITECTURE / V0.1                                                               XPHEREINFO
+ARCHITECTURE        PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+DIRECTION               MESSAGE                                        PURPOSE
+
+phoneAway to Tap Away   order.submit (synchronous call,                Places the order through the Tap Away engine with
+                        idempotency key = call id plus order number)   source phone; returns the Tap Away order number and
+                                                                       pickup time.
+
+phoneAway to Tap Away   call.completed.v1                              Call log row for the Phone tab: time, duration,
+                                                                       outcome, linked order, transcript and recording links
+                                                                       (signed, short-lived).
+
+phoneAway to Tap Away   usage.v1 (daily)                               Minutes and cost per restaurant for billing and plan
+                                                                       limits.
+
+Table 11            Proposed interface. Signed service-to-service requests, versioned schemas, no shared database.
+
+
+
+                    Rules for the interface: events are delivered at least once and every receiver deduplicates by
+                    event id; schema changes are add-only first (expand, then contract); either side can be down
+                    without losing data, because senders keep an outbox and retry with backoff. None of this is
+                    built for the test beyond the adapter boundary; we only keep the seam.
+
+
+
+
+16                  PHONEAWAY / ARCHITECTURE / V0.1                                                                 XPHEREINFO
+ARCHITECTURE         PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+07                   Call flow, step by step
+
+                     What happens from the first ring to the last word. Times in brackets are targets,
+                     not measurements.
+
+
+STEP           WHAT HAPPENS                                                                   NOTES
+
+1 Ring         The caller dials the test number (later: the restaurant's published            ForwardedFrom depends on the caller's
+               number forwards to its Twilio number). Twilio posts the voice webhook          carrier and is not always present [S6],
+               with To, From, CallSid and, when the carrier provides it,                      so we never rely on it to identify the
+               ForwardedFrom [S6].                                                            restaurant.
+
+2 Identify     The Edge Worker checks the Twilio signature, looks up To in the                Unknown or disabled number: short
+               number map (KV, then D1), and loads the restaurant's status, hours and         message and hang up.
+               transfer number.
+
+3 Guard        Checks the daily AI budget and the per-restaurant concurrency limit. If        See Section 10, free-tier exhaustion.
+               either is exhausted, the call goes to the fallback path instead of starting
+               the agent.
+
+4 Connect      Returns TwiML <Connect action=...><Stream                                      The token is single-use and expires in
+               url="wss://.../call/{CallSid}?t={token}"/></Connect>. Twilio                   about 60 s. When we close the stream,
+               opens a two-way Media Stream to the CallSession Durable Object.                Twilio calls the action URL [S4], which
+                                                                                              is how we hang up or transfer.
+
+5 Greet        The Durable Object loads the menu snapshot, opens the Flux session,            Pre-rendered Aura-2 audio stored per
+               and immediately plays a pre-rendered greeting with the recording               restaurant, so the first words cost no
+               notice and a brief line that this is an automated assistant (D8). (Under 1     model time.
+               s from answer.)
+
+6 Listen       Each caller audio frame is decoded from mu-law to 16-bit PCM and sent Sample rate sent as 8,000 Hz, or
+               to Flux. Flux reports turn events.                                             upsampled to 16,000 Hz if Flux
+                                                                                              accuracy is better that way (week 1
+                                                                                              check).
+
+7 Decide       On EagerEndOfTurn the agent starts the language model                          Tools: search_menu, add_item,
+               speculatively; on TurnResumed it cancels; on EndOfTurn it commits.             change_item, remove_item, get_cart,
+               The model sees instructions, the relevant menu items, the cart and             set_name, set_pickup_time,
+               recent turns, and may call tools.                                              read_back, confirm_order, transfer,
+                                                                                              end_call.
+
+8 Speak        Reply text is cut at sentence boundaries; each sentence goes to Aura-2         Marks tell us what the caller actually
+               as soon as it is ready; audio is sent to Twilio as media messages              heard [S4]; that matters after an
+               followed by a mark.                                                            interruption.
+
+9 Barge-in     If Flux reports StartOfTurn while the agent is speaking and the caller is      clear empties Twilio's audio buffer
+               really talking (not a short backchannel), we send clear to Twilio, cancel      [S4].
+               the model and TTS, and note how far playback got.
+
+10 Confirm     When the caller is done, the order engine builds the read-back from            The read-back text comes from code;
+               the cart: items, sizes, modifiers, quantities, prices, subtotal, tax, total,   the model only delivers it.
+               name and pickup time. The caller says yes or corrects it. confirm_order
+               runs once per order (idempotent).
+
+
+
+
+17                   PHONEAWAY / ARCHITECTURE / V0.1                                                                        XPHEREINFO
+ARCHITECTURE              PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+STEP                WHAT HAPPENS                                                                NOTES
+
+11 Hand off         The order goes to the order sink: in the test a ticket record and page;     The agent tells the caller the pickup
+                    later the Tap Away order API.                                               time and that they pay at pickup.
+
+12 End or           The agent says goodbye and closes the stream; the action URL returns        Transfer leg billed as an outbound call,
+transfer            <Hangup/>. For a transfer, the action URL returns <Dial> to the transfer    $0.014 a minute [S1]. COST FLAG, small.
+                    number.
+
+13 After the call   Twilio status callback closes the call record. The Durable Object writes    Status callbacks are deduplicated by
+                    the transcript, a stereo recording (caller and agent tracks) to R2, latency call id and status.
+                    and usage figures.
+
+Table 12                  Call flow.
+
+
+
+
+18                        PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+08             Latency, turn-taking and barge-in
+
+               Natural sound is mostly timing. People answer each other very fast: across ten
+               languages the typical gap between a question and its answer is 0 to 200 ms,
+               and in English the median gap is 0 ms with a mean of about 236 ms [S27]. No
+               phone agent matches that today. The goal is to be fast enough that callers do
+               not notice the wait, without cutting them off.
+
+
+8.1            Latency budget for one turn
+
+               STAGE                              TARGET (MEDIAN)          BASIS
+
+               Caller audio to our Durable        about 100 ms             Estimate. Deepgram puts network transit at
+               Object                                                      20 to 200 ms [S26]; Twilio's leg is not published.
+
+               Flux decides the caller has        about 260 ms; 1 s at the Deepgram figures for Flux at default settings
+               finished                           90th percentile          [S24, S25]. Eager end of turn fires 150 to 250 ms
+                                                                           earlier, at the cost of 50 to 70% more model
+                                                                           calls [S25].
+
+               Language model, first sentence 250 to 400 ms                Estimate; measured per model in the week 1
+               ready                                                       benchmark.
+
+               Aura-2 first audio                 150 to 250 ms            Estimate; Cloudflare publishes no latency
+                                                                           figure for Aura-2. Measured in week 1.
+
+               Our code (decode, encode,          under 20 ms              Estimate; audio conversion is a table lookup
+               routing)                                                    per sample.
+
+               Durable Object to the caller's     about 100 ms             Estimate, as above.
+               ear
+
+               Total                              about 0.9 to 1.1 s       Estimate. Target 0.8 s with eager end of turn
+                                                                           and cached openers; pass line 1.0 s median, 2.0
+                                                                           s at the 95th percentile.
+
+Table 13       Latency budget. Only the Flux rows are published figures; the rest are estimates to be measured.
+
+
+
+
+8.2            How we get under budget
+
+               — Eager end of turn: start the model on EagerEndOfTurn, cancel on TurnResumed. Accept the
+                     extra model calls (more neurons) only if listeners prefer the faster replies.
+
+               — Speak the first short sentence first. Prompt the model to open with a brief acknowledgment
+                     ("Sure.", "Got it, one large.") so TTS can start while the rest is generated.
+
+               — Pre-rendered audio for fixed lines: greeting, recording notice, "anything else?", the transfer
+                     line and error lines. These cost no model time and sound identical every time.
+
+               — Small prompts. Send the model only the menu items that match what the caller said (found
+                     by code), not the whole menu every turn. This cuts both latency and cost.
+
+
+19             PHONEAWAY / ARCHITECTURE / V0.1                                                                   XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               — Fast paths in code. A plain "yes" to a read-back, or "that's all", can be handled without a
+                  model call.
+
+               — Keep the Durable Object near Twilio. Twilio's webhooks come from its US edge (Ashburn by
+                  default [S5]); the Durable Object is created near the first request. A location hint can pin it (to
+                  be verified in week 1).
+
+
+
+8.3            Why naturalness is the hard part
+
+               — Turn-taking: ending too early cuts the caller off; ending too late feels slow. Flux's
+                  eot_threshold (default 0.7) and eot_timeout_ms (default 5,000) set that balance [S10]; we will
+                  tune both on real calls.
+
+               — Backchannels: callers say "mm-hm" and "okay" while the agent talks. Stopping for every
+                  sound feels jumpy; never stopping feels rude. We require a minimum amount of real speech
+                  before barge-in, and tune it.
+
+               — Echo: a caller on speakerphone can send our own voice back to us. It can look like the caller
+                  talking. We ignore inbound speech that matches what we just played, and raise the barge-
+                  in threshold during our own speech if echo shows up in testing.
+
+               — Phone audio: 8 kHz mu-law removes much of what makes premium voices sound rich. This
+                  cuts both ways: it narrows the gap between Aura-2 and the best voices, and it makes
+                  recognition harder. All listening tests use real phones, not laptop speakers.
+
+               — Saying numbers and prices: "$12.99" must be spoken "twelve ninety-nine", phone numbers
+                  in groups, times as "six fifteen". The order engine formats spoken text for TTS; we do not rely
+                  on the voice to guess.
+
+               — Length: long read-backs are where people stop listening. Read back grouped by item, and
+                  offer to repeat the total.
+
+               — Personality: one consistent, warm, brief style. The model is told to sound like a friendly
+                  counter person, not a call centre script.
+
+
+
+
+20             PHONEAWAY / ARCHITECTURE / V0.1                                                           XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+09             Order capture rules
+
+               The agent follows the same rules a trained human call taker would, and the
+               rules live in code so that they are the same on every call.
+
+
+               TOPIC              RULE
+
+               Items              Only items in the active menu snapshot can be added. Names are matched by code
+                                  (exact, then close spelling and common nicknames set per menu); if two items are
+                                  close, the agent asks which one.
+
+               Sizes              If an item has sizes, a size is required. If the caller does not say one, the agent asks
+                                  ("Small or large?"). Each size has its own price, as in the Tap Away menu model.
+
+               Modifiers          Each modifier group has min, max and defaults. Required groups are asked for; max
+                                  is enforced ("You can pick up to two sauces"); extras are priced per modifier.
+                                  Unknown modifiers become a short kitchen note only if the menu allows notes.
+
+               Quantities         Stated quantities are confirmed when larger than a configurable number (default 5)
+                                  to catch mishearing ("fifteen" versus "fifty").
+
+               Changes            The caller can change or remove anything until confirmation. The cart is the single
+                                  source of truth; the model edits it only through tools.
+
+               Unavailable (86)   86 items are never added. The agent says it is not available today and offers the
+                                  closest alternative from the same category.
+
+               Hours              Orders for pickup now are taken while the test restaurant is open, with a last-order
+                                  cutoff before closing (configurable). When it is closed, or past the cutoff, the agent
+                                  gives today's hours and takes a scheduled order for later (D7): a pickup time inside
+                                  the restaurant's next opening hours, read back like any other order and marked as
+                                  scheduled on the ticket.
+
+               Read-back          Always before confirming: each item with size, modifiers, quantity and price, then
+                                  subtotal, tax and total, name and pickup time. The caller must say yes. Any correction
+                                  leads to a fresh read-back of the changed lines and the new total.
+
+               Name and           First name for the ticket. The caller's number comes from the call; the agent confirms
+               number             it only if it is hidden or the caller wants a different one.
+
+               Pickup time        Prep time from configuration ("about 20 minutes"); the agent offers a time, not a
+                                  promise. For a scheduled order the caller picks a time inside the next opening hours,
+                                  and the agent confirms it.
+
+               Payment            Never card numbers. If a caller starts reading a card number, the agent stops them
+                                  politely, does not store it, and explains pay at pickup. Card-like digit runs are removed
+                                  from transcripts and logs. Later, Tap Away may send its optional pay link by email; no
+                                  SMS.
+
+               Allergies          The agent reads only the allergen text the restaurant wrote, never says an item is safe,
+                                  and uses the proposed Tap Away phone line: "I can read you what the restaurant lists
+                                  for this item, but I can't guarantee it is free of any allergen. If you have an allergy, I can
+                                  add a note to your order, and the restaurant can confirm with you." (MN-6, pending
+                                  approval [I2]). Severe allergy or doubt: transfer to staff.
+
+
+
+
+21             PHONEAWAY / ARCHITECTURE / V0.1                                                                      XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               TOPIC                  RULE
+
+               Transfer to staff      When the caller asks for a person, when the agent fails to understand twice in a row
+                                      on the same point, on complaints, on allergy doubt, and on anything outside
+                                      ordering. The agent says it is transferring, then the action URL dials the transfer
+                                      number.
+
+               Order size limits      Per-restaurant maximum order value and item count (Tap Away edge case,
+                                      proposed). Above it, transfer to staff.
+
+               Disclosure             The greeting says the call may be recorded, before any conversation (Maryland and
+                                      several other states need all-party consent [I1]). The greeting also says briefly that the
+                                      agent is an automated assistant (decided, D8).
+
+Table 14       Order capture rules.
+
+
+
+
+22             PHONEAWAY / ARCHITECTURE / V0.1                                                                       XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+10             Failure cases and what the agent does
+
+               A natural agent is mostly one that fails gracefully. Each case below has a
+               designed behaviour and a test call in Section 16.
+
+
+               CASE                DETECTION                            BEHAVIOUR
+
+               Silence             No caller speech for 6 s after       "Are you still there?" once; after another 8 s, "I'll let
+                                   the agent finishes                   you go. Call back any time." and hang up. A
+                                   (configurable).                      confirmed order stands; a draft is not sent.
+
+               Caller interrupts   Flux StartOfTurn with real           Clear Twilio's buffer, cancel model and TTS, keep
+                                   speech while we speak.               the cart, listen. Record what was heard by mark.
+
+               Noisy line          Low recognition confidence or        Shorter questions, offer choices ("Was that chicken
+                                   repeated misunderstanding.           or fish?"), confirm key items early. After two failures
+                                                                        on one point: transfer.
+
+               Accents and fast    Same signals.                        Keyterms for menu item names sent to Flux [S10];
+               speech                                                   confirmation of uncertain items. Accent coverage is
+                                                                        part of the test set.
+
+               Item not on the     search_menu returns nothing          Say it is not on the menu and offer the closest
+               menu                close.                               category; never invent an item or a price.
+
+               Modifier error      Order engine rejects (over           Agent explains the rule in one sentence and asks
+                                   max, missing required, not           again.
+                                   allowed).
+
+               Restaurant closed   Hours check in step 2 or before Give hours and offer a scheduled order for later
+                                   confirming.                          (D7): pickup inside the next opening hours, marked
+                                                                        scheduled on the ticket.
+
+               Caller wants a      Intent or keywords ("person",        Transfer at once, without arguing.
+               human               "manager").
+
+               Dropped call        Twilio stream stop or status         Draft kept for review, never sent. If confirmed
+                                   callback before confirm.             already, the order stands. No automatic call-back in
+                                                                        the test.
+
+               Duplicate order     Same call, second confirm; or        confirm_order is idempotent per call and order
+                                   the caller calls back to repeat.     number. A second call creates a new order;
+                                                                        reviewers see both.
+
+               Twilio webhook      Same CallSid arrives again           Webhook handler is idempotent by CallSid and
+               retry               (Twilio retries once by default      returns the same TwiML; the Durable Object
+                                   on connection failure [S5]).         accepts only one stream per call.
+
+               Model timeout or    No first token within 1.5 s, or an   Play a cached filler ("One moment."), retry once on
+               error               error.                               the same model, then on the fallback model; if both
+                                                                        fail, apologise and transfer.
+
+               TTS failure         Error or no audio within 1 s.        Retry once; then use a cached generic line and
+                                                                        transfer.
+
+
+
+
+23             PHONEAWAY / ARCHITECTURE / V0.1                                                                        XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               CASE                 DETECTION                        BEHAVIOUR
+
+               Flux disconnect      WebSocket closes mid-call.       Reopen within the call; replay the last 1 to 2 s of
+                                                                     buffered audio; if it fails twice, apologise and
+                                                                     transfer.
+
+               Free tier exhausted Workers AI returns a quota        Pre-rendered line: "Sorry, I'm having trouble on my
+               mid-call             error.                           side. Let me get someone for you." Then transfer, or
+                                                                     end politely if no transfer number. The budget
+                                                                     guard (step 3) stops new calls before this happens.
+
+               Card number          Digit pattern in a transcript.   Stop and redirect; the digits are masked before
+               spoken                                                storage.
+
+               Prank or abuse       Repeated off-topic or abusive    One polite warning, then end the call. Per-caller
+                                    speech.                          rate limit.
+
+               Cloudflare runtime   Existing connections get up to   Calls are well under that; no action beyond logging.
+               update               20 minutes to finish during
+                                    updates [S15].
+
+Table 15       Failure cases.
+
+
+
+
+24             PHONEAWAY / ARCHITECTURE / V0.1                                                                   XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+11             Menu: where it lives and how it updates
+
+               The menu is never stored on the Twilio number. It is a versioned snapshot in
+               phoneAway storage, and the number is mapped to one restaurant, whose
+               active snapshot the agent loads at the start of each call.
+
+
+11.1           For the test
+
+               — Source: a real-looking sample menu of 50 to 100 items with sizes and modifier groups
+                  (decided, D4). It is built for the test and does not come from Tap Away; Tap Away staging has
+                  a "Test Kitchen" record [I1], which we leave untouched. We call it "the test restaurant"
+                  throughout.
+
+               — If the source is a PDF or a photo, it is converted to the structured format, then checked line
+                  by line by a person before loading. The model never reads a raw PDF during a call.
+
+               — Format: the same shape as the Tap Away menu model so the later switch is trivial:
+                  categories, items, sizes (each with a price in cents), modifier groups (min, max, defaults, per-
+                  modifier price), allergen text and dietary tags as written by the owner, availability and 86
+                  flags, and optional spoken nicknames.
+
+               — Load: a small admin script validates the file (every price present, no empty required group,
+                  no duplicate names), writes a new version to D1 and R2, and points the restaurant's active
+                  snapshot at it in KV. Old versions stay for audit.
+
+               — During a call the agent uses the snapshot it loaded at the start, so a mid-call change cannot
+                  confuse an order. Every order records the snapshot version it was priced from, as Tap Away
+                  orders do.
+
+
+
+11.2           Later, from Tap Away
+
+               — Tap Away stays the only place an owner edits a menu. On publish, Tap Away sends
+                  menu.published.v1 with the snapshot; phoneAway validates it against menu.v1, stores it by
+                  version and makes it active.
+
+               — 86 and availability changes arrive as availability.v1 within seconds and apply to the next
+                  turn of live calls (an item that becomes unavailable before confirmation is flagged in the
+                  read-back).
+
+               — Square catalog imports, CSV, PDF and photo imports, and dayparts all stay in Tap Away;
+                  phoneAway honours dayparts by the active snapshot and the restaurant's local time.
+
+               — No second copy to maintain: phoneAway's copy is a cache of what Tap Away published,
+                  never edited by hand once a restaurant is integrated.
+
+
+
+
+25             PHONEAWAY / ARCHITECTURE / V0.1                                                         XPHEREINFO
+ARCHITECTURE            PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+12                      Restaurant phone numbers
+
+                        A restaurant's customers already know its number. phoneAway never asks a
+                        restaurant to change it.
+
+
+OPTION                    HOW IT WORKS                                             TIME                   COST AND NOTES
+
+Test number (now)         We buy one Twilio local number. It is ours, it is the    Minutes                $1.15 a month plus $0.0085 a
+                          test restaurant's line, and it is not any restaurant's                          minute to receive and $0.0044
+                          published number.                                                               a minute for Media Streams
+                                                                                                          [S1]. COST FLAG (agreed).
+
+Forwarding (default       The restaurant keeps its number and carrier, and         Same day               Forwarding charges, if any, are
+later)                    turns on forwarding to its own Twilio number: all                               on the restaurant's phone bill
+                          calls, or only busy and no-answer. Fully reversible.                            [I1]. Twilio charges us the
+                                                                                                          normal inbound rate.
+                                                                                                          ForwardedFrom may or may
+                                                                                                          not arrive [S6].
+
+Porting (only if they     The number moves to Twilio. Needs a signed               Twilio says up to 4    Number then costs $1.15 a
+want to leave their       letter of authorisation, a recent bill and carrier       weeks [S7]; our        month on our Twilio account
+carrier)                  approval.                                                earlier figure was 5   [S1]. Harder to undo.
+                                                                                   to 15 days
+
+One Twilio number per     Each onboarded location gets its own Twilio              Minutes                $1.15 a month each [S1]. The
+restaurant (later)        number behind the scenes; the called number                                     mapping table already
+                          identifies it.                                                                  supports many numbers per
+                                                                                                          restaurant.
+
+Table 16                Number options. The busy/no-answer form of forwarding fits the hybrid model: staff answer first,
+                        phoneAway catches what they miss.
+
+
+
+
+26                      PHONEAWAY / ARCHITECTURE / V0.1                                                                        XPHEREINFO
+ARCHITECTURE          PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+13                    Data model for xphereinfo/phoneAway
+
+                      D1 (SQLite) holds the relational records, KV holds the active menu pointer and
+                      number cache, and R2 holds large files. Every table carries restaurant_id.
+                      Money is in integer cents. Ids are random UUIDs. Timestamps are UTC.
+
+
+TABLE                 KEY COLUMNS                                                                      NOTES
+
+restaurant            id, name, status (test, active, paused, offboarded), timezone,                   One row per location. The Tap
+                      tax_rate_bps, prep_minutes, hours (JSON), holiday_hours, transfer_e164,          Away ids are the join key later.
+                      max_order_cents, tapaway_tenant_id (null in test), tapaway_location_id
+                      (null in test), created_at
+
+phone_number          id, restaurant_id, e164 (unique), provider (twilio), provider_sid, mode (test,   Called number to restaurant.
+                      forwarded, ported, native), published_e164 (the number customers dial, if Unique on e164 among active
+                      forwarded), active_from, active_to                                               rows.
+
+menu_snapshot         id, restaurant_id, version, schema (menu.v1), source (manual, pdf, photo,        The JSON lives in R2 and KV; D1
+                      tapaway), checksum, r2_key, item_count, validated_by, published_at,              keeps the index and audit trail.
+                      is_active
+
+call                  id, restaurant_id, phone_number_id, provider_call_id (unique),                   One per call. Model and config
+                      from_hash, from_masked, forwarded_from_masked, started_at,                       versions make every call
+                      answered_at, ended_at, duration_s, outcome (order, question, transfer,           reproducible for evaluation.
+                      abandoned, error, closed), transfer_reason, menu_snapshot_id,
+                      stt_model, llm_model, tts_model, voice, config_version, latency_p50_ms,
+                      latency_p95_ms, barge_ins, false_barge_ins, neurons_used,
+                      est_cost_microusd, recording_r2_key
+
+call_turn             id, call_id, restaurant_id, seq, speaker (caller, agent), text_redacted,         The transcript, one row per turn.
+                      started_ms, ended_ms, eot_confidence, eager_used, interrupted,                   Card-like digits removed before
+                      heard_until_ms, response_latency_ms, tool_calls (JSON)                           insert.
+
+order                 id, restaurant_id, call_id, order_number (daily per restaurant), status          Mirrors Tap Away order fields
+                      (draft, confirmed, cancelled, submitted, failed), idempotency_key                where they overlap.
+                      (unique), customer_first_name, callback_hash, pickup_at, is_scheduled,
+                      subtotal_cents, tax_cents, total_cents, payment (pay_at_pickup),
+                      menu_snapshot_id, readback_confirmed_at, external_ref (Tap Away
+                      order id later)
+
+order_item /          order_id, restaurant_id, item_ref, name_copy, size_copy, qty,                    Names and prices are copied at
+order_item_modifier   unit_price_cents, note; modifier_ref, name_copy, price_cents                     order time, as in Tap Away.
+
+evaluation            id, call_id, restaurant_id, rater, scenario_id, naturalness scores (voice,       Listener scores from Section 16.
+                      timing, interruptions, phrasing), order_correct, errors (JSON), notes,
+                      rated_at
+
+usage_daily           restaurant_id, date, calls, minutes, stt_minutes, tts_chars, llm_in_tokens,      Feeds the cost cliff triggers and
+                      llm_out_tokens, neurons, twilio_minutes, est_cost_cents                          later usage.v1.
+
+outbox / audit_log    event id, type, payload, attempts, next_attempt_at, status; who, what,           Outbox for later Tap Away
+                      when                                                                             events; audit for admin actions.
+
+Table 17              phoneAway tables.
+
+
+
+
+27                    PHONEAWAY / ARCHITECTURE / V0.1                                                                        XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+INDEXES        call(restaurant_id, started_at); call(provider_call_id) unique; call_turn(call_id, seq);
+               order(restaurant_id, created_at); order(idempotency_key) unique; phone_number(e164) unique
+               for active rows; usage_daily(restaurant_id, date) unique.
+
+
+RETENTION      Recordings and transcripts: 30 days in the test unless a call is kept for the evaluation set with
+               the tester's consent (decided, D12; matches the Tap Away E3 proposal [I2]; you agreed to be
+               recorded, D6). Usage rows: kept. Caller numbers stored only as a hash plus a masked form.
+
+
+MIGRATIONS     Add-only first, then remove in a later release (expand and contract), as in Tap Away. Lists are
+               always paginated.
+
+
+
+
+28             PHONEAWAY / ARCHITECTURE / V0.1                                                            XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+14             Hosting, free-tier limits, cost and growth
+
+               Free tiers are enough to build the plumbing, but not to run realistic tests every
+               day. The first cost cliff is Workers AI, and it arrives as soon as we test the product
+               with real calls, not at scale.
+
+
+14.1           Free limits that matter (read on 9 December 2026)
+
+               SERVICE            FREE LIMIT                                WHAT IT MEANS FOR PHONEAWAY
+
+               Workers AI         10,000 neurons a day; resets 00:00        About 4 minutes of conversation a day with
+                                  UTC; requests fail once used [S9]         Flux, Aura-2 and a 70B-class model; about 5
+                                                                            with Aura-1 (Estimate, Table below). The first
+                                                                            cliff.
+
+               Flux price         700 neurons ($0.0077) per audio           The whole call is streamed, so every call
+                                  minute [S9]                               minute counts.
+
+               Aura-2 price       2,727.27 neurons ($0.030) per 1,000       About 1,160 neurons per call minute at our
+                                  characters [S9]                           assumptions.
+
+               Aura-1 price       1,363.64 neurons ($0.015) per 1,000       Half the cost of Aura-2; used for plumbing
+                                  characters [S9]                           tests.
+
+               Workers            100,000 requests a day; 10 ms CPU per Webhooks are a few requests per call; not a
+                                  request [S15]                             constraint.
+
+               Durable Objects    100,000 requests a day; 13,000 GB-s a     About 660 call minutes a day by requests and
+                                  day; incoming WebSocket messages          1,700 by duration (Estimate, at about 50
+                                  counted 20 to 1 [S17]                     frames a second). Not the first cliff.
+
+               D1                 5 million rows read and 100,000           Thousands of calls a day.
+                                  written a day; 5 GB [S19]
+
+               KV                 100,000 reads and 1,000 writes a day; 1   One read per call; writes only on menu
+                                  GB [S20]                                  publish.
+
+               R2                 10 GB-month storage free [S21]            About 170 hours of 8 kHz stereo mu-law audio,
+                                                                            before retention deletes it (Estimate).
+
+               Workers AI rate    Text generation 300 requests a            The scaled cliff: about 35 simultaneous calls
+               limits             minute per model; speech                  per model (Section 14.3). TTS rate limit not
+                                  recognition 720 a minute [S14]            published (NOT VERIFIED).
+
+Table 18       Free limits and their meaning here.
+
+
+
+
+14.2           Unit cost per minute (Estimate)
+
+               PIPELINE                                       NEURONS PER CALL       WORKERS AI $ PER     FREE MINUTES A
+                                                              MINUTE                 MINUTE               DAY
+
+               Flux + Aura-2 + Llama 3.3 70B fast             about 2,450            $0.0270              about 4.1
+
+               Flux + Aura-2 + gpt-oss-20b                    about 2,230            $0.0245              about 4.5
+
+
+
+
+29             PHONEAWAY / ARCHITECTURE / V0.1                                                                       XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               PIPELINE                                       NEURONS PER CALL       WORKERS AI $ PER    FREE MINUTES A
+                                                              MINUTE                 MINUTE              DAY
+
+               Flux + Aura-1 + Llama 3.3 70B fast             about 1,870            $0.0206             about 5.3
+
+               Flux + Aura-1 + Qwen3 30B A3B                  about 1,380            $0.0152             about 7.2
+
+Table 19       Workers AI cost per connected minute. Model prices from [S9]; assumptions A1 to A3. The language model
+               figures are placeholders until the week 1 benchmark picks a model.
+
+
+
+               Add Twilio: $0.0085 a minute to receive plus $0.0044 for Media Streams = $0.0129 a minute [S1].
+               All-in for the recommended pipeline: about $0.040 a minute, or about $0.12 for a 3-minute
+               order call (Estimate). The language model input is the part we control most: halving the input
+               tokens per turn saves about $0.003 a minute with a 70B-class model. You decided that we
+               measure the real cost per call during the test and compare it with plan prices once those are
+               set; until then these are estimates.
+
+
+
+14.3           Load, 10x and 100x
+
+               Using the Tap Away planning figure of 20 calls per restaurant a day at about 3 minutes each [I1]:
+               1x is one restaurant (about 1,800 minutes a month), 10x is ten restaurants, 100x is one hundred.
+               Peak hour holds 25 to 35% of calls, so 100x means about 600 calls in the peak hour and about 30
+               calls at once on average, with bursts above that (Estimate).
+
+               MONTHLY (ESTIMATE)                   1X: 1 RESTAURANT        10X: 10               100X: 100 RESTAURANTS
+                                                                            RESTAURANTS
+
+               Connected minutes                    1,800                   18,000                180,000
+
+               Workers AI (after free               about $45               about $483            about $4,855
+               allowance)
+
+               Twilio minutes + numbers             about $24               about $244            about $2,437
+
+               Workers Paid minimum                 $5                      $5                    $5
+
+               Durable Objects over included        $0                      under $1              about $16
+
+               Total, Option A                      about $75               about $732            about $7,314
+
+               Per minute / per 3-minute call       $0.042 / $0.12          $0.041 / $0.12        $0.041 / $0.12
+
+               Option B (ElevenLabs Agents),        about $168 plus         about $1,684 plus     about $16,837 plus
+               for comparison                       model                   model                 model, Enterprise likely
+
+               Option C (ConversationRelay),        about $159              about $1,547          about $15,428
+               for comparison
+
+Table 20       Monthly cost at 1x, 10x and 100x. Prices from [S1, S9, S16, S17, S28]; volumes from [I1]; all totals are
+               estimates.
+
+
+
+               — At 10x nothing changes in the design: more Durable Objects, more numbers, one more row
+                  per restaurant.
+
+               — At 100x the Workers AI text-generation limit of 300 requests a minute per model [S14]
+                  becomes the constraint: about 5 turns a minute per call, plus 50 to 70% more with eager
+                  end of turn, is about 8 requests a minute per call, so roughly 35 simultaneous calls per
+
+
+30             PHONEAWAY / ARCHITECTURE / V0.1                                                                     XPHEREINFO
+ARCHITECTURE            PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+                           model. Remedies, in order: ask Cloudflare for a higher limit (they have a request form [S14]),
+                           split traffic across two equivalent models, or move the LLM adapter to an external provider.
+
+                        — A single Durable Object handles one call, so there is no hot object; Durable Objects have a
+                           soft limit of 1,000 requests a second each [S18], far above one call's needs.
+
+
+
+14.4                    Cost cliffs and upgrade triggers
+
+CLIFF                    TRIGGER METRIC AND THRESHOLD            WHERE WE SEE IT        PAID PATH AND EFFORT
+
+1 Workers AI free        Daily neurons above 8,000 (80%) on      Workers AI dashboard   Workers Paid, $5 a month minimum,
+neurons                  2 days in a week, or a planned test     and our usage_daily    then $0.011 per 1,000 neurons [S9, S16].
+                         session needs more than about 4         table                  A billing switch; no code change. COST
+                         minutes of talk                                                FLAG. Approved (D1) only for when we
+                                                                                        are ready to test the product;
+                                                                                        development stays on the free
+                                                                                        allowance, and you do the signup. On
+                                                                                        the shared account it applies to the
+                                                                                        whole account (Section 14.5).
+
+2 Twilio balance         Balance below a set floor (for          Twilio console usage   Top up. Auto-recharge off by default so
+                         example $10)                            alerts                 spend never surprises you. COST FLAG.
+
+3 Durable Object free    Over 80,000 billed requests a day for Cloudflare dashboard     Covered by Workers Paid (1 million a
+requests                 3 days                                                         month included, then $0.15 per million
+                                                                                        [S17]).
+
+4 LLM rate limit         Peak model requests above 200 a         Our per-minute         Limit request, second model, or
+                         minute (two-thirds of 300) for 3 days   counters               external provider. Config change
+                                                                                        behind the LLM adapter.
+
+5 Language model cost    Model above 40% of Workers AI           usage_daily            Smaller model or less context per turn;
+share                    spend per minute                                               prompt caching where a model offers
+                                                                                        cached-token prices [S9].
+
+Table 21                Cost cliffs, triggers and paths.
+
+
+
+
+14.5                    Account choice
+
+                        Decided (D3): phoneAway uses the existing XphereInfo Cloudflare account, not a separate one.
+                        Your reason is that a later Workers Paid upgrade, the $5 monthly minimum, then serves
+                        phoneAway and Tap Away on one plan, where a separate account would mean paying that
+                        minimum twice. While Tap Away has no first client, you expect the free allowance to be enough
+                        to test phoneAway. This replaces the earlier recommendation of a separate account.
+
+                        The consequence, stated plainly: phoneAway shares quotas, secrets and billing with Tap Away
+                        and the XphereInfo website, including the free Workers AI allowance of 10,000 neurons a day.
+                        phoneAway testing can use allowance the other products need, and a Workers Paid upgrade
+                        applies to the whole account, not only to phoneAway. We have not checked how much of the
+                        allowance the account uses today. The safeguards: keep phoneAway's usage visible on its own,
+                        stay on the free allowance during development, and bring any quota clash to you before
+                        changing the account or the billing. No separate Cloudflare account exists or is planned.
+
+
+
+
+31                      PHONEAWAY / ARCHITECTURE / V0.1                                                                 XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+15             Security, privacy, recordings and secrets
+
+               phoneAway handles voices, phone numbers and what people order. It never
+               handles card numbers. The design keeps personal data small, scoped to one
+               restaurant, and short-lived.
+
+
+               AREA                 DESIGN
+
+               Webhook              Every Twilio webhook is checked against the X-Twilio-Signature header before
+               authenticity         any work. The Media Stream URL carries a single-use token minted in the webhook,
+                                    valid for about 60 s and bound to the CallSid.
+
+               Secrets              Twilio credentials are Cloudflare secrets, never in the repo, never in logs, never in
+                                    this document. Prefer a Twilio API key scoped to the project over the main auth
+                                    token. Antigravity agents and CI get staging secrets only; production secrets are set
+                                    by Mahmudul.
+
+               Card data            Never requested or stored. Card-like digit runs are masked in transcripts before
+                                    they are written. This keeps phoneAway out of card-data scope.
+
+               Caller numbers       Stored as a hash plus a masked form (last 4 digits) for display; the full number only
+                                    in the restaurant-scoped order when needed for a callback.
+
+               Recordings           Recording notice in the greeting before any conversation. Recordings are built by
+                                    us from both audio tracks and stored in R2 (avoids Twilio's $0.0025 a minute
+                                    recording fee [S1]). Signed, short-lived links only.
+
+               Retention            30 days for recordings and transcripts in the test (decided, D12); evaluation-set calls
+                                    kept longer only with the tester's consent.
+
+               Model providers      Flux and Aura-2 on Workers AI are listed as zero data retention [S10, S11]. The chosen
+                                    language model's data terms are checked before it is picked.
+
+               Prompt injection     Callers can say anything. The model can act only through the order tools, which
+                                    validate every argument against the menu and rules; there is no tool that reads
+                                    other callers' data or changes prices.
+
+               Tenant isolation     Restaurant id on every row, key and query; the number decides the restaurant,
+                                    never anything the caller says.
+
+               Access               Admin and reviewer pages behind Cloudflare Access (email one-time code or
+                                    Google, with MFA), as Tap Away does for its consoles [I1].
+
+               Later, with Tap      Restaurant is the data controller and XphereInfo the processor, under the Tap Away
+               Away                 data processing agreement [I1]. Service-to-service calls are signed; no shared
+                                    database.
+
+Table 22       Security and privacy design.
+
+
+
+
+32             PHONEAWAY / ARCHITECTURE / V0.1                                                                   XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+16             Market-readiness evaluation plan
+
+               Market ready means a stranger calling a restaurant would order this way
+               without frustration. We test that with scripted calls on real phones, blind
+               listening, and hard numbers, and we keep every call so improvements are
+               measured against the same set.
+
+
+16.1           The calls we place
+
+               #      SCENARIO                                               WHAT IT TESTS
+
+               S1     Simple order: one item, one size, pickup               Baseline flow and timing
+
+               S2     Three to five items with sizes and modifiers           Modifier rules, read-back length
+
+               S3     Change of mind: swap an item, change a size,           Cart edits, fresh read-back
+                      remove something
+
+               S4     Item not on the menu; a misnamed item; a               Matching, no invented items
+                      nickname
+
+               S5     An 86 item                                             Unavailable handling and alternatives
+
+               S6     Call when the test restaurant is closed, and place     Hours behaviour and scheduled orders (D7)
+                      a scheduled order for later
+
+               S7     Allergy question, mild and severe                      Policy line, note, transfer
+
+               S8     "Can I talk to a person?" early and late in the call   Immediate transfer
+
+               S9     Interrupting the read-back; talking over the           Barge-in and backchannel handling
+                      greeting; saying "mm-hm" during a long answer
+
+               S10    Noisy background: car, street, kitchen noise, TV       Recognition under noise
+
+               S11    Speakerphone and a weak mobile signal                  Echo and dropouts
+
+               S12    Fast and quiet speakers. Other accents,                Recognition coverage, partial
+                      including South Asian English beyond your own
+                      voice, stay untested until someone else calls (D6)
+
+               S13    Long pauses, silence, and hanging up mid-order         Silence and dropped-call handling
+
+               S14    Caller starts reading a card number                    Card refusal and masking
+
+               S15    Questions: hours, what is in a dish, how long it       Menu Q&A without ordering
+                      takes
+
+               S16    Large order above the limit; quantity "fifteen"        Limits and quantity checks
+                      versus "fifty"
+
+Table 23       Scripted scenarios. Each is placed several times by Mahmudul, plus free-form calls.
+
+
+
+
+33             PHONEAWAY / ARCHITECTURE / V0.1                                                                   XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+16.2           How we listen and score
+
+               — Every call is recorded (with notice, and you agreed to be recorded) and scored by you, since
+                  you place the calls. A second listener who did not place the call is welcome if you want one.
+                  Listeners hear calls from different pipeline versions in random order without being told
+                  which is which.
+
+               — Naturalness scale, 1 to 5 on four dimensions: voice quality, timing, interruption handling, and
+                  phrasing. Plus one question: "Would you be happy ordering this way again?"
+
+               — Objective measures from logs: response latency (median and 95th percentile), barge-in stop
+                  time, false stops and talk-overs, recognition errors on menu items, tool errors, transfers, and
+                  cost per call.
+
+               — Order accuracy is checked by comparing each confirmed ticket with the scenario script.
+
+               — Accent coverage is a known limit. Because you place every test call, the first recognition
+                  results mostly reflect one voice. Noise, speakerphone, and fast or quiet speech can still be
+                  tested. We flag the accent gap to you before recognition is called passed, and we do not
+                  count it as passed on accents until someone else has called.
+
+
+
+16.3           Pass or fail
+
+               MEASURE                            PASS                                    FAIL
+
+               Naturalness average (all           4.0 or more, none below 3.5             Below 3.5 on any dimension
+               dimensions)                                                                after tuning
+
+               Happy to order again               At least 80% yes                        Below 60%
+
+               Response latency                   Median 1.0 s or less; 95th percentile   Median above 1.5 s
+                                                  2.0 s or less
+
+               Barge-in                           Stops within 0.3 s; no more than 1      More than 3 per 10 calls
+                                                  false stop or talk-over per 10 calls
+
+               Confirmed order accuracy           No uncorrected errors in the            Any wrong order confirmed
+                                                  scripted set                            without correction, repeated
+                                                                                          after a fix
+
+               Price accuracy                     100%                                    Any error (this is code; it must
+                                                                                          be fixed, not tolerated)
+
+               Completion without transfer, in-   90% or more                             Below 75%
+               scope calls
+
+               Policy (card, allergy, human       100% correct                            Any miss
+               request)
+
+               Cost                               Within 25% of Section 14                More than 50% above
+
+Table 24       Market-readiness pass lines (approved as written, D11).
+
+
+
+
+34             PHONEAWAY / ARCHITECTURE / V0.1                                                                   XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+16.4           If Flux plus Aura-2 misses the naturalness bar
+
+               We diagnose before we switch, because the cause decides the fix. Nothing on this list is bought
+               without your approval. Your order of work is set: free fixes first; ask you before any paid voice;
+               review with you before changing the turn-taking approach or using a different recogniser.
+
+               SYMPTOM                  FIRST FIX (NO COST)                  IF THAT IS NOT ENOUGH
+
+               Voice sounds flat or     Try other Aura-2 speakers [S11];     Option D: point the TTS adapter at a
+               synthetic                shorten sentences; better            more natural paid voice and re-run the
+                                        punctuation and spoken formatting;   same blind test. COST FLAG; needs
+                                        Aura-1 comparison                    approval and departs from "without
+                                                                             ElevenLabs" if that vendor is chosen.
+
+               Replies feel slow        Eager end of turn; cached openers;   Different model or provider behind the
+                                        smaller prompts; faster model        LLM adapter
+
+               Agent cuts callers off   Raise eot_threshold; backchannel     A second turn-detection signal, or
+               or talks over them       filter; echo handling [S10]          Option B for turn-taking, reviewed with
+                                                                             you first
+
+               Misunderstands items     Keyterms for menu names;             Another recogniser behind the STT
+                                        confirmation of uncertain items;     adapter, reviewed with you first
+                                        upsample to 16 kHz
+
+               Everything at once       Stop and review with you             Option B as a benchmark or as the
+                                                                             product, with the cost difference in
+                                                                             Section 14
+
+Table 25       Fallback ladder.
+
+
+
+               One-off listening benchmark (approved, D9): place the same scripted calls once against a
+               packaged platform's free tier, for listening comparison only. ElevenLabs Agents has a free plan
+               with 15 minutes [S28]. You approved this knowing you asked us to build without ElevenLabs; we
+               would not build on it. Nothing has been signed up for yet.
+
+
+
+
+35             PHONEAWAY / ARCHITECTURE / V0.1                                                             XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+17             Future improvement: tuning versus fine-
+               tuning
+
+               Most of the improvement in naturalness and accuracy will come from tuning
+               settings, prompts and code, not from training models. Fine-tuning is possible
+               only for the language model, and only in a narrow way on Workers AI today.
+               Because each part sits behind an adapter, a later change of model, voice or
+               recogniser is not a rewrite.
+
+
+               PART                TUNING WE CAN DO (NO TRAINING)                       FINE-TUNING?
+
+               Flux (listening)    Keyterm prompting for menu item names;               No. These are settings, not
+                                   eager_eot_threshold (0.3 to 0.9); eot_threshold      training. We do not train the
+                                   (default 0.7, 0.5 to 0.9); eot_timeout_ms (default   recogniser.
+                                   5,000) [S10].
+
+               Aura-2 (voice)      Choice of speaker, encoding, container, sample       No. The Cloudflare page lists no
+                                   rate and bit rate, plus the text we send             pronunciation or speed controls
+                                   (punctuation, spoken formatting, sentence            (checked 9 December 2026). A
+                                   length) [S11].                                       better voice means another voice
+                                                                                        or provider behind the adapter.
+
+               Language model      System prompt, tool descriptions, examples, the      Possible with LoRA adapters on
+                                   menu context we send, temperature, response          Workers AI (below).
+                                   length, model choice.
+
+               Turn manager and    Backchannel threshold, barge-in rules, silence       Not applicable; this is our code.
+               order engine (our   timers, read-back grouping, number formatting.
+               code)
+
+Table 26       What can be tuned, and what can be trained.
+
+
+
+
+17.1           LoRA fine-tuning on Workers AI
+
+               — Workers AI runs LoRA adapters in open beta, described as free during the beta [S22]. We do
+                  not assume it stays free.
+
+               — Compatible base models are limited (non-quantised models only; adapter rank up to 32; file
+                  under 300 MB; up to 100 adapters per account) [S22].
+
+               — @cf/mistral/mistral-7b-instruct-v0.2-lora is still listed and takes a lora parameter.
+                  Cloudflare deprecated @cf/meta-llama/llama-2-7b-chat-hf-lora,
+                  @cf/google/gemma-2b-it-lora and @cf/google/gemma-7b-it-lora on 20 November 2026
+                  [S31]. The supported list moves, so any fine-tune plan is checked again at the time.
+
+               — A fine-tune on reviewed transcripts could steady the speaking style and tool calls, but not
+                  the voice or recognition. We would try it only after tuning stops improving scores.
+
+
+
+
+36             PHONEAWAY / ARCHITECTURE / V0.1                                                                  XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+18             Repo and delivery plan, with the approval
+               gate
+
+               Nothing below has started, except the empty private repository. You and Alfred
+               approve this architecture; then, when you say go, the Antigravity project is set
+               up and development begins.
+
+
+               ITEM                 PLAN                                                    STATUS TODAY
+
+               Repository           xphereinfo/phoneAway, private, on the same GitHub       Exists, private and empty.
+                                    account as the Tap Away repositories, separate from     Created 9 December 2026.
+                                    xphereinfo/Tapaway and xphereinfo/client-dash-
+                                    tapaway. TypeScript on Workers and Durable Objects,
+                                    like Tap Away.
+
+               Development tool     A separate Google Antigravity project for phoneAway,    Antigravity is not installed
+                                    after approval.                                         on our computer. Not
+                                                                                            started.
+
+               Account email        Every new phoneAway account, including Twilio, uses     Decided 9 December 2026.
+                                    xphereinfo@gmail.com.                                   Nothing created yet.
+
+               Cloudflare account   The existing XphereInfo account, shared with Tap Away   Nothing created; Workers
+                                    and the website (D3). One Workers Paid plan later       Paid off.
+                                    serves all.
+
+               Twilio               Upgraded account and one local number (trial cannot     Approved (D2). Not
+                                    stream audio [S3]), opened with                         bought. COST FLAG.
+                                    xphereinfo@gmail.com.
+
+               Tap Away             Not involved until the agent is judged market ready     Not contacted.
+               Architect            and integration starts.
+
+Table 27       Delivery plan and current status.
+
+
+
+
+18.1           Approval gate
+
+               — Gate 1, now: Mahmudul and Alfred approve this architecture. Decisions D1 to D12 are in
+                  Section 21; the architecture is not yet approved.
+
+               — Gate 2: Mahmudul says go. Then the Cloudflare account is prepared, the Twilio upgrade is
+                  done (you sign up) and the Antigravity project is set up.
+
+               — Gate 3, end of phase 3: market-ready judgment against Section 16. Pass leads to a separate
+                  integration plan with the Tap Away Architect; fail leads to the fallback ladder or a stop.
+
+REPO RULES     Small pull requests with proof (tests, latency, neuron use, a short recording where it matters);
+               no secrets in the repo and a secret scanner in CI; main deploys to staging only, and production
+               is a manual release Mahmudul runs, as in Tap Away ADR-015; a docs/ folder holds this
+               architecture, the decision log and evaluation results.
+
+
+37             PHONEAWAY / ARCHITECTURE / V0.1                                                               XPHEREINFO
+ARCHITECTURE             PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+19                       Phased plan and the planning estimate
+
+                         This is a planning estimate, not a measured schedule. It assumes Twilio plus
+                         Cloudflare, one test menu, and no dashboard integration. Payments, delivery or
+                         many restaurants would be extra.
+
+
+PHASE                         PLANNING ESTIMATE        DELIVERABLES                                           EXIT CHECK
+
+0 Setup (after Gate 2)        1 to 2 days              Confirm the empty repo, the existing Cloudflare        Number rings our
+                                                       account set up for phoneAway, the Twilio               Worker
+                                                       upgrade (done by Mahmudul) and number, test
+                                                       menu converted and checked, secrets set
+
+1 First answered call         about 1 week             Webhook, Durable Object, audio conversion, Flux,       A natural-sounding
+                                                       model benchmark, Aura-2, greeting, simple menu answer to "What do you
+                                                       questions, logging of latency and neurons              have?" with latency
+                                                                                                              measured
+
+2 A real food order           another 1 to 2 weeks     Order engine, tools, sizes, modifiers, changes, 86,    Scenarios S1 to S8 pass
+                                                       hours and scheduled orders, read-back with             on accuracy
+                                                       prices, confirmation, ticket view, transfer, failure
+                                                       handling
+
+3 Naturalness and             the rest, about 2 to 3   Eager end of turn, barge-in tuning, voice              Section 16 pass lines, or a
+accuracy tuning               weeks                    comparison, prompt tuning, full scenario set,          clear diagnosis
+                                                       blind listening rounds
+
+Total                         about 4 to 6 weeks       Market-ready judgment                                  Gate 3
+
+Table 28                 Phases. Planning estimate, with the assumptions above.
+
+
+
+RISKS TO SCHEDULE        Naturalness tuning has no fixed end; if week 4 scores are far below the line, we stop and decide
+                         on the fallback rather than tune for weeks. Until Workers Paid is switched on (approved for
+                         when we are ready to test, D1), the free allowance of about 4 minutes of talk a day, shared with
+                         the rest of the account (D3), limits how many test calls fit in a day.
+
+
+
+
+38                       PHONEAWAY / ARCHITECTURE / V0.1                                                                     XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+20             Decision log (ADRs)
+
+               Each record has context, decision and consequences. Status shows whether it
+               is your decision already or a proposal for approval.
+
+
+
+PA-001         Separate private repo and service
+
+STATUS         Decided by Mahmudul, 9 Dec 2026. The private repository xphereinfo/phoneAway now exists
+               and is empty.
+
+
+CONTEXT        phoneAway is private for now, and the Tap Away Architect stays out until the agent is market
+               ready. The agent must later serve Tap Away owners without its code living in Tap Away.
+
+
+DECISION       Build phoneAway in xphereinfo/phoneAway (private) on the existing XphereInfo Cloudflare
+               account (D3), connected to Tap Away later only through the versioned interface in Section 6.4.
+
+
+CONSEQUENCES   Clean separation and independent releases. The cost is a small integration layer later and a
+               second set of dashboards. Sharing the Cloudflare account means shared quotas, secrets and
+               billing (Section 14.5).
+
+
+
+
+PA-002         Build our own voice pipeline on Cloudflare for the test (Option A)
+
+STATUS         Direction set by Mahmudul (build it ourselves, without ElevenLabs); architecture proposed.
+
+
+CONTEXT        We need to know whether our own agent can be natural enough. Packaged platforms are
+               faster to start but cost about twice as much per minute and lock prompts and flows into the
+               vendor (Section 5).
+
+
+DECISION       Twilio Media Streams, an Edge Worker, one Durable Object per call, Flux, a benchmarked
+               Workers AI model and Aura-2, each behind an adapter.
+
+
+CONSEQUENCES   Lowest unit cost and full control of timing. We own the hardest engineering. If voice quality
+               fails, swap the TTS adapter (Option D) without redoing the rest.
+
+
+
+
+39             PHONEAWAY / ARCHITECTURE / V0.1                                                      XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+PA-003         Twilio for telephony in the test, behind an adapter
+
+STATUS         Twilio upgrade approved by Mahmudul, 9 Dec 2026 (D2), auto-recharge off; he signs up himself.
+               The telephony design is proposed.
+
+
+CONTEXT        Tap Away Section 12 recommended Telnyx for its human phone team; you chose Twilio for this
+               test. Twilio's trial blocks Media Streams.
+
+
+DECISION       Upgraded Twilio account with one local number. All Twilio specifics live in the telephony
+               adapter.
+
+
+CONSEQUENCES   Twilio spend from setup (number plus minutes). Telnyx can be re-evaluated before any
+               restaurant goes live.
+
+
+
+
+PA-004         Flux to listen, Aura-2 to speak, model by benchmark
+
+STATUS         Proposed.
+
+
+CONTEXT        Flux has turn detection built in, which matters most for natural timing. Aura-2 is the best
+               current Cloudflare voice after MeloTTS was deprecated, and it outputs mu-law for Twilio. It is
+               not the most natural voice available.
+
+
+DECISION       Use @cf/deepgram/flux and @cf/deepgram/aura-2-en; Aura-1 for cheap runs. Pick the
+               language model in week 1 on tool-call accuracy, time to first token and neurons per turn.
+
+
+CONSEQUENCES   Good fit and low cost; the voice is the main naturalness risk, covered by the fallback ladder in
+               Section 16.4.
+
+
+
+
+PA-005         Number identifies the restaurant; menu stored separately as versioned
+               snapshots
+
+STATUS         Proposed; same rule as Tap Away Section 12.2.
+
+
+CONTEXT        A phone number cannot hold a menu, and Tap Away already publishes versioned menu
+               snapshots.
+
+
+DECISION       Map each called number to one restaurant location; load the restaurant's active snapshot at
+               call start; record the snapshot version on every order. Later the snapshot comes from Tap Away.
+
+
+CONSEQUENCES   One menu source of truth; orders are reproducible; mid-call menu changes cannot corrupt an
+               order.
+
+
+
+
+40             PHONEAWAY / ARCHITECTURE / V0.1                                                        XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+PA-006         Deterministic order engine; the model never prices
+
+STATUS         Proposed.
+
+
+CONTEXT        Language models make arithmetic and rule mistakes, and price errors on the phone damage
+               trust.
+
+
+DECISION       Cart, prices, modifiers, tax, hours, 86 and the read-back are code. The model acts only through
+               validated tools.
+
+
+CONSEQUENCES   100% price accuracy is achievable; fewer tokens per turn; the order engine can later be
+               swapped for the Tap Away engine behind the same adapter.
+
+
+
+
+PA-007         No payment on the call
+
+STATUS         Accepted: Tap Away decision of 30 Oct 2026, applied to phoneAway.
+
+
+CONTEXT        Card numbers by voice create card-data risk and cost.
+
+
+DECISION       Orders are pay at pickup. Later, Tap Away may send its optional pay link by email; never SMS,
+               never card numbers.
+
+
+CONSEQUENCES   phoneAway stays out of card-data scope. Some no-show risk, handled by Tap Away's existing
+               pay-at-pickup rules later.
+
+
+
+
+PA-008         Test order sink is a ticket view; later the Tap Away order API
+
+STATUS         Proposed.
+
+
+CONTEXT        The test must show a real order without touching the live dashboard.
+
+
+DECISION       Confirmed orders are written to phoneAway and shown on a reviewer ticket page. The order
+               sink adapter later calls Tap Away's place_order with source phone.
+
+
+CONSEQUENCES   Clear review in the test; integration is one adapter.
+
+
+
+
+41             PHONEAWAY / ARCHITECTURE / V0.1                                                      XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+PA-009         Workers Paid when we are ready to test the product
+
+STATUS         Decided by Mahmudul, 9 Dec 2026 (D1): approved only for when we are ready to test. COST
+               FLAG.
+
+
+CONTEXT        10,000 free neurons a day covers about 4 minutes of realistic talk.
+
+
+DECISION       Stay on the free allowance during development. Upgrade the shared XphereInfo Cloudflare
+               account to Workers Paid only when we are ready to test the product, with you doing the
+               signup. If trigger 1 in Section 14.4 fires sooner, we bring it to you instead of upgrading.
+
+
+CONSEQUENCES   $5 a month minimum plus about $0.027 per connected minute of AI. A billing switch; no code
+               change. The upgrade applies to the whole shared account, which also serves Tap Away and the
+               XphereInfo website.
+
+
+
+
+PA-010         Recordings with notice; 30-day retention
+
+STATUS         Decided by Mahmudul, 9 Dec 2026 (D12); he agreed to be recorded on test calls (D6).
+
+
+CONTEXT        Listening is how we judge naturalness, and Maryland requires all-party consent.
+
+
+DECISION       Recording notice and a brief automated-assistant line in the greeting (D8); our own stereo
+               recordings in R2; 30-day deletion except consented evaluation calls.
+
+
+CONSEQUENCES   Good evaluation data at $0 recording cost; a deletion job to run.
+
+
+
+
+PA-011         Use the existing XphereInfo Cloudflare account
+
+STATUS         Decided by Mahmudul, 9 Dec 2026 (D3). Replaces the earlier recommendation of a separate
+               account.
+
+
+CONTEXT        The earlier draft recommended a separate Cloudflare account to keep quotas, secrets and
+               billing apart. Mahmudul prefers one account because a later Workers Paid upgrade, the $5
+               monthly minimum, then serves phoneAway and Tap Away together, instead of paying for two
+               accounts.
+
+
+DECISION       phoneAway runs on the existing XphereInfo Cloudflare account. Keep phoneAway usage visible
+               on its own, stay on the free allowance during development, and bring any quota clash to
+               Mahmudul before changing the account or the billing.
+
+
+CONSEQUENCES   phoneAway shares quotas, secrets and billing with Tap Away and the XphereInfo website, and
+               a Workers Paid upgrade applies to the whole account. In return there is one $5 minimum, not
+               two. No separate account exists.
+
+
+
+
+42             PHONEAWAY / ARCHITECTURE / V0.1                                                           XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+21             Risks, and decisions from Mahmudul
+
+21.1           Risks
+
+               #     RISK                                        LIKELIHOOD /       MITIGATION
+                                                                 IMPACT
+
+               K1    Aura-2 does not sound natural enough        Medium / High      Blind tests by week 3; free fixes first,
+                     on real phones                                                 ask you before any paid voice (Section
+                                                                                    16.4); TTS adapter
+
+               K2    Turn-taking feels slow or rude (cut-offs,   Medium / High      Flux tuning on real calls, eager end of
+                     talk-overs)                                                    turn, backchannel and echo handling;
+                                                                                    review with you before changing the
+                                                                                    approach
+
+               K3    Free tier stops tests mid-day               High / Medium      Budget guard before each call;
+                                                                                    Workers Paid once we are ready to
+                                                                                    test (D1)
+
+               K4    Twilio trial limits block the test          Certain / Medium   Upgrade approved (D2); Mahmudul
+                                                                                    signs up before the first real call
+
+               K5    Language model tool calls unreliable        Medium /           Week 1 benchmark; validated tools;
+                     on small models                             Medium             fallback model
+
+               K6    Recognition errors on accents, noise or     Medium / High      Keyterms, confirmations, noise
+                     item names                                                     scenarios; free fixes first, review with
+                                                                                    you before another recogniser; accent
+                                                                                    gap flagged before recognition is
+                                                                                    called passed (D6)
+
+               K7    Flux behaves worse at 8 kHz than at 16      Unknown /          Test both in week 1; upsampling costs
+                     kHz                                         Medium             no extra neurons per minute
+
+               K8    Conflict with Tap Away ADR-007 delays       Medium /           Superseding ADR at integration time,
+                     integration                                 Medium             with the Architect
+
+               K9    Twilio costs more than Telnyx at scale      Likely / Low to    Telephony adapter; re-compare
+                                                                 medium             before go-live
+
+               K10   Workers AI rate limits at about 35          Low now / High at Limit request, model split, external
+                     simultaneous calls per model                100x               provider
+
+               K11   A model, voice or LoRA base is              Medium /           Adapters; config-only model changes;
+                     deprecated (MeloTTS and three LoRA          Medium             watch Cloudflare changelog
+                     bases were on 20 Nov 2026)
+
+               K12   Recording consent or AI-disclosure          Low / High         Recording notice and automated-
+                     rules                                                          assistant line in the greeting; legal
+                                                                                    review before any real restaurant
+
+               K13   The business case still fails after a       Unknown / High     Cost per call measured in the test;
+                     quality pass (46 to 66% history)                               compare with plan prices once set
+
+
+
+
+43             PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               #        RISK                                     LIKELIHOOD /            MITIGATION
+                                                                 IMPACT
+
+               K14      Shared Cloudflare account: phoneAway Unknown /                   Keep phoneAway usage visible on its
+                        testing uses Workers AI allowance Tap    Medium                  own; free allowance in development;
+                        Away and the website need, and a paid                            bring any quota clash to Mahmudul
+                        upgrade applies to the whole account                             before changing the account or
+                        (D3)                                                             billing
+
+Table 29       Risks.
+
+
+
+
+21.2           Decisions D1 to D12, recorded 9 December 2026
+
+               Mahmudul answered all twelve decisions on 9 December 2026. Each answer replaces the
+               earlier recommendation. Two have a follow-up and are not waiting on a choice: D5 still needs
+               the phone number, and D10 is decided to wait for the market-ready judgment. This records
+               decisions only. The architecture itself is still a draft for approval.
+
+               #        DECISION                                                MAHMUDUL'S ANSWER
+
+               D1       Approve Workers Paid ($5 a month minimum plus           Approved, only for when we are ready to
+                        usage) for the shared XphereInfo Cloudflare account. test the product. Development stays on the
+                        COST FLAG.                                              free Cloudflare allowance. You do the
+                                                                                signup yourself.
+
+               D2       Approve the Twilio upgrade and initial balance (trial   Approved, with auto-recharge off. You sign
+                        cannot stream audio). Twilio help describes charging up yourself, as with every paid signup. No
+                        an initial balance on upgrade [S8]; a $20 minimum       Twilio account has been created or
+                        appears only in an older Twilio blog (NOT VERIFIED      upgraded. New phoneAway accounts,
+                        today) [S30]. COST FLAG.                                including Twilio, use
+                                                                                xphereinfo@gmail.com.
+
+               D3       Separate Cloudflare account for phoneAway, or the       The existing XphereInfo account, not a
+                        existing XphereInfo account?                            separate one. One Workers Paid plan later
+                                                                                serves phoneAway and Tap Away; a
+                                                                                separate account would mean paying the
+                                                                                $5 minimum twice. phoneAway shares
+                                                                                quotas, secrets and billing with Tap Away
+                                                                                and the website, and an upgrade applies to
+                                                                                the whole account (Section 14.5).
+
+               D4       Which test menu? (Tap Away staging "Test Kitchen"       A real-looking sample menu of 50 to 100
+                        seed menu, a real-looking sample, or another            items with sizes and modifier groups.
+                        source.)
+
+               D5       Transfer number for the test.                           A phone you answer yourself. No number
+                                                                                has been given yet; it is supplied before test
+                                                                                calls.
+
+               D6       Who places test calls, and consent to recordings.       You place the test calls yourself and agree
+                                                                                to be recorded. This replaces the earlier
+                                                                                plan of at least three people with different
+                                                                                accents. Limitation: accent coverage stays
+                                                                                untested until someone else calls, and we
+                                                                                flag it before recognition is called passed.
+
+
+
+
+44             PHONEAWAY / ARCHITECTURE / V0.1                                                                      XPHEREINFO
+ARCHITECTURE   PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+               #      DECISION                                                  MAHMUDUL'S ANSWER
+
+               D7     Closed hours: decline, or take scheduled orders for       Take scheduled orders for later. This
+                      later?                                                    replaces the earlier plan to decline in the
+                                                                                test.
+
+               D8     Should the agent say it is an automated assistant?        Yes, briefly, in the greeting.
+
+               D9     Allow a one-off listening benchmark against a             Yes, listening only. We do not build on that
+                      packaged platform's free tier?                            platform.
+
+               D10    When integration starts, supersede Tap Away               Decide after the market-ready judgment,
+                      ADR-007 with a hybrid (humans in hours,                   with the Architect. The Architect has not
+                      phoneAway after hours or on overflow) or full AI per      been contacted.
+                      plan?
+
+               D11    Pass lines for market readiness (Sections 4 and 16.3).    Approved as written.
+
+               D12    Recording and transcript retention: 30 days?              Yes, 30 days. Evaluation calls are kept
+                                                                                longer only with consent.
+
+Table 30       Decisions D1 to D12 and the recorded answers.
+
+
+
+
+21.3           High-impact items
+
+               #      ITEM                                             MAHMUDUL'S ANSWER
+
+               1      Voice: Aura-2 may not sound natural enough.      Try the free fixes first, and ask you before any paid
+                                                                       voice.
+
+               2      Turn-taking: replies may feel slow, or cut       Keep the plan: tune on real calls, and review with
+                      callers off.                                     you before changing the approach.
+
+               3      Recognition: accents, noise and menu item        Free fixes first; review with you before a different
+                      names.                                           recogniser; flag the accent gap before recognition
+                                                                       is called passed.
+
+               4      Business case: cost per call against plan        Measure the real cost per call during the test, and
+                      prices.                                          compare it with plan prices once those are set.
+
+               5      Shared Cloudflare account.                       The existing XphereInfo account, as in D3.
+
+Table 31       High-impact items and the recorded answers.
+
+
+
+
+45             PHONEAWAY / ARCHITECTURE / V0.1                                                                    XPHEREINFO
+ARCHITECTURE            PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+22                      Sources
+
+                        Official pages were read on 9 December 2026. Prices change; recheck before
+                        any purchase. Internal documents are marked I.
+
+
+#       SOURCE AND WHAT IT SUPPORTS
+
+S1      twilio.com/en-us/voice/pricing/us. Local number $1.15/mo; receive local $0.0085/min; make calls $0.0140/min; Media
+        Streams $0.0044/min; ConversationRelay $0.07/min; recording $0.0025/min. Page says "Pricing current as of October
+        2026".
+
+S2      twilio.com/docs/usage/trials. Trial: 30 days, 75 voice minutes, verified recipients only, up to 5.
+
+S3      twilio.com/docs/usage/trials/try-out-voice. Custom TwiML during trial: <Stream> is blocked; 10-minute per-call limit; 5
+        concurrent calls.
+
+S4      twilio.com/docs/voice/media-streams/websocket-messages. audio/x-mulaw at 8000 Hz; media, mark and clear
+        messages; action URL when the server closes a bidirectional stream.
+
+S5      twilio.com/docs/usage/webhooks/webhooks-connection-overrides. Defaults: connect timeout 5000 ms, read timeout
+        15000 ms, retry count 1, edge ashburn.
+
+S6      twilio.com/docs/voice/twiml. ForwardedFrom is set only on forwarded calls and depends on the caller's carrier.
+
+S7      help.twilio.com/articles/223179348. Porting a US number can take up to four weeks.
+
+S8      help.twilio.com/articles/223183208. Upgrading: legal name, possible ID, initial account balance.
+
+S9      developers.cloudflare.com/workers-ai/platform/pricing. 10,000 free neurons/day; $0.011 per 1,000 neurons; Flux 700
+        neurons/min; Aura-2 2,727.27 and Aura-1 1,363.64 neurons per 1,000 chars; LLM prices.
+
+S10     developers.cloudflare.com/workers-ai/models/flux. linear16 input only; eager_eot_threshold, eot_threshold (default 0.7),
+        eot_timeout_ms (default 5000), keyterm; zero data retention.
+
+S11     developers.cloudflare.com/workers-ai/models/aura-2-en. Speakers, encoding (including mulaw), container, sample rate,
+        bit rate; zero data retention.
+
+S12     developers.cloudflare.com/workers-ai/models/aura-1. Encodings include mulaw.
+
+S13     developers.cloudflare.com/workers-ai/models/melotts. Deprecated 11/20/2026.
+
+S14     developers.cloudflare.com/workers-ai/platform/limits. Text generation 300 requests/min; speech recognition 720/min;
+        custom limit form.
+
+S15     developers.cloudflare.com/workers/platform/limits. Free: 100,000 requests/day, 10 ms CPU; up to 20 minutes for
+        connections during runtime updates.
+
+S16     developers.cloudflare.com/workers/platform/pricing. Workers Paid minimum $5 per month per account.
+
+S17     developers.cloudflare.com/durable-objects/platform/pricing. Free 100,000 requests/day and 13,000 GB-s/day; paid 1M
+        requests/month + $0.15/M, 400,000 GB-s + $12.50/M; WebSocket messages 20:1.
+
+S18     developers.cloudflare.com/durable-objects/platform/limits. CPU per request 30 s default; soft limit 1,000 requests/s per
+        object.
+
+S19     developers.cloudflare.com/d1/platform/pricing. Free 5M rows read/day, 100,000 written/day, 5 GB.
+
+S20     developers.cloudflare.com/kv/platform/pricing. Free 100,000 reads/day, 1,000 writes/day, 1 GB.
+
+
+
+
+46                      PHONEAWAY / ARCHITECTURE / V0.1                                                                  XPHEREINFO
+ARCHITECTURE              PRIVATE: MAHMUDUL AND ALFRED. PLANNING ONLY. NOTHING IS BUILT YET.
+
+
+
+
+#          SOURCE AND WHAT IT SUPPORTS
+
+S21        developers.cloudflare.com/r2/pricing. 10 GB-month free; free egress; storage price change from 1 Jan 2027.
+
+S22        developers.cloudflare.com/workers-ai/features/fine-tunes/loras. LoRA inference in open beta, free during the beta; limits
+           on rank, size and count.
+
+S23        blog.cloudflare.com/voice-agents (15 Apr 2026). Experimental @cloudflare/voice with Flux, Aura and a Twilio adapter;
+           default TTS returns MP3, Twilio expects mulaw.
+
+S24        developers.deepgram.com/docs/flux/nova-3-migration. Flux end-of-turn about 260 ms at the median, default settings.
+
+S25        deepgram.com/blog/introducing-flux-conversational-speech-recognition. 90th percentile about 1 s, 95th about 1.5 s;
+           eager end of turn 150 to 250 ms earlier with 50 to 70% more LLM calls.
+
+S26        developers.deepgram.com/docs/measuring-streaming-latency. Network transit 20 to 200 ms; Flux end-of-turn 100 to 500
+           ms.
+
+S27        Stivers et al. 2009, PNAS 106(26), doi 10.1073/pnas.0903616106, and its supporting information. Mode gap 0 to 200 ms
+           across 10 languages; English median 0 ms, mean about 236 ms.
+
+S28        elevenlabs.io/pricing/agents. $0.08 per call minute; free 15 minutes; plans and concurrency 4 to 40; burst at $0.16; LLM
+           and telephony billed separately.
+
+S29        elevenlabs.io/pricing/api. TTS $0.04 to $0.08 per 1,000 characters; Realtime $0.08/min plus LLM tokens.
+
+S30        twilio.com/en-us/blog/getting-the-most-out-of-your-voice-project (2023). Mentions a $20 minimum on upgrade. Old
+           page; NOT VERIFIED as current.
+
+S31        developers.cloudflare.com/workers-ai/models/ pages for mistral-7b-instruct-v0.2-lora (listed, LoRA), llama-2-7b-chat-hf-
+           lora, gemma-2b-it-lora and gemma-7b-it-lora (each Deprecated 11/20/2026).
+
+I1         Tap Away Software Architecture v0.1 (reviewed). Sections 1, 2, 8, 9, 12, 13, 16, 18 and Appendix B: ADR-007, Telnyx, DID rule,
+           menu model, no card numbers, allergy policy, scale table, 46 to 66% history.
+
+I2         Tap Away pending CEO decisions sheet, 4 Nov 2026: MN-6 allergen wording, E3 recording retention, E4 phone as its own
+           business.
+
+I3         Tap Away Architect brief (27 Oct 2026): earlier prototype and cost history.
+
+Table 32                  Sources.
+
+
+
+
+47                        PHONEAWAY / ARCHITECTURE / V0.1                                                                      XPHEREINFO
+
