@@ -137,4 +137,45 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
 
     store.close();
   });
+
+  it("applies seeds/staging-seed.sql cleanly after migrations with empty transfer and Twilio numbers", async () => {
+    const { computeMenuChecksum } = await import("../src/menu/validator.js");
+    const menu = await loadTestMenu();
+    const expectedChecksum = await computeMenuChecksum(menu);
+
+    const db = new DatabaseSync(":memory:");
+    db.exec(await readFile(resolve(process.cwd(), "migrations/0001_initial_schema.sql"), "utf8"));
+    db.exec("PRAGMA foreign_keys = ON;");
+
+    const seedSql = await readFile(resolve(process.cwd(), "seeds/staging-seed.sql"), "utf8");
+    db.exec(seedSql);
+    // Idempotent when re-run
+    db.exec(seedSql);
+
+    const restaurant = db
+      .prepare("SELECT id, name, status, transfer_e164 FROM restaurant WHERE id = ?")
+      .get(menu.restaurantId) as { id: string; name: string; status: string; transfer_e164: string | null };
+    expect(restaurant).toEqual({
+      id: menu.restaurantId,
+      name: "Cedar & Spice Kitchen",
+      status: "test",
+      transfer_e164: null,
+    });
+
+    // No invented Twilio number!
+    const phoneCount = (db.prepare("SELECT COUNT(*) AS cnt FROM phone_number").get() as { cnt: number }).cnt;
+    expect(phoneCount).toBe(0);
+
+    const snap = db
+      .prepare("SELECT version, item_count, checksum, is_active FROM menu_snapshot WHERE restaurant_id = ?")
+      .get(menu.restaurantId) as { version: number; item_count: number; checksum: string; is_active: number };
+    expect(snap).toEqual({
+      version: 1,
+      item_count: 70,
+      checksum: expectedChecksum,
+      is_active: 1,
+    });
+
+    db.close();
+  });
 });

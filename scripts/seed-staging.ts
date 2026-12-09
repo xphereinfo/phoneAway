@@ -30,6 +30,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const isRemote = args.includes("--remote");
   const isDryRun = args.includes("--dry-run");
+  const withR2 = args.includes("--with-r2");
   const menuArg = getArg(args, "--menu") ?? "data/menus/test-restaurant-menu.v1.json";
   const transferE164 = getArg(args, "--transfer-e164") ?? null;
   const twilioNumberE164 = getArg(args, "--twilio-number") ?? null;
@@ -53,7 +54,11 @@ async function main(): Promise<void> {
 
   if (isDryRun) {
     console.log("\n--- DRY RUN: D1 SQL ---\n" + plan.d1Sql);
-    console.log(`\n--- DRY RUN: R2 key ---\n${plan.r2Key}`);
+    if (withR2) {
+      console.log(`\n--- DRY RUN: R2 key ---\n${plan.r2Key}`);
+    } else {
+      console.log("\n--- DRY RUN: R2 skipped (pass --with-r2 once R2 is enabled on the account) ---");
+    }
     console.log(`\n--- DRY RUN: KV keys ---\n${plan.kvMenuKey}${plan.kvNumberKey ? `, ${plan.kvNumberKey}` : ""}`);
     return;
   }
@@ -73,18 +78,22 @@ async function main(): Promise<void> {
     // 1. Apply D1 seed SQL
     runWrangler(["d1", "execute", "phoneaway-staging-db", targetFlag, "--file", sqlPath]);
 
-    // 2. Upload versioned menu snapshot to R2
-    runWrangler([
-      "r2",
-      "object",
-      "put",
-      `phoneaway-staging-media/${plan.r2Key}`,
-      targetFlag,
-      "--file",
-      menuJsonPath,
-      "--content-type",
-      "application/json",
-    ]);
+    // 2. Upload versioned menu snapshot to R2 only when R2 is enabled (--with-r2)
+    if (withR2) {
+      runWrangler([
+        "r2",
+        "object",
+        "put",
+        `phoneaway-staging-media/${plan.r2Key}`,
+        targetFlag,
+        "--file",
+        menuJsonPath,
+        "--content-type",
+        "application/json",
+      ]);
+    } else {
+      console.log("Skipping R2 upload (R2 not enabled yet; pass --with-r2 once bound).");
+    }
 
     // 3. Point restaurant's active menu snapshot in KV
     runWrangler([
@@ -99,7 +108,7 @@ async function main(): Promise<void> {
       kvMenuPath,
     ]);
 
-    // 4. Cache number-to-restaurant mapping in KV if a Twilio number was provided
+    // 4. Cache number-to-restaurant mapping in KV only if a real Twilio number was provided
     if (plan.kvNumberKey && plan.kvNumberValue) {
       const kvNumPath = join(workDir, "kv-number.json");
       await writeFile(kvNumPath, JSON.stringify(plan.kvNumberValue), "utf8");
