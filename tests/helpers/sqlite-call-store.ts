@@ -419,10 +419,12 @@ export class SqliteCallStore implements CallStore {
   }
 
   async getCachedGreetingAudio(cacheKey: string): Promise<Uint8Array | null> {
+    if (!this.recordingEnabled) return null;
     return this.greetingCache.get(cacheKey) ?? null;
   }
 
   async putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void> {
+    if (!this.recordingEnabled) return;
     this.greetingCache.set(cacheKey, mulawAudio);
   }
 

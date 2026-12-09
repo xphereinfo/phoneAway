@@ -57,12 +57,11 @@ describe("Optional R2 support (no-R2 staging path + R2-ready recording hook)", (
     expect(store.isRecordingEnabled()).toBe(false);
     expect(await store.saveCallRecording("rest/recordings/c1.wav", new Uint8Array([1, 2, 3]))).toBeNull();
 
-    // Greeting audio caches seamlessly in KV when R2 is absent
+    // Without R2, TTS audio cache skips cleanly (no cache, zero KV writes)
     const sampleAudio = new Uint8Array([0xff, 0x7f, 0xaa, 0x55]);
     await store.putCachedGreetingAudio("rest-1:greeting:v1", sampleAudio);
-    const cached = await store.getCachedGreetingAudio("rest-1:greeting:v1");
-    expect(cached).not.toBeNull();
-    expect(Array.from(cached!)).toEqual([0xff, 0x7f, 0xaa, 0x55]);
+    expect(await store.getCachedGreetingAudio("rest-1:greeting:v1")).toBeNull();
+    expect(await kv.get("rest-1:greeting:v1")).toBeNull();
 
     // Menu source adapter reads KV and returns null on miss without touching R2
     const menuSource = new KvD1MenuSourceAdapter(kv, dummyDb, undefined);

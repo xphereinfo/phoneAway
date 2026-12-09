@@ -1,4 +1,3 @@
-import { base64ToBytes, bytesToBase64 } from "../audio/mulaw.js";
 import type {
   CallOutcome,
   CallRecord,
@@ -113,7 +112,7 @@ function mapRestaurantRow(row: RestaurantRow): Restaurant {
 
 /**
  * Production/staging Cloudflare D1 + KV + optional R2 implementation of `CallStore`.
- * When `r2` is omitted, call audio recording is disabled and greeting audio caches in KV.
+ * When `r2` is omitted, TTS audio cache and call audio recording are skipped cleanly.
  */
 export class D1KvCallStore implements CallStore {
   constructor(
@@ -437,24 +436,21 @@ export class D1KvCallStore implements CallStore {
   }
 
   async getCachedGreetingAudio(cacheKey: string): Promise<Uint8Array | null> {
-    if (this.r2) {
-      const obj = await this.r2.get(cacheKey);
-      if (!obj) return null;
-      return new Uint8Array(await obj.arrayBuffer());
+    if (!this.r2) {
+      return null;
     }
-    // No R2 binding: fall back to KV base64 cache for small pre-rendered greeting audio
-    const b64 = await this.kv.get(cacheKey, "text");
-    return b64 ? base64ToBytes(b64) : null;
+    const obj = await this.r2.get(cacheKey);
+    if (!obj) return null;
+    return new Uint8Array(await obj.arrayBuffer());
   }
 
   async putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void> {
-    if (this.r2) {
-      await this.r2.put(cacheKey, mulawAudio, {
-        httpMetadata: { contentType: "audio/basic" },
-      });
+    if (!this.r2) {
       return;
     }
-    await this.kv.put(cacheKey, bytesToBase64(mulawAudio));
+    await this.r2.put(cacheKey, mulawAudio, {
+      httpMetadata: { contentType: "audio/basic" },
+    });
   }
 
   async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {
