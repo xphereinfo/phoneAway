@@ -63,6 +63,8 @@
     "STT_SAMPLE_RATE": "8000",
     "FLUX_EOT_THRESHOLD": "0.7",
     "FLUX_EOT_TIMEOUT_MS": "5000",
-    "RETENTION_DAYS": "30"
+    "RETENTION_DAYS": "30",
+    // Set to "true" once Cloudflare Access is configured on the staging /tickets* hostname (Section 15)
+    "REQUIRE_CLOUDFLARE_ACCESS": "false"
   }
 }

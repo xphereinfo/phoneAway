@@ -5,6 +5,7 @@ import {
   hashPhoneNumber,
   maskPhoneNumber,
 } from "./security/privacy.js";
+import { verifyReviewerAccess } from "./security/reviewer-access.js";
 import { mintStreamToken, verifyStreamToken } from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
@@ -258,7 +259,17 @@ export async function handleWorkerFetch(
   }
 
   // Phase 2 Reviewer Ticket View (PA-008, Section 6.1 & 13: paginated, restaurant-scoped)
-  // In staging/production, protect `/tickets*` behind Cloudflare Access (Section 15).
+  // Protected behind Cloudflare Access in staging/production (Section 15).
+  if (request.method === "GET" && (url.pathname === "/tickets" || url.pathname.startsWith("/tickets/"))) {
+    const access = verifyReviewerAccess(request, {
+      requireCloudflareAccess: deps.config.requireCloudflareAccess,
+      allowedEmailSuffix: deps.config.cfAccessAllowedEmailSuffix,
+    });
+    if (!access.allowed) {
+      return new Response(access.reason ?? "Unauthorized", { status: 401 });
+    }
+  }
+
   if (request.method === "GET" && url.pathname === "/tickets") {
     const restaurantId = url.searchParams.get("restaurantId") ?? "";
     if (!restaurantId) {

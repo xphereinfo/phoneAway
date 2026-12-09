@@ -35,6 +35,8 @@ export interface Env {
   SILENCE_PROMPT_MS?: string;
   SILENCE_HANGUP_MS?: string;
   LOW_CONFIDENCE_THRESHOLD?: string;
+  REQUIRE_CLOUDFLARE_ACCESS?: string;
+  CF_ACCESS_ALLOWED_EMAIL_SUFFIX?: string;
 
   // Secrets set via `wrangler secret put` (never committed to repo)
   TWILIO_AUTH_TOKEN?: string;
@@ -59,6 +61,8 @@ export interface RuntimeConfig {
   silencePromptMs: number;
   silenceHangupMs: number;
   lowConfidenceThreshold: number;
+  requireCloudflareAccess: boolean;
+  cfAccessAllowedEmailSuffix?: string;
 }
 
 export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
@@ -84,5 +88,7 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
     silencePromptMs: Math.max(1000, Number(env.SILENCE_PROMPT_MS ?? "6000") || 6000),
     silenceHangupMs: Math.max(1000, Number(env.SILENCE_HANGUP_MS ?? "8000") || 8000),
     lowConfidenceThreshold: Number(env.LOW_CONFIDENCE_THRESHOLD ?? "0.45") || 0.45,
+    requireCloudflareAccess: env.REQUIRE_CLOUDFLARE_ACCESS === "true",
+    cfAccessAllowedEmailSuffix: env.CF_ACCESS_ALLOWED_EMAIL_SUFFIX || undefined,
   };
 }
