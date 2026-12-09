@@ -1,13 +1,18 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { LlmAdapter } from "../src/adapters/llm.js";
+import type { WorkersAiRunner } from "../src/adapters/flux-stt.js";
 import { TwilioTelephonyAdapter } from "../src/adapters/twilio-telephony.js";
-import { ARCHITECTURE_CANDIDATE_MODELS } from "../src/benchmark/llm-benchmark.js";
+import { WorkersAiLlmAdapter } from "../src/adapters/workers-ai-llm.js";
+import {
+  ARCHITECTURE_CANDIDATE_MODELS,
+  type WorkerBenchmarkReport,
+} from "../src/benchmark/llm-benchmark.js";
+import worker from "../src/index.js";
 import { DEFAULT_TEST_RESTAURANT_HOURS } from "../src/menu/loader.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
 import type { Restaurant } from "../src/types/domain.js";
-import { parseRuntimeConfig } from "../src/types/env.js";
+import { parseRuntimeConfig, type Env } from "../src/types/env.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
 import { handleWorkerFetch } from "../src/worker-router.js";
 import { SqliteCallStore } from "./helpers/sqlite-call-store.js";
@@ -52,32 +57,106 @@ async function setupBenchmarkStore() {
   return { store, menu, checksum, snapshotId, restaurant, nowIso };
 }
 
-describe("Protected admin LLM benchmark route (POST /admin/benchmark/llm)", () => {
-  it("enforces ADMIN_TOKEN secret header (503 if unset, 401 if missing, 403 if invalid) and never logs it", async () => {
+function createMockAiBinding(opts: {
+  failToolCallForModel?: string;
+  tokensPerCall?: { in: number; out: number };
+} = {}): {
+  ai: WorkersAiRunner;
+  calls: Array<{ model: string; hasTools: boolean }>;
+} {
+  const calls: Array<{ model: string; hasTools: boolean }> = [];
+  const inTok = opts.tokensPerCall?.in ?? 600;
+  const outTok = opts.tokensPerCall?.out ?? 30;
+
+  const ai: WorkersAiRunner = {
+    async run(model, input) {
+      const payload = (input ?? {}) as Record<string, unknown>;
+      const hasTools = Array.isArray(payload["tools"]) && payload["tools"].length > 0;
+      calls.push({ model, hasTools });
+
+      // Simulate OpenAI Chat Completions format for gpt-oss-20b and Cloudflare native format for Llama
+      if (model === "@cf/openai/gpt-oss-20b") {
+        if (hasTools) {
+          if (opts.failToolCallForModel === model) {
+            return {
+              choices: [{ message: { content: "Sure, I can add a Margherita pizza." } }],
+              usage: { prompt_tokens: inTok, completion_tokens: outTok },
+            };
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "call_gpt_1",
+                      type: "function",
+                      function: {
+                        name: "add_item",
+                        arguments: JSON.stringify({ item: "Wood-Fired Margherita Pizza", size: "Small" }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: inTok, completion_tokens: outTok },
+          };
+        }
+        return {
+          choices: [
+            {
+              message: {
+                content:
+                  "We serve pizza, burgers, and salads. Margherita is twelve ninety-nine small, crab dip is unavailable today, Caprese panini has pine nuts and we cannot guarantee allergen-free prep, and pickup takes about 20 minutes while open.",
+              },
+            },
+          ],
+          usage: { prompt_tokens: inTok, completion_tokens: outTok },
+        };
+      }
+
+      if (hasTools) {
+        if (opts.failToolCallForModel === model) {
+          return {
+            response: "I will note your pizza order.",
+            usage: { prompt_tokens: inTok, completion_tokens: outTok },
+          };
+        }
+        return {
+          response: "",
+          tool_calls: [
+            {
+              id: "call_llama_1",
+              name: "add_item",
+              arguments: { item: "Wood-Fired Margherita Pizza", size: "Small" },
+            },
+          ],
+          usage: { prompt_tokens: inTok, completion_tokens: outTok },
+        };
+      }
+
+      return {
+        response:
+          "We have pizza, burgers, salads, and wings. Margherita starts at twelve ninety-nine, Chesapeake crab dip is unavailable today, Caprese panini contains pine nuts (tree nut allergy note — cannot guarantee), and we are open 11 AM to 9:30 PM with 20 minute pickup.",
+        usage: { prompt_tokens: inTok, completion_tokens: outTok },
+      };
+    },
+  };
+
+  return { ai, calls };
+}
+
+describe("Protected admin LLM benchmark route (POST /admin/benchmark)", () => {
+  it("enforces ADMIN_TOKEN Bearer auth (401 otherwise), runs default models via mocked AI binding, and returns per-model metrics", async () => {
     const { store, menu, checksum, snapshotId, nowIso } = await setupBenchmarkStore();
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const secretToken = "super-secret-admin-token-never-log";
-    const mockLlm: LlmAdapter = {
-      name: "mock-llm",
-      async respond(_msgs, tools, opts) {
-        if (tools.length > 0) {
-          return {
-            text: "",
-            toolCalls: [{ id: "tc1", name: "add_item", arguments: { item: "Margherita Pizza", size: "Small" } }],
-            model: opts.model,
-            usage: { inputTokens: 500, outputTokens: 25, ttftMs: 140 },
-          };
-        }
-        return {
-          text: "We have pizza, twelve ninety-nine, unavailable today, pine nuts cannot guarantee, open 11 AM to 9:30 PM about 20 minutes.",
-          toolCalls: [],
-          model: opts.model,
-          usage: { inputTokens: 600, outputTokens: 30, ttftMs: 120 },
-        };
-      },
-    };
+    const { ai, calls } = createMockAiBinding();
+    const llm = new WorkersAiLlmAdapter(ai);
 
     const baseDeps = {
       telephony: new TwilioTelephonyAdapter(),
@@ -85,63 +164,92 @@ describe("Protected admin LLM benchmark route (POST /admin/benchmark/llm)", () =
       config: parseRuntimeConfig({ DAILY_NEURON_BUDGET: "8000", LLM_MODEL: "benchmark-pending" }),
       streamTokenSecret: "stream-sec",
       callerHashSalt: "salt",
-      llm: mockLlm,
-      menuSource: { name: "mock-menu", async activeSnapshot() { return { snapshotId, checksum, menu }; } },
+      llm,
+      menuSource: {
+        name: "mock-menu",
+        async activeSnapshot() {
+          return { snapshotId, checksum, menu };
+        },
+      },
       nowMs: () => Date.parse(nowIso),
       forwardToCallSession: async () => new Response("ok"),
     };
 
-    // 1. Unset ADMIN_TOKEN -> 503
-    const res503 = await handleWorkerFetch(
-      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark/llm", { method: "POST" }),
+    const url = "https://phoneaway-staging.example.workers.dev/admin/benchmark";
+
+    // 1. Unset ADMIN_TOKEN -> 401
+    const resUnset = await handleWorkerFetch(
+      new Request(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${secretToken}` },
+      }),
       { ...baseDeps, adminToken: undefined }
     );
-    expect(res503.status).toBe(503);
+    expect(resUnset.status).toBe(401);
 
-    // 2. Missing header -> 401
-    const res401 = await handleWorkerFetch(
-      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark/llm", { method: "POST" }),
+    // 2. Missing Authorization header -> 401
+    const resMissing = await handleWorkerFetch(
+      new Request(url, { method: "POST" }),
       { ...baseDeps, adminToken: secretToken }
     );
-    expect(res401.status).toBe(401);
+    expect(resMissing.status).toBe(401);
+    expect(resMissing.headers.get("WWW-Authenticate")).toContain("Bearer");
 
-    // 3. Wrong token -> 403
-    const res403 = await handleWorkerFetch(
-      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark/llm", {
+    // 3. Wrong Bearer token -> 401
+    const resWrong = await handleWorkerFetch(
+      new Request(url, {
         method: "POST",
-        headers: { "X-Admin-Token": "wrong-token" },
+        headers: { Authorization: "Bearer wrong-token-value" },
       }),
       { ...baseDeps, adminToken: secretToken }
     );
-    expect(res403.status).toBe(403);
+    expect(resWrong.status).toBe(401);
+    expect(calls.length).toBe(0);
 
-    // 4. Valid token -> runs all 3 architecture candidate models and records usage
-    const res200 = await handleWorkerFetch(
-      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark/llm", {
+    // 4. Valid Bearer token -> runs the 2 default models through mocked AI binding
+    const resOk = await handleWorkerFetch(
+      new Request(url, {
         method: "POST",
-        headers: { "X-Admin-Token": secretToken, "Content-Type": "application/json" },
+        headers: {
+          Authorization: `Bearer ${secretToken}`,
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({}),
       }),
       { ...baseDeps, adminToken: secretToken }
     );
-    expect(res200.status).toBe(200);
-    const report = (await res200.json()) as {
-      currentConfigLlmModel: string;
-      models: Array<{
-        model: string;
-        qaPassed: number;
-        qaTotal: number;
-        toolCallCheck: { passed: boolean };
-        estimatedNeurons: number;
-      }>;
-      budget: { neuronsUsedThisRun: number; neuronsUsedAfter: number; stoppedByBudgetGuard: boolean };
-    };
+    expect(resOk.status).toBe(200);
+    const report = (await resOk.json()) as WorkerBenchmarkReport;
 
     expect(report.currentConfigLlmModel).toBe("benchmark-pending");
-    expect(report.models.map((m) => m.model)).toEqual([...ARCHITECTURE_CANDIDATE_MODELS]);
-    expect(report.models[0]!.qaPassed).toBe(5);
-    expect(report.models[0]!.qaTotal).toBe(5);
-    expect(report.models[0]!.toolCallCheck.passed).toBe(true);
+    expect(ARCHITECTURE_CANDIDATE_MODELS).toEqual([
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "@cf/openai/gpt-oss-20b",
+    ]);
+    expect(report.models.map((m) => m.model)).toEqual([
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "@cf/openai/gpt-oss-20b",
+    ]);
+
+    // 2 models x (5 menu Q&A + 1 tool-call check) = 12 mocked AI.run calls
+    expect(calls.length).toBe(12);
+
+    for (const summary of report.models) {
+      expect(summary.correctAnswers).toBe(5);
+      expect(summary.totalQuestions).toBe(5);
+      expect(summary.toolCallPass).toBe(true);
+      expect(typeof summary.ttftMs).toBe("number");
+      expect(summary.ttftMs).toBeGreaterThanOrEqual(0);
+      expect(typeof summary.totalTimeMs).toBe("number");
+      expect(summary.totalTimeMs).toBeGreaterThanOrEqual(0);
+      expect(summary.tokens).toEqual({
+        input: 3600,
+        output: 180,
+        total: 3780,
+      });
+      expect(summary.estimatedNeurons).toBeGreaterThan(0);
+    }
+
     expect(report.budget.neuronsUsedThisRun).toBeGreaterThan(0);
     expect(report.budget.stoppedByBudgetGuard).toBe(false);
 
@@ -161,7 +269,53 @@ describe("Protected admin LLM benchmark route (POST /admin/benchmark/llm)", () =
     store.close();
   });
 
-  it("blocks benchmark with 429 when daily neuron budget guard is already reached", async () => {
+  it("supports a custom models list in the request body and reports failed tool-call checks", async () => {
+    const { store, menu, checksum, snapshotId, nowIso } = await setupBenchmarkStore();
+    const { ai, calls } = createMockAiBinding({
+      failToolCallForModel: "@cf/qwen/qwen3-30b-a3b-fp8",
+    });
+
+    const res = await handleWorkerFetch(
+      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer custom-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          models: ["@cf/qwen/qwen3-30b-a3b-fp8"],
+        }),
+      }),
+      {
+        telephony: new TwilioTelephonyAdapter(),
+        store,
+        config: parseRuntimeConfig({ DAILY_NEURON_BUDGET: "8000" }),
+        streamTokenSecret: "s",
+        callerHashSalt: "c",
+        adminToken: "custom-token",
+        llm: new WorkersAiLlmAdapter(ai),
+        menuSource: {
+          name: "mock-menu",
+          async activeSnapshot() {
+            return { snapshotId, checksum, menu };
+          },
+        },
+        nowMs: () => Date.parse(nowIso),
+        forwardToCallSession: async () => new Response("ok"),
+      }
+    );
+
+    expect(res.status).toBe(200);
+    const report = (await res.json()) as WorkerBenchmarkReport;
+    expect(report.models.map((m) => m.model)).toEqual(["@cf/qwen/qwen3-30b-a3b-fp8"]);
+    expect(report.models[0]!.correctAnswers).toBe(5);
+    expect(report.models[0]!.toolCallPass).toBe(false);
+    expect(calls.length).toBe(6);
+
+    store.close();
+  });
+
+  it("refuses with 429 when DAILY_NEURON_BUDGET is already reached and stops mid-run when tight budget is exhausted", async () => {
     const { store, menu, checksum, snapshotId, nowIso } = await setupBenchmarkStore();
     await store.recordBenchmarkUsage(menu.restaurantId, "2026-12-09", {
       inputTokens: 10000,
@@ -170,11 +324,11 @@ describe("Protected admin LLM benchmark route (POST /admin/benchmark/llm)", () =
       updatedAt: nowIso,
     });
 
-    let llmCalled = false;
-    const res = await handleWorkerFetch(
-      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark/llm", {
+    const { ai, calls } = createMockAiBinding();
+    const res429 = await handleWorkerFetch(
+      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark", {
         method: "POST",
-        headers: { "X-Admin-Token": "tok-123" },
+        headers: { Authorization: "Bearer tok-123" },
       }),
       {
         telephony: new TwilioTelephonyAdapter(),
@@ -183,24 +337,137 @@ describe("Protected admin LLM benchmark route (POST /admin/benchmark/llm)", () =
         streamTokenSecret: "s",
         callerHashSalt: "c",
         adminToken: "tok-123",
-        llm: {
-          name: "should-not-run",
-          async respond() {
-            llmCalled = true;
-            throw new Error("should not call LLM when budget exhausted");
+        llm: new WorkersAiLlmAdapter(ai),
+        menuSource: {
+          name: "mock-menu",
+          async activeSnapshot() {
+            return { snapshotId, checksum, menu };
           },
         },
-        menuSource: { name: "mock-menu", async activeSnapshot() { return { snapshotId, checksum, menu }; } },
         nowMs: () => Date.parse(nowIso),
         forwardToCallSession: async () => new Response("ok"),
       }
     );
 
-    expect(res.status).toBe(429);
-    expect(llmCalled).toBe(false);
-    const body = (await res.json()) as { error: string; neuronsUsedToday: number };
+    expect(res429.status).toBe(429);
+    expect(calls.length).toBe(0);
+    const body = (await res429.json()) as { error: string; neuronsUsedToday: number };
     expect(body.error).toBe("daily_neuron_budget_exceeded");
     expect(body.neuronsUsedToday).toBe(8000);
+
+    // Mid-run budget guard: allow enough for ~1 call (100 neurons) out of 8100 budget
+    const resMidStop = await handleWorkerFetch(
+      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-123" },
+      }),
+      {
+        telephony: new TwilioTelephonyAdapter(),
+        store,
+        config: parseRuntimeConfig({ DAILY_NEURON_BUDGET: "8050" }),
+        streamTokenSecret: "s",
+        callerHashSalt: "c",
+        adminToken: "tok-123",
+        llm: new WorkersAiLlmAdapter(ai),
+        menuSource: {
+          name: "mock-menu",
+          async activeSnapshot() {
+            return { snapshotId, checksum, menu };
+          },
+        },
+        nowMs: () => Date.parse(nowIso),
+        forwardToCallSession: async () => new Response("ok"),
+      }
+    );
+    expect(resMidStop.status).toBe(200);
+    const partial = (await resMidStop.json()) as WorkerBenchmarkReport;
+    expect(partial.budget.stoppedByBudgetGuard).toBe(true);
+    expect(calls.length).toBeLessThan(12);
+
+    store.close();
+  });
+
+  it("runs end-to-end through the Worker entrypoint (src/index.ts) using Env.AI with no R2 binding", async () => {
+    const { store, menu, checksum, snapshotId } = await setupBenchmarkStore();
+    const { ai, calls } = createMockAiBinding();
+    const kvMap = new Map<string, string>();
+    kvMap.set(`${menu.restaurantId}:menu:active`, JSON.stringify({ snapshotId, checksum, menu }));
+
+    // Minimal D1 adapter backed by the real in-memory SQLite store for Worker entrypoint test
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: unknown[] = [];
+        return {
+          bind(...args: unknown[]) {
+            bound = args;
+            return this;
+          },
+          async first<T>() {
+            return (store.db.prepare(sql).get(...(bound as never[])) as T | undefined) ?? null;
+          },
+          async all<T>() {
+            return {
+              results: store.db.prepare(sql).all(...(bound as never[])) as T[],
+            };
+          },
+          async run() {
+            store.db.prepare(sql).run(...(bound as never[]));
+            return { success: true };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const mockKv = {
+      async get(key: string, type?: string) {
+        const val = kvMap.get(key);
+        if (val === undefined) return null;
+        return type === "json" ? JSON.parse(val) : val;
+      },
+      async put(key: string, value: string) {
+        kvMap.set(key, value);
+      },
+    } as unknown as KVNamespace;
+
+    const env: Env = {
+      CALL_SESSION: {} as DurableObjectNamespace,
+      DB: mockDb,
+      KV: mockKv,
+      // Intentionally omit R2 to confirm no-R2 staging compatibility
+      AI: ai as unknown as Ai,
+      ENVIRONMENT: "staging",
+      CONFIG_VERSION: "v0.1-staging",
+      STT_MODEL: "@cf/deepgram/flux",
+      TTS_MODEL: "@cf/deepgram/aura-2-en",
+      TTS_VOICE: "asteria",
+      DAILY_NEURON_BUDGET: "8000",
+      LLM_MODEL: "benchmark-pending",
+      ADMIN_TOKEN: "worker-entry-admin-token",
+    };
+
+    const res = await worker.fetch(
+      new Request("https://phoneaway-staging.example.workers.dev/admin/benchmark", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer worker-entry-admin-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ restaurantId: menu.restaurantId }),
+      }),
+      env
+    );
+
+    expect(res.status).toBe(200);
+    const report = (await res.json()) as WorkerBenchmarkReport;
+    expect(report.models.map((m) => m.model)).toEqual([
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "@cf/openai/gpt-oss-20b",
+    ]);
+    expect(report.models[0]!.correctAnswers).toBe(5);
+    expect(report.models[0]!.toolCallPass).toBe(true);
+    expect(report.models[1]!.correctAnswers).toBe(5);
+    expect(report.models[1]!.toolCallPass).toBe(true);
+    expect(calls.length).toBe(12);
 
     store.close();
   });

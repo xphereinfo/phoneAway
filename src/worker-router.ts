@@ -41,11 +41,11 @@ export interface WorkerRouterDeps {
   twilioAuthToken?: string;
   streamTokenSecret: string;
   callerHashSalt: string;
-  /** Worker secret ADMIN_TOKEN protecting `/admin/*` routes (never logged). */
+  /** Worker secret ADMIN_TOKEN protecting `/tickets` and `/admin/*` routes (never logged). */
   adminToken?: string;
-  /** Optional LLM adapter for `/admin/benchmark/llm`. */
+  /** Optional LLM adapter for `POST /admin/benchmark`. */
   llm?: LlmAdapter;
-  /** Optional MenuSourceAdapter for `/admin/benchmark/llm`. */
+  /** Optional MenuSourceAdapter for `POST /admin/benchmark`. */
   menuSource?: MenuSourceAdapter;
   /** Route WebSocket upgrade to the per-call CallSession Durable Object. */
   forwardToCallSession: (callSid: string, request: Request) => Promise<Response>;
@@ -59,8 +59,9 @@ export interface WorkerRouterDeps {
  * - GET  /call/:callSid           (verify stream token & CallSid binding, forward WebSocket upgrade to CallSession DO)
  * - POST /webhooks/twilio/action  (return <Dial> on transfer or <Hangup/>)
  * - POST /webhooks/twilio/status  (deduplicated call status callback)
- * - GET  /tickets & /tickets/:id  (paginated reviewer tickets, optional Cloudflare Access guard)
- * - POST /admin/benchmark/llm     (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
+ * - GET/POST /tickets/login       (browser login form setting 12h signed cookie)
+ * - GET  /tickets & /tickets/:id  (ADMIN_TOKEN protected paginated reviewer tickets)
+ * - POST /admin/benchmark         (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
  */
 export async function handleWorkerFetch(
   request: Request,
@@ -441,35 +442,37 @@ export async function handleWorkerFetch(
   }
 
   // Protected Admin Route: Week 1 Workers AI LLM Benchmark (PA-004)
-  // Requires `X-Admin-Token` matching Worker secret `ADMIN_TOKEN` (constant-time, never logged).
+  // Same ADMIN_TOKEN check (Authorization: Bearer <token>, constant-time compare, 401 otherwise).
+  // Runs existing menu questions + tool-call check through the Worker's own AI binding.
   // Enforces the daily neuron budget guard before and during model execution.
-  if (request.method === "POST" && url.pathname === "/admin/benchmark/llm") {
-    if (!deps.adminToken) {
+  if (request.method === "POST" && url.pathname === "/admin/benchmark") {
+    const auth = await verifyAdminAuth(request, deps.adminToken, {
+      allowCookie: false,
+      nowMs: nowMs(),
+    });
+    if (!auth.ok) {
       return Response.json(
-        { error: "admin_token_not_configured" },
-        { status: 503 }
+        { error: "unauthorized" },
+        {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": 'Bearer realm="phoneAway"',
+            "Cache-Control": "no-store",
+          },
+        }
       );
-    }
-
-    const providedToken = request.headers.get("X-Admin-Token") ?? "";
-    if (!providedToken) {
-      return Response.json({ error: "missing_admin_token" }, { status: 401 });
-    }
-
-    if (!constantTimeEqualStrings(providedToken, deps.adminToken)) {
-      return Response.json({ error: "invalid_admin_token" }, { status: 403 });
     }
 
     if (!deps.llm || !deps.menuSource) {
       return Response.json(
         { error: "benchmark_dependencies_unavailable" },
-        { status: 503 }
+        { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }
 
     let body: {
       restaurantId?: string;
-      models?: string[];
+      models?: unknown;
       includeToolCallCheck?: boolean;
     } = {};
     try {
@@ -478,7 +481,30 @@ export async function handleWorkerFetch(
         body = JSON.parse(text) as typeof body;
       }
     } catch {
-      return Response.json({ error: "invalid_json_body" }, { status: 400 });
+      return Response.json(
+        { error: "invalid_json_body" },
+        { status: 400, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    let candidateModels: string[];
+    if (body.models === undefined) {
+      candidateModels = [...ARCHITECTURE_CANDIDATE_MODELS];
+    } else if (Array.isArray(body.models)) {
+      candidateModels = body.models
+        .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        .map((m) => m.trim());
+      if (candidateModels.length === 0) {
+        return Response.json(
+          { error: "invalid_models", message: "models must be a non-empty array of model IDs" },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+    } else {
+      return Response.json(
+        { error: "invalid_models", message: "models must be an array of model IDs" },
+        { status: 400, headers: { "Cache-Control": "no-store" } }
+      );
     }
 
     const restaurantId =
@@ -490,7 +516,7 @@ export async function handleWorkerFetch(
     if (!restaurant) {
       return Response.json(
         { error: "restaurant_not_found", restaurantId },
-        { status: 404 }
+        { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
 
@@ -502,7 +528,7 @@ export async function handleWorkerFetch(
           restaurantId,
           hint: "Run the staging seed (D1 + KV) before running the LLM benchmark.",
         },
-        { status: 404 }
+        { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
 
@@ -523,14 +549,9 @@ export async function handleWorkerFetch(
           dailyNeuronBudget: deps.config.dailyNeuronBudget,
           neuronsUsedToday: neuronsUsedBefore,
         },
-        { status: 429 }
+        { status: 429, headers: { "Cache-Control": "no-store" } }
       );
     }
-
-    const candidateModels =
-      Array.isArray(body.models) && body.models.length > 0
-        ? body.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
-        : [...ARCHITECTURE_CANDIDATE_MODELS];
 
     const report = await runBudgetGuardedWorkerBenchmark({
       adapter: deps.llm,
@@ -545,8 +566,8 @@ export async function handleWorkerFetch(
       nowIso: nowDate.toISOString(),
     });
 
-    const totalIn = report.models.reduce((s, m) => s + m.totalInputTokens, 0);
-    const totalOut = report.models.reduce((s, m) => s + m.totalOutputTokens, 0);
+    const totalIn = report.models.reduce((s, m) => s + m.tokens.input, 0);
+    const totalOut = report.models.reduce((s, m) => s + m.tokens.output, 0);
     if (report.budget.neuronsUsedThisRun > 0 || totalIn > 0 || totalOut > 0) {
       await deps.store.recordBenchmarkUsage(restaurantId, utcDate, {
         inputTokens: totalIn,
@@ -564,7 +585,10 @@ export async function handleWorkerFetch(
       stopped_by_budget_guard: report.budget.stoppedByBudgetGuard,
     });
 
-    return Response.json(report, { status: 200 });
+    return Response.json(report, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
   }
 
   return new Response("Not Found", { status: 404 });

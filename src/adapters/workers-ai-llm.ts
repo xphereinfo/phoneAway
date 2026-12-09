@@ -93,9 +93,27 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
 
       const ttftMs = Math.max(0, Date.now() - startedAt);
 
-      // Handle both Cloudflare native `{ response, tool_calls, usage }` and OpenAI-style `{ choices }`
+      // Handle Cloudflare native `{ response, tool_calls, usage }`,
+      // OpenAI Chat Completions `{ choices }`, and OpenAI Responses API `{ output }`.
       let text = "";
       const toolCalls: LlmToolCall[] = [];
+
+      const parseArgs = (rawArgs: unknown): Record<string, unknown> => {
+        if (typeof rawArgs === "string") {
+          try {
+            const parsed = JSON.parse(rawArgs) as unknown;
+            return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : {};
+          } catch {
+            return {};
+          }
+        }
+        if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+          return rawArgs as Record<string, unknown>;
+        }
+        return {};
+      };
 
       if (typeof raw["response"] === "string") {
         text = raw["response"].trim();
@@ -108,49 +126,52 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
         if (Array.isArray(msgObj["tool_calls"])) {
           for (const tc of msgObj["tool_calls"] as Array<Record<string, unknown>>) {
             const fn = (tc["function"] ?? tc) as Record<string, unknown>;
-            const rawArgs = fn["arguments"];
-            let parsedArgs: Record<string, unknown> = {};
-            if (typeof rawArgs === "string") {
-              try {
-                parsedArgs = JSON.parse(rawArgs) as Record<string, unknown>;
-              } catch {
-                parsedArgs = {};
-              }
-            } else if (rawArgs && typeof rawArgs === "object") {
-              parsedArgs = rawArgs as Record<string, unknown>;
-            }
             toolCalls.push({
               id: String(tc["id"] ?? crypto.randomUUID()),
               name: String(fn["name"] ?? ""),
-              arguments: parsedArgs,
+              arguments: parseArgs(fn["arguments"]),
             });
           }
         }
+      } else if (Array.isArray(raw["output"])) {
+        const textParts: string[] = [];
+        for (const item of raw["output"] as Array<Record<string, unknown>>) {
+          if (item["type"] === "message" && Array.isArray(item["content"])) {
+            for (const part of item["content"] as Array<Record<string, unknown>>) {
+              if (typeof part["text"] === "string") {
+                textParts.push(part["text"]);
+              }
+            }
+          } else if (item["type"] === "function_call") {
+            toolCalls.push({
+              id: String(item["call_id"] ?? item["id"] ?? crypto.randomUUID()),
+              name: String(item["name"] ?? ""),
+              arguments: parseArgs(item["arguments"]),
+            });
+          }
+        }
+        text = textParts.join(" ").trim();
       }
 
       if (Array.isArray(raw["tool_calls"])) {
         for (const tc of raw["tool_calls"] as Array<Record<string, unknown>>) {
+          const fn = (
+            tc["function"] && typeof tc["function"] === "object" ? tc["function"] : tc
+          ) as Record<string, unknown>;
           toolCalls.push({
             id: String(tc["id"] ?? crypto.randomUUID()),
-            name: String(tc["name"] ?? ""),
-            arguments:
-              tc["arguments"] && typeof tc["arguments"] === "object"
-                ? (tc["arguments"] as Record<string, unknown>)
-                : {},
+            name: String(fn["name"] ?? ""),
+            arguments: parseArgs(fn["arguments"]),
           });
         }
       }
 
       const usageRaw = (raw["usage"] ?? {}) as Record<string, unknown>;
       const promptText = messages.map((m) => m.content).join("\n");
-      const inputTokens =
-        typeof usageRaw["prompt_tokens"] === "number"
-          ? usageRaw["prompt_tokens"]
-          : approximateTokens(promptText);
-      const outputTokens =
-        typeof usageRaw["completion_tokens"] === "number"
-          ? usageRaw["completion_tokens"]
-          : approximateTokens(text);
+      const rawIn = usageRaw["prompt_tokens"] ?? usageRaw["input_tokens"];
+      const rawOut = usageRaw["completion_tokens"] ?? usageRaw["output_tokens"];
+      const inputTokens = typeof rawIn === "number" ? rawIn : approximateTokens(promptText);
+      const outputTokens = typeof rawOut === "number" ? rawOut : approximateTokens(text);
 
       return {
         text,

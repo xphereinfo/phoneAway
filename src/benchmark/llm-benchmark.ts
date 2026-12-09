@@ -10,13 +10,12 @@ import type { Restaurant } from "../types/domain.js";
 import type { MenuSnapshotV1 } from "../types/menu.js";
 
 /**
- * Candidate Workers AI models from Section 14.2 (Table 19) of phoneAway_Architecture_v0.1.txt.
- * Chosen by measurement in the Week 1 benchmark rather than locked in ahead of time (PA-004).
+ * Default candidate Workers AI models for the staging Week 1 benchmark (Section 14.2, PA-004).
+ * Chosen by measurement in the benchmark rather than locked in ahead of time.
  */
 export const ARCHITECTURE_CANDIDATE_MODELS: readonly string[] = [
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "@cf/openai/gpt-oss-20b",
-  "@cf/qwen/qwen3-30b-a3b-fp8",
 ] as const;
 
 export interface BenchmarkCase {
@@ -42,6 +41,7 @@ export interface BenchmarkCaseResult {
 export interface ToolBenchmarkResult {
   passed: boolean;
   latencyMs: number;
+  ttftMs: number | null;
   inputTokens: number;
   outputTokens: number;
   estimatedNeurons: number;
@@ -51,15 +51,20 @@ export interface ToolBenchmarkResult {
 
 export interface ModelBenchmarkSummary {
   model: string;
-  qaPassed: number;
-  qaTotal: number;
+  correctAnswers: number;
+  totalQuestions: number;
+  toolCallPass: boolean;
+  ttftMs: number | null;
+  totalTimeMs: number;
+  tokens: {
+    input: number;
+    output: number;
+    total: number;
+  };
+  estimatedNeurons: number;
   avgLatencyMs: number | null;
   p50LatencyMs: number | null;
   p95LatencyMs: number | null;
-  avgTtftMs: number | null;
-  totalInputTokens: number;
-  totalOutputTokens: number;
-  estimatedNeurons: number;
   toolCallCheck: ToolBenchmarkResult | null;
   cases: BenchmarkCaseResult[];
 }
@@ -115,6 +120,65 @@ function estimateLlmCaseNeurons(inputTokens: number, outputTokens: number, expli
   );
 }
 
+async function runSingleMenuQaCase(
+  adapter: LlmAdapter,
+  model: string,
+  restaurant: Pick<Restaurant, "name" | "timezone" | "prepMinutes" | "hours" | "holidayHours">,
+  menu: MenuSnapshotV1,
+  c: BenchmarkCase
+): Promise<BenchmarkCaseResult> {
+  const { systemPrompt } = buildMenuQaSystemPrompt(restaurant, menu, c.callerUtterance);
+  const messages: LlmMessage[] = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: c.callerUtterance },
+  ];
+
+  const started = Date.now();
+  try {
+    const res = await adapter.respond(messages, [], {
+      model,
+      temperature: 0.2,
+      maxTokens: 160,
+      timeoutMs: 6000,
+    });
+    const latencyMs = Math.max(0, Date.now() - started);
+    const lower = res.text.toLowerCase();
+    const passedChecks =
+      res.text.length > 0 &&
+      c.mustMentionAny.some((kw) => lower.includes(kw.toLowerCase()));
+    const estimatedNeurons = estimateLlmCaseNeurons(
+      res.usage.inputTokens,
+      res.usage.outputTokens,
+      res.usage.estimatedNeurons
+    );
+
+    return {
+      caseId: c.id,
+      model,
+      latencyMs,
+      ttftMs: res.usage.ttftMs ?? latencyMs,
+      inputTokens: res.usage.inputTokens,
+      outputTokens: res.usage.outputTokens,
+      estimatedNeurons,
+      passedChecks,
+      responseText: res.text,
+    };
+  } catch (err) {
+    return {
+      caseId: c.id,
+      model,
+      latencyMs: Math.max(0, Date.now() - started),
+      ttftMs: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedNeurons: 0,
+      passedChecks: false,
+      responseText: "",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function runLlmBenchmark(
   adapter: LlmAdapter,
   candidateModels: string[],
@@ -126,56 +190,7 @@ export async function runLlmBenchmark(
 
   for (const model of candidateModels) {
     for (const c of cases) {
-      const { systemPrompt } = buildMenuQaSystemPrompt(restaurant, menu, c.callerUtterance);
-      const messages: LlmMessage[] = [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: c.callerUtterance },
-      ];
-
-      const started = Date.now();
-      try {
-        const res = await adapter.respond(messages, [], {
-          model,
-          temperature: 0.2,
-          maxTokens: 160,
-          timeoutMs: 6000,
-        });
-        const latencyMs = Date.now() - started;
-        const lower = res.text.toLowerCase();
-        const passedChecks =
-          res.text.length > 0 &&
-          c.mustMentionAny.some((kw) => lower.includes(kw.toLowerCase()));
-        const estimatedNeurons = estimateLlmCaseNeurons(
-          res.usage.inputTokens,
-          res.usage.outputTokens,
-          res.usage.estimatedNeurons
-        );
-
-        results.push({
-          caseId: c.id,
-          model,
-          latencyMs,
-          ttftMs: res.usage.ttftMs ?? null,
-          inputTokens: res.usage.inputTokens,
-          outputTokens: res.usage.outputTokens,
-          estimatedNeurons,
-          passedChecks,
-          responseText: res.text,
-        });
-      } catch (err) {
-        results.push({
-          caseId: c.id,
-          model,
-          latencyMs: Date.now() - started,
-          ttftMs: null,
-          inputTokens: 0,
-          outputTokens: 0,
-          estimatedNeurons: 0,
-          passedChecks: false,
-          responseText: "",
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      results.push(await runSingleMenuQaCase(adapter, model, restaurant, menu, c));
     }
   }
 
@@ -183,9 +198,9 @@ export async function runLlmBenchmark(
 }
 
 /**
- * Runs the budget-guarded Week 1 LLM benchmark across candidate models on a deployed Worker,
- * measuring Menu Q&A accuracy, latency (avg/p50/p95/TTFT), token & neuron consumption,
- * and Phase 2 `add_item` tool-calling accuracy.
+ * Runs the budget-guarded Week 1 LLM benchmark across candidate models through the Worker's
+ * own AI binding, measuring Menu Q&A accuracy, tool-call pass, TTFT, total time, tokens,
+ * and estimated neurons.
  */
 export async function runBudgetGuardedWorkerBenchmark(params: {
   adapter: LlmAdapter;
@@ -211,21 +226,35 @@ export async function runBudgetGuardedWorkerBenchmark(params: {
       break;
     }
 
-    const caseResults = await runLlmBenchmark(
-      params.adapter,
-      [model],
-      params.restaurant,
-      params.menu
-    );
+    const modelStartedAt = Date.now();
+    const caseResults: BenchmarkCaseResult[] = [];
+    let modelInputTokens = 0;
+    let modelOutputTokens = 0;
+    let modelNeurons = 0;
 
-    let modelInputTokens = caseResults.reduce((s, r) => s + r.inputTokens, 0);
-    let modelOutputTokens = caseResults.reduce((s, r) => s + r.outputTokens, 0);
-    let modelNeurons = caseResults.reduce((s, r) => s + r.estimatedNeurons, 0);
-    neuronsUsedThisRun += modelNeurons;
+    for (const c of PHASE1_MENU_QA_BENCHMARK_CASES) {
+      if (params.neuronsUsedBefore + neuronsUsedThisRun >= params.dailyNeuronBudget) {
+        stoppedByBudgetGuard = true;
+        break;
+      }
+      const caseResult = await runSingleMenuQaCase(
+        params.adapter,
+        model,
+        params.restaurant,
+        params.menu,
+        c
+      );
+      caseResults.push(caseResult);
+      modelInputTokens += caseResult.inputTokens;
+      modelOutputTokens += caseResult.outputTokens;
+      modelNeurons += caseResult.estimatedNeurons;
+      neuronsUsedThisRun += caseResult.estimatedNeurons;
+    }
 
     let toolCallCheck: ToolBenchmarkResult | null = null;
     if (
       includeTool &&
+      !stoppedByBudgetGuard &&
       params.neuronsUsedBefore + neuronsUsedThisRun < params.dailyNeuronBudget
     ) {
       const started = Date.now();
@@ -244,6 +273,7 @@ export async function runBudgetGuardedWorkerBenchmark(params: {
           ORDER_TOOL_DEFINITIONS,
           { model, temperature: 0.1, maxTokens: 160, timeoutMs: 6000 }
         );
+        const latencyMs = Math.max(0, Date.now() - started);
         const est = estimateLlmCaseNeurons(
           res.usage.inputTokens,
           res.usage.outputTokens,
@@ -251,7 +281,8 @@ export async function runBudgetGuardedWorkerBenchmark(params: {
         );
         toolCallCheck = {
           passed: res.toolCalls.some((tc) => tc.name === "add_item"),
-          latencyMs: Date.now() - started,
+          latencyMs,
+          ttftMs: res.usage.ttftMs ?? latencyMs,
           inputTokens: res.usage.inputTokens,
           outputTokens: res.usage.outputTokens,
           estimatedNeurons: est,
@@ -264,7 +295,8 @@ export async function runBudgetGuardedWorkerBenchmark(params: {
       } catch (err) {
         toolCallCheck = {
           passed: false,
-          latencyMs: Date.now() - started,
+          latencyMs: Math.max(0, Date.now() - started),
+          ttftMs: null,
           inputTokens: 0,
           outputTokens: 0,
           estimatedNeurons: 0,
@@ -276,28 +308,38 @@ export async function runBudgetGuardedWorkerBenchmark(params: {
       stoppedByBudgetGuard = true;
     }
 
-    const latencies = caseResults.filter((r) => !r.error).map((r) => r.latencyMs);
-    const ttfts = caseResults
-      .map((r) => r.ttftMs)
-      .filter((v): v is number => v !== null);
+    const totalTimeMs = Math.max(0, Date.now() - modelStartedAt);
+    const latencies = [
+      ...caseResults.filter((r) => !r.error).map((r) => r.latencyMs),
+      ...(toolCallCheck && !toolCallCheck.error ? [toolCallCheck.latencyMs] : []),
+    ];
+    const ttfts = [
+      ...caseResults.map((r) => r.ttftMs).filter((v): v is number => v !== null),
+      ...(toolCallCheck && toolCallCheck.ttftMs !== null ? [toolCallCheck.ttftMs] : []),
+    ];
 
     models.push({
       model,
-      qaPassed: caseResults.filter((r) => r.passedChecks).length,
-      qaTotal: caseResults.length,
+      correctAnswers: caseResults.filter((r) => r.passedChecks).length,
+      totalQuestions: PHASE1_MENU_QA_BENCHMARK_CASES.length,
+      toolCallPass: toolCallCheck?.passed ?? false,
+      ttftMs:
+        ttfts.length > 0
+          ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length)
+          : null,
+      totalTimeMs,
+      tokens: {
+        input: modelInputTokens,
+        output: modelOutputTokens,
+        total: modelInputTokens + modelOutputTokens,
+      },
+      estimatedNeurons: modelNeurons,
       avgLatencyMs:
         latencies.length > 0
           ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
           : null,
       p50LatencyMs: percentile(latencies, 50),
       p95LatencyMs: percentile(latencies, 95),
-      avgTtftMs:
-        ttfts.length > 0
-          ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length)
-          : null,
-      totalInputTokens: modelInputTokens,
-      totalOutputTokens: modelOutputTokens,
-      estimatedNeurons: modelNeurons,
       toolCallCheck,
       cases: caseResults,
     });
