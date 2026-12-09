@@ -1,7 +1,9 @@
-import type { LlmAdapter, LlmMessage } from "../adapters/llm.js";
+import type { LlmAdapter, LlmMessage, LlmResponse } from "../adapters/llm.js";
 import type { ActiveMenuSnapshot, MenuSourceAdapter } from "../adapters/menu-source.js";
+import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import type { SttAdapter, SttEvent, SttSession } from "../adapters/stt.js";
 import type { StreamSocketWriter, TelephonyAdapter } from "../adapters/telephony.js";
+import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
 import type { TtsAdapter } from "../adapters/tts.js";
 import { WorkersAiQuotaError } from "../adapters/workers-ai-llm.js";
 import {
@@ -9,8 +11,11 @@ import {
   mulawDurationSeconds,
   mulawToFluxPcmBytes,
 } from "../audio/mulaw.js";
+import { AudioRingBuffer } from "../audio/ring-buffer.js";
 import { buildMenuQaSystemPrompt, extractFluxKeyterms } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
+import { DeterministicOrderEngine } from "../ordering/order-engine.js";
+import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor } from "../ordering/tools.js";
 import {
   computeRetentionUntil,
   containsCardLikeDigits,
@@ -22,7 +27,7 @@ import {
   logStructured,
   type CallMetricsSummary,
 } from "../telemetry/metrics.js";
-import type { CallOutcome, Restaurant } from "../types/domain.js";
+import type { CallOutcome, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
 import { splitIntoSentences } from "../voice/sentence-splitter.js";
 
@@ -34,6 +39,8 @@ export interface CallSessionDeps {
   menuSource: MenuSourceAdapter;
   store: CallStore;
   config: RuntimeConfig;
+  orderEngine?: DeterministicOrderEngine;
+  orderSink?: OrderSinkAdapter;
   nowMs?: () => number;
 }
 
@@ -41,20 +48,34 @@ export interface CallSessionContext {
   callId: string;
   providerCallId: string;
   restaurant: Restaurant;
+  callbackHash?: string | null;
 }
 
 const HUMAN_TRANSFER_REGEX =
-  /\b(talk to a person|speak to a person|human|representative|real person|manager|staff|someone there)\b/i;
+  /\b(talk to a person|speak to a person|speak with someone|human|representative|real person|manager|staff|someone there)\b/i;
+
+const SEVERE_ALLERGY_REGEX =
+  /\b(anaphylactic|anaphylaxis|epipen|epi-pen|severe\s+\w*\s*allerg|life[- ]threatening|deadly\s+\w*\s*allerg|guarantee\s+(it'?s|it is)\s+(completely\s+)?(nut|peanut|gluten|shellfish|dairy|allergen)[- ]free)\b/i;
+
+const AFFIRMATIVE_FAST_PATH_REGEX =
+  /^(yes|yeah|yep|yup|correct|that'?s right|sounds good|sounds right|looks good|go ahead|confirm|yes please)[.!?\s]*$/i;
+
+const ABUSE_REGEX =
+  /\b(fuck you|f\*\*\* you|go to hell|stupid bot|shut the fuck up|idiot bitch)\b/i;
+
+const MAX_TOOL_ROUNDS_PER_TURN = 4;
+const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 
 /**
- * Pure, testable core for the per-call `CallSession` Durable Object (Phase 1).
+ * Pure, testable core for the per-call `CallSession` Durable Object (Phase 1 + Phase 2).
  * Orchestrates:
- * - Twilio Media Streams WebSocket events (`start`, `media`, `mark`, `stop`)
- * - 8 kHz mu-law -> linear16 PCM conversion to Deepgram Flux
+ * - Twilio Media Streams (`start`, `media`, `mark`, `stop`)
+ * - 8 kHz mu-law <-> linear16 PCM conversion + 2 s audio ring buffer for Flux reconnect replay
  * - Pre-rendered/cached greeting with recording notice + automated-assistant line (D8)
- * - Simple menu & hours Q&A behind the config-driven LLM adapter
- * - Sentence-chunked Aura-2 8 kHz mu-law playback + barge-in clear
- * - Latency (p50/p95) and neuron telemetry logging & D1 persistence
+ * - Deterministic order engine & all 11 order tools (PA-006, Section 7 & 9)
+ * - Read-back with code-computed prices, fast-path confirmation, and idempotent confirm
+ * - All Section 10 failure cases (silence, barge-in, noisy line, severe allergy, human transfer,
+ *   dropped call draft saving, LLM timeout/fallback retry, TTS retry, Flux reconnect, quota, abuse)
  */
 export class CallSessionCore {
   private socket: StreamSocketWriter | null = null;
@@ -62,12 +83,16 @@ export class CallSessionCore {
   private activeMenu: ActiveMenuSnapshot | null = null;
   private sttSession: SttSession | null = null;
   private unsubscribeStt: (() => void) | null = null;
+  private orderTools: OrderToolExecutor | null = null;
 
   private readonly metrics: CallMetricsCollector;
   private readonly history: LlmMessage[] = [];
   private readonly nowMs: () => number;
+  private readonly audioRingBuffer: AudioRingBuffer;
 
   private startedAtMs = 0;
+  private lastActivityMs = 0;
+  private silencePromptCount = 0;
   private turnSeq = 0;
   private isSpeaking = false;
   private currentTurnAbort: AbortController | null = null;
@@ -77,12 +102,19 @@ export class CallSessionCore {
   private finalized = false;
   private lastMarkName: string | null = null;
 
+  private consecutiveLowConfidence = 0;
+  private abuseWarnings = 0;
+  private fluxReconnectAttempts = 0;
+  private fluxKeyterms: string[] = [];
+
   constructor(
     private readonly ctx: CallSessionContext,
     private readonly deps: CallSessionDeps
   ) {
     this.metrics = new CallMetricsCollector(deps.config.ttsModel);
     this.nowMs = deps.nowMs ?? (() => Date.now());
+    // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
+    this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
   }
 
   /**
@@ -94,6 +126,7 @@ export class CallSessionCore {
     }
     this.socket = socket;
     this.startedAtMs = this.nowMs();
+    this.lastActivityMs = this.startedAtMs;
     return true;
   }
 
@@ -103,6 +136,18 @@ export class CallSessionCore {
 
   getOutcome(): CallOutcome {
     return this.outcome;
+  }
+
+  getTransferReason(): string | null {
+    return this.transferReason;
+  }
+
+  getConfirmedOrder(): ConfirmedOrder | null {
+    return this.orderTools?.getConfirmedOrder() ?? null;
+  }
+
+  getOrderTools(): OrderToolExecutor | null {
+    return this.orderTools;
   }
 
   /**
@@ -135,6 +180,7 @@ export class CallSessionCore {
         this.lastMarkName = evt.name;
         if (evt.name.endsWith(":end")) {
           this.isSpeaking = false;
+          this.lastActivityMs = this.nowMs();
         }
         break;
 
@@ -148,39 +194,66 @@ export class CallSessionCore {
   }
 
   /**
-   * Step 5: Load active menu snapshot, open Flux STT session with menu keyterms,
-   * and immediately play the cached/synthesized greeting with recording + automated-assistant notice.
+   * Step 5: Load active menu snapshot, initialize deterministic OrderToolExecutor,
+   * open Flux STT session with menu keyterms, and play greeting (D8).
    */
   private async onStreamStart(): Promise<void> {
     const { restaurant, callId } = this.ctx;
 
     this.activeMenu = await this.deps.menuSource.activeSnapshot(restaurant.id);
-    const keyterms = this.activeMenu ? extractFluxKeyterms(this.activeMenu.menu, 50) : [];
+    this.fluxKeyterms = this.activeMenu ? extractFluxKeyterms(this.activeMenu.menu, 50) : [];
 
+    if (this.activeMenu) {
+      this.orderTools = new OrderToolExecutor({
+        callId,
+        restaurant,
+        menuSnapshotId: this.activeMenu.snapshotId,
+        menu: this.activeMenu.menu,
+        engine: this.deps.orderEngine ?? new DeterministicOrderEngine(),
+        store: this.deps.store,
+        orderSink: this.deps.orderSink ?? new TicketOrderSinkAdapter(this.deps.store),
+        callbackHash: this.ctx.callbackHash ?? null,
+        nowMs: this.nowMs,
+      });
+    }
+
+    await this.openFluxSession();
+    await this.playGreeting();
+    this.lastActivityMs = this.nowMs();
+  }
+
+  private async openFluxSession(replayBuffer = false): Promise<boolean> {
     try {
-      this.sttSession = await this.deps.stt.open({
+      const session = await this.deps.stt.open({
         model: this.deps.config.sttModel,
         sampleRate: this.deps.config.sttSampleRate,
         encoding: "linear16",
         eotThreshold: this.deps.config.fluxEotThreshold,
         eagerEotThreshold: this.deps.config.fluxEagerEotThreshold,
         eotTimeoutMs: this.deps.config.fluxEotTimeoutMs,
-        keyterms,
+        keyterms: this.fluxKeyterms,
       });
 
-      this.unsubscribeStt = this.sttSession.onEvent((event) => {
+      this.sttSession = session;
+      this.unsubscribeStt = session.onEvent((event) => {
         this.onSttEvent(event);
       });
+
+      if (replayBuffer) {
+        const buffered = this.audioRingBuffer.snapshot();
+        if (buffered.byteLength > 0) {
+          session.sendAudio(buffered);
+        }
+      }
+      return true;
     } catch (err) {
       logStructured("error", "stt.open_failed", {
-        restaurantId: restaurant.id,
-        callId,
+        restaurantId: this.ctx.restaurant.id,
+        callId: this.ctx.callId,
         error: err instanceof Error ? err.message : String(err),
       });
-      this.outcome = "error";
+      return false;
     }
-
-    await this.playGreeting();
   }
 
   private async playGreeting(): Promise<void> {
@@ -237,23 +310,29 @@ export class CallSessionCore {
   }
 
   /**
-   * Step 6: Convert inbound 8 kHz mu-law to linear16 PCM (8 kHz or 16 kHz) and send to Flux.
+   * Step 6: Convert inbound 8 kHz mu-law to linear16 PCM, buffer last 2 s for reconnect replay,
+   * and forward to Flux.
    */
   private onInboundMulawAudio(mulawPayload: Uint8Array): void {
     this.metrics.addSttAudioSeconds(mulawDurationSeconds(mulawPayload.byteLength));
-    if (!this.sttSession) return;
-
     const pcmBytes = mulawToFluxPcmBytes(mulawPayload, this.deps.config.sttSampleRate);
-    this.sttSession.sendAudio(pcmBytes);
+    this.audioRingBuffer.push(pcmBytes);
+    if (this.sttSession) {
+      this.sttSession.sendAudio(pcmBytes);
+    }
   }
 
   /**
-   * Handles Flux STT events (`turnStart` barge-in, `turnEnd` Q&A response, `error`).
+   * Handles Flux STT events including barge-in (`turnStart`), completed turns (`turnEnd`),
+   * and mid-call disconnects (`close` / `error`) with buffered replay (Section 10).
    */
   private onSttEvent(event: SttEvent): void {
     if (event.type === "turnStart") {
+      this.lastActivityMs = this.nowMs();
+      this.silencePromptCount = 0;
+
       if (this.isSpeaking && this.socket && this.streamSid) {
-        // Step 9: Barge-in — clear Twilio's buffer and abort active synthesis
+        // Step 9: Barge-in — clear Twilio's buffer, cancel active generation, keep cart
         this.deps.telephony.clearAudio(this.socket, this.streamSid);
         this.isSpeaking = false;
         this.currentTurnAbort?.abort();
@@ -268,36 +347,128 @@ export class CallSessionCore {
     }
 
     if (event.type === "turnEnd") {
+      this.lastActivityMs = this.nowMs();
+      this.silencePromptCount = 0;
       const text = event.text.trim();
       if (!text) return;
 
-      // Serialize turn processing to avoid overlapping replies
       this.pendingTurnPromise = this.pendingTurnPromise.then(() =>
         this.handleCallerTurn(text, event.confidence, event.timestampMs)
       );
       return;
     }
 
-    if (event.type === "error") {
-      logStructured("error", "stt.error", {
+    if (event.type === "close" || event.type === "error") {
+      if (this.finalized) return;
+
+      logStructured("warn", "stt.disconnected_mid_call", {
         restaurantId: this.ctx.restaurant.id,
         callId: this.ctx.callId,
-        error: event.error.message,
-        code: event.code,
+        event_type: event.type,
+        attempt: this.fluxReconnectAttempts + 1,
       });
+
+      this.pendingTurnPromise = this.pendingTurnPromise.then(() => this.handleFluxDisconnect());
     }
   }
 
   /**
-   * Wait for any queued turn handling to finish (used by tests and clean shutdown).
+   * Section 10: Reopen Flux mid-call and replay last 1–2 s of buffered audio;
+   * if it fails twice, apologize and transfer.
    */
+  private async handleFluxDisconnect(): Promise<void> {
+    if (this.finalized) return;
+
+    if (this.unsubscribeStt) {
+      this.unsubscribeStt();
+      this.unsubscribeStt = null;
+    }
+    this.sttSession = null;
+
+    if (this.fluxReconnectAttempts < MAX_FLUX_RECONNECT_ATTEMPTS) {
+      this.fluxReconnectAttempts++;
+      const reopened = await this.openFluxSession(true);
+      if (reopened) {
+        logStructured("info", "stt.reconnected", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          attempt: this.fluxReconnectAttempts,
+          replayed_bytes: this.audioRingBuffer.getByteLength(),
+        });
+        return;
+      }
+    }
+
+    // Failed twice -> apologize and transfer
+    await this.initiateTransfer(
+      "stt_disconnect",
+      "Sorry, I'm having trouble hearing you on this line. Let me get someone from the restaurant to help.",
+      this.nowMs()
+    );
+  }
+
+  /**
+   * Section 10: Silence watchdog. Callers invoke this from a periodic check or tests advance time:
+   * - After `silencePromptMs` (default 6 s): "Are you still there?" once
+   * - After another `silenceHangupMs` (default 8 s): "I'll let you go. Call back any time." and hang up
+   */
+  async checkSilenceTimeout(): Promise<"none" | "prompted" | "hung_up"> {
+    if (this.finalized || this.isSpeaking) return "none";
+
+    const elapsedMs = this.nowMs() - this.lastActivityMs;
+    if (this.silencePromptCount === 0 && elapsedMs >= this.deps.config.silencePromptMs) {
+      this.silencePromptCount = 1;
+      this.lastActivityMs = this.nowMs();
+      await this.speakAgentReply(
+        CACHED_LINES.silencePrompt,
+        this.nowMs(),
+        this.nowMs(),
+        new AbortController().signal
+      );
+      return "prompted";
+    }
+
+    if (this.silencePromptCount >= 1 && elapsedMs >= this.deps.config.silenceHangupMs) {
+      await this.speakAgentReply(
+        CACHED_LINES.silenceGoodbye,
+        this.nowMs(),
+        this.nowMs(),
+        new AbortController().signal
+      );
+      if (!this.orderTools?.getConfirmedOrder()) {
+        this.outcome = "abandoned";
+      }
+      this.socket?.close(1000, "silence_timeout");
+      await this.finalize("silence_timeout");
+      return "hung_up";
+    }
+
+    return "none";
+  }
+
   async flushPendingTurns(): Promise<void> {
     await this.pendingTurnPromise;
   }
 
+  private async initiateTransfer(
+    reason: string,
+    spokenLine: string,
+    callerEotMs: number
+  ): Promise<void> {
+    this.outcome = "transfer";
+    this.transferReason = reason;
+    await this.speakAgentReply(
+      spokenLine,
+      callerEotMs,
+      this.nowMs(),
+      new AbortController().signal
+    );
+    this.socket?.close(1000, "transfer");
+  }
+
   /**
-   * Step 7 & 8: Handle a completed caller utterance with menu Q&A, card redaction,
-   * transfer detection, sentence-chunked Aura-2 playback, and latency/neuron logging.
+   * Step 7 & 8: Handles a completed caller utterance with policy guards, order tool loop,
+   * fast-path read-back confirmation, LLM retry/fallback, and TTS playback.
    */
   private async handleCallerTurn(
     rawText: string,
@@ -335,7 +506,7 @@ export class CallSessionCore {
     const abortController = new AbortController();
     this.currentTurnAbort = abortController;
 
-    // Policy fast-path 1: Caller starts reading a card number (Section 9 & 10)
+    // Policy fast-path 1: Card number spoken (Section 9 & 10, S14)
     if (hasCardDigits) {
       const refusal =
         "Please don't share your card number over the phone. All orders are pay at pickup, so I haven't saved those digits. How else can I help?";
@@ -343,89 +514,332 @@ export class CallSessionCore {
       return;
     }
 
-    // Policy fast-path 2: Caller asks for a human / manager (Section 9 & 10)
+    // Policy fast-path 2: Caller asks for a human / manager (Section 9 & 10, S8)
     if (HUMAN_TRANSFER_REGEX.test(redactedText)) {
-      this.outcome = "transfer";
-      this.transferReason = "caller_requested_human";
-      await this.speakAgentReply(CACHED_LINES.transferring, callerEotMs, now, abortController.signal);
-      // Close stream so Twilio invokes action URL -> <Dial> (Section 7 Step 12)
-      this.socket?.close(1000, "transfer");
+      await this.initiateTransfer(
+        "caller_requested_human",
+        CACHED_LINES.transferring,
+        callerEotMs
+      );
       return;
     }
 
+    // Policy fast-path 3: Severe allergy / anaphylaxis / safety guarantee (Section 9, S7)
+    if (SEVERE_ALLERGY_REGEX.test(redactedText)) {
+      await this.initiateTransfer(
+        "severe_allergy",
+        "Because this is a severe allergy, I want to make sure you speak directly with our restaurant staff so they can confirm everything safely. Let me transfer you right now.",
+        callerEotMs
+      );
+      return;
+    }
+
+    // Policy fast-path 4: Prank or abuse (Section 10: one polite warning, then end call)
+    if (ABUSE_REGEX.test(redactedText)) {
+      this.abuseWarnings++;
+      if (this.abuseWarnings === 1) {
+        await this.speakAgentReply(
+          "I'm here to help with menu questions and pickup orders, so please keep it polite. How can I help with your order?",
+          callerEotMs,
+          now,
+          abortController.signal
+        );
+        return;
+      }
+      this.outcome = "abandoned";
+      await this.speakAgentReply(
+        "I'm going to end this call now. Feel free to call back when you're ready to order. Goodbye.",
+        callerEotMs,
+        now,
+        abortController.signal
+      );
+      this.socket?.close(1000, "abuse");
+      return;
+    }
+
+    // Policy fast-path 5: Noisy line / low recognition confidence (Section 10: 2 consecutive -> transfer)
+    if (confidence < this.deps.config.lowConfidenceThreshold) {
+      this.consecutiveLowConfidence++;
+      if (this.consecutiveLowConfidence >= 2) {
+        await this.initiateTransfer(
+          "repeated_misunderstanding",
+          "I'm still having trouble hearing you clearly on this line. Let me get someone from the restaurant to take care of you.",
+          callerEotMs
+        );
+        return;
+      }
+      await this.speakAgentReply(
+        "Sorry, it's a little noisy on the line. Could you repeat that one more time?",
+        callerEotMs,
+        now,
+        abortController.signal
+      );
+      return;
+    }
+    this.consecutiveLowConfidence = 0;
+
+    // Fast-path in code (Section 8.2): Plain "yes" right after read-back confirms without an LLM round-trip!
+    if (
+      this.orderTools &&
+      this.orderTools.isAwaitingReadbackConfirmation() &&
+      AFFIRMATIVE_FAST_PATH_REGEX.test(redactedText)
+    ) {
+      const confirmRes = await this.orderTools.execute({
+        id: "fast-confirm",
+        name: "confirm_order",
+        arguments: { caller_confirmed: true },
+      });
+      if (confirmRes.ok) {
+        this.outcome = "order";
+        const line =
+          confirmRes.mandatorySpokenText ??
+          String(confirmRes.data["message"] ?? "Your order is confirmed.");
+        this.history.push({ role: "user", content: redactedText });
+        this.history.push({ role: "assistant", content: line });
+        await this.speakAgentReply(line, callerEotMs, now, abortController.signal, [
+          { name: "confirm_order", arguments: { caller_confirmed: true }, ok: true },
+        ]);
+        return;
+      }
+    }
+
+    // Standard LLM turn with deterministic tool-calling loop (Section 7 Step 7)
     const llmStartMs = this.nowMs();
-    let replyText = "";
+    const executedToolLog: Array<Record<string, unknown>> = [];
+    let finalReplyText = "";
+    let controlAction: { type: "transfer" | "end_call"; reason: string } | undefined;
 
     try {
-      const recentHistory = this.history.slice(-6);
-      const messages: LlmMessage[] = [];
+      const messages = this.buildTurnMessages(redactedText, llmStartMs);
+      const tools = this.orderTools ? ORDER_TOOL_DEFINITIONS : [];
 
-      if (this.activeMenu) {
-        const { systemPrompt } = buildMenuQaSystemPrompt(
-          this.ctx.restaurant,
-          this.activeMenu.menu,
-          redactedText,
-          new Date(llmStartMs)
+      for (let round = 0; round < MAX_TOOL_ROUNDS_PER_TURN; round++) {
+        const llmRes = await this.callLlmWithRetryAndFallback(
+          messages,
+          tools,
+          abortController.signal
         );
-        messages.push({ role: "system", content: systemPrompt });
-      } else {
+
+        this.metrics.addLlmUsage(
+          llmRes.usage.inputTokens,
+          llmRes.usage.outputTokens,
+          llmRes.usage.estimatedNeurons
+        );
+
+        if (llmRes.toolCalls.length === 0 || !this.orderTools) {
+          finalReplyText = llmRes.text;
+          break;
+        }
+
+        // Execute every tool call deterministically through OrderToolExecutor
         messages.push({
-          role: "system",
-          content: `You are the phone assistant for ${this.ctx.restaurant.name}. The menu is temporarily unavailable; apologize briefly and offer to transfer to staff.`,
+          role: "assistant",
+          content: llmRes.text,
+          toolCalls: llmRes.toolCalls,
         });
+
+        let mandatorySpeech: string | undefined;
+
+        for (const tc of llmRes.toolCalls) {
+          const result = await this.orderTools.execute(tc);
+          executedToolLog.push({
+            id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments,
+            ok: result.ok,
+            data: result.data,
+          });
+
+          if (result.name === "confirm_order" && result.ok) {
+            this.outcome = "order";
+          }
+          if (result.mandatorySpokenText) {
+            mandatorySpeech = result.mandatorySpokenText;
+          }
+          if (result.controlAction) {
+            controlAction = result.controlAction;
+          }
+
+          messages.push({
+            role: "tool",
+            toolCallId: tc.id,
+            content: JSON.stringify({ ok: result.ok, ...result.data }),
+          });
+        }
+
+        // If code produced an authoritative spoken script (read-back or confirmation), speak it verbatim
+        if (mandatorySpeech) {
+          finalReplyText = mandatorySpeech;
+          break;
+        }
+        // If a tool requested immediate transfer (e.g. order limit exceeded or transfer tool), stop looping
+        if (controlAction?.type === "transfer") {
+          const lastToolMsg = executedToolLog[executedToolLog.length - 1]?.data as
+            | Record<string, unknown>
+            | undefined;
+          finalReplyText =
+            typeof lastToolMsg?.["message"] === "string"
+              ? lastToolMsg["message"]
+              : CACHED_LINES.transferring;
+          break;
+        }
       }
-
-      messages.push(...recentHistory, { role: "user", content: redactedText });
-
-      const llmRes = await this.deps.llm.respond(messages, [], {
-        model: this.deps.config.llmModel,
-        temperature: 0.3,
-        maxTokens: 160,
-        timeoutMs: 1500,
-        signal: abortController.signal,
-      });
-
-      this.metrics.addLlmUsage(
-        llmRes.usage.inputTokens,
-        llmRes.usage.outputTokens,
-        llmRes.usage.estimatedNeurons
-      );
-      replyText = llmRes.text;
     } catch (err) {
       if (abortController.signal.aborted) return;
 
       if (err instanceof WorkersAiQuotaError) {
         this.outcome = this.ctx.restaurant.transferE164 ? "transfer" : "error";
         this.transferReason = "workers_ai_quota_exhausted";
-        replyText = this.ctx.restaurant.transferE164
+        finalReplyText = this.ctx.restaurant.transferE164
           ? CACHED_LINES.quotaFallback
           : CACHED_LINES.quotaFallbackNoTransfer;
+        controlAction = this.ctx.restaurant.transferE164
+          ? { type: "transfer", reason: "workers_ai_quota_exhausted" }
+          : { type: "end_call", reason: "workers_ai_quota_exhausted" };
       } else {
-        logStructured("error", "llm.turn_failed", {
+        logStructured("error", "llm.all_retries_failed", {
           restaurantId: this.ctx.restaurant.id,
           callId: this.ctx.callId,
           error: err instanceof Error ? err.message : String(err),
         });
-        replyText = "Sorry, I had a quick hiccup. Could you repeat that for me?";
+        await this.initiateTransfer(
+          "llm_failure",
+          "Sorry, I'm having trouble on my side right now. Let me transfer you to someone at the restaurant.",
+          callerEotMs
+        );
+        return;
       }
     }
 
-    if (!replyText || abortController.signal.aborted) return;
+    if (!finalReplyText || abortController.signal.aborted) return;
 
     this.history.push({ role: "user", content: redactedText });
-    this.history.push({ role: "assistant", content: replyText });
+    this.history.push({ role: "assistant", content: finalReplyText });
 
-    await this.speakAgentReply(replyText, callerEotMs, llmStartMs, abortController.signal);
+    if (controlAction?.type === "transfer") {
+      this.outcome = "transfer";
+      this.transferReason = controlAction.reason;
+    }
+
+    await this.speakAgentReply(
+      finalReplyText,
+      callerEotMs,
+      llmStartMs,
+      abortController.signal,
+      executedToolLog.length > 0 ? executedToolLog : undefined
+    );
+
+    if (controlAction?.type === "transfer") {
+      this.socket?.close(1000, "transfer");
+    } else if (controlAction?.type === "end_call") {
+      this.socket?.close(1000, "end_call");
+    }
   }
 
   /**
-   * Splits agent reply at sentence boundaries and streams each sentence via Aura-2 8 kHz mu-law.
+   * Section 10: Model timeout or error -> play cached filler ("One moment."),
+   * retry once on the same model, then on fallback model if configured; else throw.
+   */
+  private async callLlmWithRetryAndFallback(
+    messages: LlmMessage[],
+    tools: typeof ORDER_TOOL_DEFINITIONS,
+    signal: AbortSignal
+  ): Promise<LlmResponse> {
+    const modelsToTry = [this.deps.config.llmModel, this.deps.config.llmModel];
+    if (this.deps.config.llmFallbackModel) {
+      modelsToTry.push(this.deps.config.llmFallbackModel);
+    }
+
+    let lastError: unknown;
+    let fillerPlayed = false;
+
+    for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
+      const model = modelsToTry[attempt]!;
+      try {
+        return await this.deps.llm.respond(messages, tools, {
+          model,
+          temperature: 0.2,
+          maxTokens: 220,
+          timeoutMs: 1500,
+          signal,
+        });
+      } catch (err) {
+        if (signal.aborted || err instanceof WorkersAiQuotaError) {
+          throw err;
+        }
+        lastError = err;
+        logStructured("warn", "llm.attempt_failed", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          attempt: attempt + 1,
+          model,
+          error: err instanceof Error ? err.message : String(err),
+        });
+
+        // Play cached filler once before retrying so caller never hears awkward dead air
+        if (!fillerPlayed && attempt < modelsToTry.length - 1) {
+          fillerPlayed = true;
+          await this.playFillerPhrase(signal);
+        }
+      }
+    }
+
+    throw lastError;
+  }
+
+  private async playFillerPhrase(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    try {
+      const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
+        model: this.deps.config.ttsModel,
+        voice: this.deps.config.ttsVoice,
+        format: "mulaw",
+        rate: 8000,
+        signal,
+      });
+      this.metrics.addTtsChars(ttsRes.characters);
+      this.sendMulawAudio(ttsRes.audio, `filler:${this.turnSeq}:end`);
+    } catch {
+      // Best-effort filler
+    }
+  }
+
+  private buildTurnMessages(redactedText: string, nowMs: number): LlmMessage[] {
+    const recentHistory = this.history.slice(-8);
+    const messages: LlmMessage[] = [];
+
+    if (this.activeMenu) {
+      const { systemPrompt } = buildMenuQaSystemPrompt(
+        this.ctx.restaurant,
+        this.activeMenu.menu,
+        redactedText,
+        new Date(nowMs)
+      );
+      const cartSummary = this.orderTools
+        ? `\nCURRENT CART: ${JSON.stringify(this.orderTools.getCart())}\nUse the provided tools for all cart changes, pickup times, read-backs, and order confirmation. Never compute totals or tax yourself.`
+        : "";
+      messages.push({ role: "system", content: systemPrompt + cartSummary });
+    } else {
+      messages.push({
+        role: "system",
+        content: `You are the phone assistant for ${this.ctx.restaurant.name}. The menu is temporarily unavailable; apologize briefly and offer to transfer to staff.`,
+      });
+    }
+
+    messages.push(...recentHistory, { role: "user", content: redactedText });
+    return messages;
+  }
+
+  /**
+   * Splits reply at sentence boundaries and streams each sentence via Aura-2 8 kHz mu-law.
+   * Section 10 TTS failure: retries once per sentence; if still failing, sets transfer outcome.
    */
   private async speakAgentReply(
     replyText: string,
     callerEotMs: number,
     llmStartMs: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    toolCalls?: Array<Record<string, unknown>>
   ): Promise<void> {
     const sentences = splitIntoSentences(replyText);
     if (sentences.length === 0) return;
@@ -445,36 +859,44 @@ export class CallSessionCore {
       const isLast = i === sentences.length - 1;
       const markName = `turn:${agentSeq}:s${i}${isLast ? ":end" : ""}`;
 
-      try {
-        const ttsRes = await this.deps.tts.speak(sentence, {
-          model: this.deps.config.ttsModel,
-          voice: this.deps.config.ttsVoice,
-          format: "mulaw",
-          rate: 8000,
-          signal,
-        });
-        if (signal.aborted) {
-          interrupted = true;
+      let synthesized = null;
+      for (let ttsAttempt = 0; ttsAttempt < 2; ttsAttempt++) {
+        try {
+          synthesized = await this.deps.tts.speak(sentence, {
+            model: this.deps.config.ttsModel,
+            voice: this.deps.config.ttsVoice,
+            format: "mulaw",
+            rate: 8000,
+            signal,
+          });
           break;
+        } catch (err) {
+          if (signal.aborted) {
+            interrupted = true;
+            break;
+          }
+          logStructured("warn", "tts.attempt_failed", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            attempt: ttsAttempt + 1,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
+      }
 
-        this.metrics.addTtsChars(ttsRes.characters);
-        if (firstAudioSentMs === null) {
-          firstAudioSentMs = this.nowMs();
-        }
-        this.sendMulawAudio(ttsRes.audio, markName);
-      } catch (err) {
-        if (signal.aborted) {
-          interrupted = true;
-          break;
-        }
-        logStructured("error", "tts.sentence_failed", {
-          restaurantId: this.ctx.restaurant.id,
-          callId: this.ctx.callId,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      if (interrupted) break;
+      if (!synthesized) {
+        this.outcome = "transfer";
+        this.transferReason = "tts_failure";
+        this.socket?.close(1000, "tts_failure");
         break;
       }
+
+      this.metrics.addTtsChars(synthesized.characters);
+      if (firstAudioSentMs === null) {
+        firstAudioSentMs = this.nowMs();
+      }
+      this.sendMulawAudio(synthesized.audio, markName);
     }
 
     const responseLatencyMs =
@@ -512,7 +934,7 @@ export class CallSessionCore {
       interrupted,
       heardUntilMs: null,
       responseLatencyMs,
-      toolCalls: null,
+      toolCalls: toolCalls ?? null,
       createdAt: new Date(this.nowMs()).toISOString(),
     });
   }
@@ -529,7 +951,8 @@ export class CallSessionCore {
   }
 
   /**
-   * Step 13: Clean up STT session, summarize latency & neurons, and persist to D1.
+   * Step 13: Clean up STT session, save unconfirmed draft if call dropped mid-order (Section 10),
+   * summarize latency & neurons, and persist to D1.
    */
   async finalize(reason: string): Promise<CallMetricsSummary> {
     if (this.finalized) {
@@ -548,6 +971,18 @@ export class CallSessionCore {
     if (this.sttSession) {
       await this.sttSession.close();
       this.sttSession = null;
+    }
+
+    // Section 10 Dropped call rule: keep draft for review, NEVER send; confirmed order stands
+    if (this.orderTools) {
+      if (this.orderTools.getConfirmedOrder()) {
+        this.outcome = "order";
+      } else if (this.orderTools.getCart().items.length > 0) {
+        await this.orderTools.saveDraftIfUnconfirmed();
+        if (this.outcome === "question") {
+          this.outcome = "abandoned";
+        }
+      }
     }
 
     const endedAtMs = this.nowMs();
@@ -575,6 +1010,7 @@ export class CallSessionCore {
       callId: this.ctx.callId,
       reason,
       outcome: this.outcome,
+      transfer_reason: this.transferReason,
       duration_s: durationS,
       latency_p50_ms: summary.latencyP50Ms,
       latency_p95_ms: summary.latencyP95Ms,

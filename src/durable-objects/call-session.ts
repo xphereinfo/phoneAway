@@ -1,8 +1,10 @@
 import { AuraTtsAdapter } from "../adapters/aura-tts.js";
 import { FluxSttAdapter, type WorkersAiRunner } from "../adapters/flux-stt.js";
 import { KvD1MenuSourceAdapter } from "../adapters/kv-menu-source.js";
+import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
 import { TwilioTelephonyAdapter } from "../adapters/twilio-telephony.js";
 import { WorkersAiLlmAdapter } from "../adapters/workers-ai-llm.js";
+import { DeterministicOrderEngine } from "../ordering/order-engine.js";
 import { D1KvCallStore } from "../storage/call-store.js";
 import { parseRuntimeConfig, type Env } from "../types/env.js";
 import { CallSessionCore } from "./call-session-core.js";
@@ -59,13 +61,19 @@ export class CallSession implements DurableObject {
     if (!restaurant) {
       return new Response("Unknown restaurant", { status: 404 });
     }
+    const callRecord = await store.getCallByProviderId(providerCallId);
 
     this.usedTokenNonces.add(tokenNonce);
 
     const config = parseRuntimeConfig(this.env);
     const aiRunner = this.env.AI as unknown as WorkersAiRunner;
     const core = new CallSessionCore(
-      { callId, providerCallId, restaurant },
+      {
+        callId,
+        providerCallId,
+        restaurant,
+        callbackHash: callRecord?.fromHash ?? null,
+      },
       {
         telephony: new TwilioTelephonyAdapter(),
         stt: new FluxSttAdapter(aiRunner),
@@ -74,6 +82,8 @@ export class CallSession implements DurableObject {
         menuSource: new KvD1MenuSourceAdapter(this.env.KV, this.env.DB, this.env.R2),
         store,
         config,
+        orderEngine: new DeterministicOrderEngine(),
+        orderSink: new TicketOrderSinkAdapter(store),
       }
     );
 
@@ -88,23 +98,25 @@ export class CallSession implements DurableObject {
       close: (code?: number, reason?: string) => server.close(code, reason),
     });
 
+    const silenceTimer = setInterval(() => {
+      void core.checkSilenceTimeout();
+    }, 1000);
+
+    const cleanup = (reason: string) => {
+      clearInterval(silenceTimer);
+      void core.finalize(reason).finally(() => {
+        this.activeCore = null;
+      });
+    };
+
     server.addEventListener("message", (evt) => {
       if (typeof evt.data === "string") {
         void core.handleRawStreamMessage(evt.data);
       }
     });
 
-    server.addEventListener("close", () => {
-      void core.finalize("websocket_close").finally(() => {
-        this.activeCore = null;
-      });
-    });
-
-    server.addEventListener("error", () => {
-      void core.finalize("websocket_error").finally(() => {
-        this.activeCore = null;
-      });
-    });
+    server.addEventListener("close", () => cleanup("websocket_close"));
+    server.addEventListener("error", () => cleanup("websocket_error"));
 
     return new Response(null, { status: 101, webSocket: client });
   }

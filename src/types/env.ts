@@ -25,12 +25,16 @@ export interface Env {
   TTS_MODEL: string;
   TTS_VOICE: string;
   LLM_MODEL: string;
+  LLM_FALLBACK_MODEL?: string;
   DAILY_NEURON_BUDGET: string;
   STT_SAMPLE_RATE?: string;
   FLUX_EOT_THRESHOLD?: string;
   FLUX_EOT_TIMEOUT_MS?: string;
   FLUX_EAGER_EOT_THRESHOLD?: string;
   RETENTION_DAYS?: string;
+  SILENCE_PROMPT_MS?: string;
+  SILENCE_HANGUP_MS?: string;
+  LOW_CONFIDENCE_THRESHOLD?: string;
 
   // Secrets set via `wrangler secret put` (never committed to repo)
   TWILIO_AUTH_TOKEN?: string;
@@ -45,12 +49,16 @@ export interface RuntimeConfig {
   ttsModel: string;
   ttsVoice: string;
   llmModel: string;
+  llmFallbackModel?: string;
   dailyNeuronBudget: number;
   sttSampleRate: 8000 | 16000;
   fluxEotThreshold: number;
   fluxEotTimeoutMs: number;
   fluxEagerEotThreshold?: number;
   retentionDays: number;
+  silencePromptMs: number;
+  silenceHangupMs: number;
+  lowConfidenceThreshold: number;
 }
 
 export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
@@ -59,11 +67,12 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
 
   return {
     environment: env.ENVIRONMENT ?? "development",
-    configVersion: env.CONFIG_VERSION ?? "v0.1-phase1",
+    configVersion: env.CONFIG_VERSION ?? "v0.1-phase2",
     sttModel: env.STT_MODEL ?? "@cf/deepgram/flux",
     ttsModel: env.TTS_MODEL ?? "@cf/deepgram/aura-2-en",
     ttsVoice: env.TTS_VOICE ?? "asteria",
     llmModel: env.LLM_MODEL ?? "benchmark-pending",
+    llmFallbackModel: env.LLM_FALLBACK_MODEL || undefined,
     dailyNeuronBudget: Math.max(0, Number(env.DAILY_NEURON_BUDGET ?? "8000") || 8000),
     sttSampleRate,
     fluxEotThreshold: Number(env.FLUX_EOT_THRESHOLD ?? "0.7") || 0.7,
@@ -72,5 +81,8 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
       ? Number(env.FLUX_EAGER_EOT_THRESHOLD)
       : undefined,
     retentionDays: Math.max(1, Number(env.RETENTION_DAYS ?? "30") || 30),
+    silencePromptMs: Math.max(1000, Number(env.SILENCE_PROMPT_MS ?? "6000") || 6000),
+    silenceHangupMs: Math.max(1000, Number(env.SILENCE_HANGUP_MS ?? "8000") || 8000),
+    lowConfidenceThreshold: Number(env.LOW_CONFIDENCE_THRESHOLD ?? "0.45") || 0.45,
   };
 }
