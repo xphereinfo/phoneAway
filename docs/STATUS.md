@@ -25,41 +25,53 @@ Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Arc
   - `POST /webhooks/twilio/voice`: `X-Twilio-Signature` HMAC-SHA1 verification, strict called-number (`To`) restaurant lookup with polite hangup on unknown/disabled numbers (no default restaurant), Step 3 daily neuron budget guard (`8000` default = 80% of 10k free daily allowance), `CallSid` webhook-retry idempotency, single-use 60 s HMAC-SHA256 stream token bound to `CallSid` + `restaurantId`, and TwiML `<Connect action=...><Stream url=.../></Connect>`.
   - `GET /call/:callSid?t={token}`: stream token verification and WebSocket handoff to the per-call `CallSession` Durable Object.
   - `POST /webhooks/twilio/action` and `POST /webhooks/twilio/status`: transfer (`<Dial>`) vs `<Hangup/>` and status logging.
-- [x] `CallSession` Durable Object (`src/durable-objects/call-session.ts`, `src/durable-objects/call-session-core.ts`):
-  - One Durable Object per call, single stream enforcement, single-use stream token replay check.
-  - Pre-rendered/cached greeting containing both the recording notice (all-party consent) and the brief automated-assistant line (D8).
-  - Basic barge-in (`turnStart` while speaking sends `clear` to Twilio and aborts active synthesis).
-  - Card-number digit redaction before storage + polite pay-at-pickup refusal, and immediate human-transfer fast-path.
 - [x] 8 kHz G.711 mu-law <-> 16-bit linear PCM table-lookup conversion (`src/audio/mulaw.ts`), optional 8 kHz -> 16 kHz upsampler (Risk K7), base64 helpers, and 20 ms (160-byte) Twilio framing.
-- [x] Concrete Phase 1 adapters:
-  - `TwilioTelephonyAdapter` (`src/adapters/twilio-telephony.ts`)
-  - `FluxSttAdapter` (`src/adapters/flux-stt.ts` targeting `@cf/deepgram/flux`, `linear16`, menu keyterms, `StartOfTurn`/`EagerEndOfTurn`/`TurnResumed`/`EndOfTurn`)
-  - `AuraTtsAdapter` (`src/adapters/aura-tts.ts` targeting `@cf/deepgram/aura-2-en` with `mulaw` 8 kHz direct output, and `@cf/deepgram/aura-1` option for cheap runs)
-  - `WorkersAiLlmAdapter` (`src/adapters/workers-ai-llm.ts` — config-driven, refuses `benchmark-pending` rather than locking in a model, surfaces quota errors cleanly)
-  - `KvD1MenuSourceAdapter` (`src/adapters/kv-menu-source.ts`) and `D1KvCallStore` (`src/storage/call-store.ts`)
-- [x] Simple menu & hours Q&A (`src/menu/menu-search.ts`, `src/menu/hours.ts`, `src/menu/spoken-format.ts`): deterministic menu matching, compact prompt slicing, natural spoken price formatting (`1299` -> `"twelve ninety-nine"`), timezone-aware opening hours, and proposed allergen policy line.
-- [x] Week 1 LLM benchmark harness scaffold (`src/benchmark/llm-benchmark.ts`) ready to score candidate Workers AI models once Cloudflare Workers AI access is configured.
-- [x] Latency (`response_latency_ms`, `latency_p50_ms`, `latency_p95_ms`), neuron usage (Flux, Aura-2/Aura-1, LLM), micro-USD cost estimation, 30-day retention (`retention_until`, D12), and `usage_daily` persistence (`src/telemetry/metrics.ts`).
-- [x] Verification passing:
-  - `npm run typecheck` (strict TypeScript, zero errors)
-  - `npm run validate:menu` (70 items validated, SHA-256 checksum generated)
-  - `npm test` (9 test files, 32 tests passing — including real SQLite Section 13 migration tests and full simulated Phase 1 end-to-end call tests)
-  - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run` (Worker + Durable Object bundle builds cleanly at 75.27 KiB / 20.32 KiB gzipped; nothing deployed)
+- [x] Concrete adapters: `TwilioTelephonyAdapter`, `FluxSttAdapter` (`@cf/deepgram/flux`), `AuraTtsAdapter` (`@cf/deepgram/aura-2-en` direct 8 kHz mu-law, with `@cf/deepgram/aura-1` option), config-driven `WorkersAiLlmAdapter` (`LLM_MODEL=benchmark-pending`), `KvD1MenuSourceAdapter`, and `D1KvCallStore`.
+- [x] Greeting with recording notice and brief automated-assistant disclosure (D8), simple menu & hours Q&A, latency (`p50`/`p95`) and neuron telemetry (`src/telemetry/metrics.ts`), 30-day retention (`retention_until`, D12), and Week 1 LLM benchmark harness scaffold (`src/benchmark/llm-benchmark.ts`).
+
+## Done — Phase 2 (A Real Food Order — In Code Only, Simulated Tests Passing)
+
+- [x] **Deterministic order engine (`src/ordering/order-engine.ts`, PA-006):**
+  - Item resolution by ID, exact name, spoken nickname, and length-safe typo matching (e.g. `"margarita"` -> Wood-Fired Margherita Pizza) without inventing items.
+  - Required sizes, modifier group `min`/`max`/defaults, per-modifier integer-cent pricing, kitchen note enforcement (`allowNotes`), large-quantity confirmation (`qty > 5`), and per-restaurant `maxOrderCents` / `maxOrderItemCount` limits.
+  - 86'd / unavailable item rejection with same-category available alternatives.
+  - 100% integer-cent arithmetic for line totals, subtotal, tax (`tax_rate_bps`), and grand total — never delegated to the LLM.
+- [x] **Opening hours & scheduled orders when closed (`src/menu/hours.ts`, D7):**
+  - Timezone-aware opening window checks, holiday overrides, last-order cutoffs, next opening window computation, immediate pickup estimation, and scheduled pickup validation inside upcoming opening hours.
+- [x] **Read-back builder & all 11 order tools (`src/ordering/readback.ts`, `src/ordering/tools.ts`):**
+  - All 11 Section 7 Step 7 tools (`search_menu`, `add_item`, `change_item`, `remove_item`, `get_cart`, `set_name`, `set_pickup_time`, `read_back`, `confirm_order`, `transfer`, `end_call`).
+  - Code-generated read-back with natural spoken prices; any cart/name/pickup edit invalidates the cart fingerprint and requires a fresh read-back before confirmation.
+  - Code fast-path confirmation for plain affirmative replies immediately after read-back (Section 8.2).
+  - Idempotent `confirm_order` (`${callId}:1`), saving `"order"`, `order_item`, `order_item_modifier` (with `name_copy`, `size_copy`, integer cents, `menu_snapshot_id`, `pay_at_pickup`, `is_scheduled`).
+- [x] **Order sink & reviewer ticket view (`src/adapters/ticket-order-sink.ts`, `src/tickets/ticket-view.ts`, PA-008):**
+  - `TicketOrderSinkAdapter` implementing `OrderSinkAdapter`, marking orders `submitted` with `TICKET-YYYYMMDD-NNN` external refs and audit log entries.
+  - Paginated multi-tenant reviewer routes on the Edge Worker: `GET /tickets?restaurantId=...&limit=...&offset=...` and `GET /tickets/:orderId?restaurantId=...` (HTML printable ticket view with `SCHEDULED PICKUP` / `ASAP PICKUP` badge, modifiers, allergy notes, `PAY AT PICKUP`, and JSON mode).
+- [x] **Transfer to human & Section 10 failure cases (`src/durable-objects/call-session-core.ts`, `src/audio/ring-buffer.ts`):**
+  - Silence watchdog (6 s -> `"Are you still there?"` once; +8 s -> `"I'll let you go. Call back any time."` and hang up).
+  - Barge-in `clear` keeping cart intact; noisy-line low-confidence repeat then transfer after 2 consecutive failures; severe allergy immediate transfer vs mild allergy policy line + note; human transfer request early or late without submitting draft; dropped-call draft saving (`status = 'draft'`, never submitted); LLM timeout/error filler + retry + fallback model + transfer; TTS retry + transfer; Flux mid-call disconnect reconnect with 2 s PCM16 ring-buffer replay + transfer after 2 failures; mid-call Workers AI quota fallback; card-digit redaction + refusal; prank/abuse one-warning then hangup.
+- [x] **Simulated accuracy & verification checks passing (NOT live phone exit checks):**
+  - `npm run typecheck` — passed (strict TypeScript, zero errors).
+  - `npm run validate:menu` — passed (70 items, SHA-256 checksum verified).
+  - `npm test` — 13 test files, **54 tests passed**, including simulated Scenarios **S1 through S8** (`tests/scenarios-s1-s8.test.ts`), Section 10 failure cases (`tests/failure-cases.test.ts`), order engine & scheduled hours (`tests/order-engine.test.ts`), and tools/ticket view (`tests/order-tools-and-tickets.test.ts`).
+  - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run` — bundles cleanly (158 KiB / 39 KiB gzipped); nothing deployed.
+
+## Unsettled Design Details Noted (Kept Configurable)
+
+These small implementation parameters are not fixed to exact numbers in `phoneAway_Architecture_v0.1.txt` and are kept configurable for review:
+1. **`maxOrderItemCount` default (`25`):** Section 9 specifies a per-restaurant maximum order value (`max_order_cents`) and item count limit, without naming a default item count; defaulted to `25` in `src/ordering/order-engine.ts`.
+2. **`LOW_CONFIDENCE_THRESHOLD` default (`0.45`):** Section 10 triggers clarifying/transfer behavior on low recognition confidence without naming a numeric floor; defaulted to `0.45` in `src/types/env.ts` (configurable via env var).
+3. **Reviewer `/tickets` access protection:** Section 15 puts admin/reviewer pages behind Cloudflare Access; in code `/tickets` enforces strict `restaurantId` scoping and XSS-escaped HTML, with Cloudflare Access applied at the staging/production hostname layer once provisioned.
 
 ## Blockers / Deferred External Steps (Waiting on Mahmudul)
 
-1. **Twilio upgraded account and local number (D2):** Not created or upgraded; Mahmudul performs every paid signup himself (with auto-recharge off, using `xphereinfo@gmail.com`). Required before the Phase 0 exit check ("Number rings our Worker") and Phase 1 live-call exit check ("A natural-sounding answer to 'What do you have?' with latency measured").
-2. **Existing XphereInfo Cloudflare staging provisioning (D1, D3):** No Cloudflare account creation, Workers Paid enablement, domain change, or deployment has been done. Staging D1/KV/R2 resource IDs in `wrangler.jsonc` remain placeholders (`0000...`) and secrets (`TWILIO_AUTH_TOKEN`, `STREAM_TOKEN_SECRET`, `CALLER_HASH_SALT`) are unset until staging is provisioned on the existing XphereInfo account (staying on the free allowance during development).
+1. **Twilio upgraded account and local number (D2):** Not created or upgraded; Mahmudul performs every paid signup himself (with auto-recharge off, using `xphereinfo@gmail.com`). Live phone exit checks for Phases 0, 1, and 2 have **not** been run yet.
+2. **Existing XphereInfo Cloudflare staging provisioning (D1, D3):** No Cloudflare account creation, Workers Paid enablement, domain change, or deployment has been done. Staging D1/KV/R2 resource IDs in `wrangler.jsonc` remain placeholders (`0000...`) and secrets (`TWILIO_AUTH_TOKEN`, `STREAM_TOKEN_SECRET`, `CALLER_HASH_SALT`) remain unset.
 3. **Transfer phone number (D5):** Mahmudul has not yet supplied the test transfer phone number for the test restaurant row.
-4. **Week 1 Workers AI LLM benchmark (PA-004):** Running `src/benchmark/llm-benchmark.ts` against live Workers AI models requires Cloudflare staging access; `LLM_MODEL` intentionally stays `"benchmark-pending"` in `wrangler.jsonc` so no model is locked in prematurely.
+4. **Week 1 Workers AI LLM benchmark (PA-004):** `LLM_MODEL` remains `"benchmark-pending"` in `wrangler.jsonc` until live Workers AI benchmarking runs on staging.
 
-## Notes on Brief vs. Architecture Document
+## What Is Next (Stopped for Mahmudul's Review — Do Not Start Phase 3 Yet)
 
-- No conflicts found. The verbatim architecture document (`docs/phoneAway_Architecture_v0.1.txt`) marks itself as "Draft for approval" prior to sign-off; Mahmudul approved it on 9 December 2026, and coding proceeded through Phase 0 and Phase 1 with live Twilio/Cloudflare steps deferred as recorded above.
-
-## What Is Next (After Mahmudul's Review)
-
-1. Review Phase 0 and Phase 1 code in `xphereinfo/phoneAway`.
-2. Provision staging D1/KV/R2 bindings and secrets on the existing XphereInfo Cloudflare account (free tier), seed the test restaurant + `menu.v1` snapshot, and run the Week 1 Workers AI LLM benchmark to choose `LLM_MODEL`.
-3. Once Mahmudul provides the upgraded Twilio number and test transfer number, wire the Twilio webhook to staging and run the live Phase 0 and Phase 1 exit checks.
-4. Proceed to **Phase 2** (deterministic order engine, cart/sizes/modifiers/changes/86, scheduled orders for closed hours per D7, read-back with code-computed prices, idempotent confirmation, and reviewer ticket view).
+1. Mahmudul reviews Phase 2 code and simulated S1–S8 tests in `xphereinfo/phoneAway`.
+2. Provision staging D1/KV/R2 bindings and secrets on the existing XphereInfo Cloudflare account (free allowance), seed the test restaurant + `menu.v1` snapshot, and run the Week 1 Workers AI LLM benchmark to choose `LLM_MODEL`.
+3. Once Mahmudul provides the upgraded Twilio number and test transfer number, run live phone exit checks for Phases 0, 1, and 2.
+4. Only after Phase 2 review and live wiring, proceed to **Phase 3** (naturalness and accuracy tuning: eager end-of-turn, barge-in tuning, voice comparison, prompt tuning, full S1–S16 set, blind listening rounds).
