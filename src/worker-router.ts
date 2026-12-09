@@ -1,4 +1,10 @@
+import type { LlmAdapter } from "./adapters/llm.js";
+import type { MenuSourceAdapter } from "./adapters/menu-source.js";
 import type { TelephonyAdapter } from "./adapters/telephony.js";
+import {
+  ARCHITECTURE_CANDIDATE_MODELS,
+  runBudgetGuardedWorkerBenchmark,
+} from "./benchmark/llm-benchmark.js";
 import { CACHED_LINES } from "./menu/spoken-format.js";
 import {
   computeRetentionUntil,
@@ -6,11 +12,17 @@ import {
   maskPhoneNumber,
 } from "./security/privacy.js";
 import { verifyReviewerAccess } from "./security/reviewer-access.js";
-import { mintStreamToken, verifyStreamToken } from "./security/stream-token.js";
+import {
+  constantTimeEqual,
+  mintStreamToken,
+  verifyStreamToken,
+} from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
 import { renderOrderTicketHtml, renderTicketListHtml } from "./tickets/ticket-view.js";
 import type { RuntimeConfig } from "./types/env.js";
+
+const DEFAULT_TEST_RESTAURANT_ID = "11111111-1111-4111-8111-111111111111";
 
 export interface WorkerRouterDeps {
   telephony: TelephonyAdapter;
@@ -19,6 +31,12 @@ export interface WorkerRouterDeps {
   twilioAuthToken?: string;
   streamTokenSecret: string;
   callerHashSalt: string;
+  /** Worker secret ADMIN_TOKEN protecting `/admin/*` routes (never logged). */
+  adminToken?: string;
+  /** Optional LLM adapter for `/admin/benchmark/llm`. */
+  llm?: LlmAdapter;
+  /** Optional MenuSourceAdapter for `/admin/benchmark/llm`. */
+  menuSource?: MenuSourceAdapter;
   /** Route WebSocket upgrade to the per-call CallSession Durable Object. */
   forwardToCallSession: (callSid: string, request: Request) => Promise<Response>;
   nowMs?: () => number;
@@ -31,6 +49,8 @@ export interface WorkerRouterDeps {
  * - GET  /call/:callSid           (verify stream token & CallSid binding, forward WebSocket upgrade to CallSession DO)
  * - POST /webhooks/twilio/action  (return <Dial> on transfer or <Hangup/>)
  * - POST /webhooks/twilio/status  (deduplicated call status callback)
+ * - GET  /tickets & /tickets/:id  (paginated reviewer tickets, optional Cloudflare Access guard)
+ * - POST /admin/benchmark/llm     (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
  */
 export async function handleWorkerFetch(
   request: Request,
@@ -318,6 +338,134 @@ export async function handleWorkerFetch(
       status: 200,
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
+  }
+
+  // Protected Admin Route: Week 1 Workers AI LLM Benchmark (PA-004)
+  // Requires `X-Admin-Token` matching Worker secret `ADMIN_TOKEN` (constant-time, never logged).
+  // Enforces the daily neuron budget guard before and during model execution.
+  if (request.method === "POST" && url.pathname === "/admin/benchmark/llm") {
+    if (!deps.adminToken) {
+      return Response.json(
+        { error: "admin_token_not_configured" },
+        { status: 503 }
+      );
+    }
+
+    const providedToken = request.headers.get("X-Admin-Token") ?? "";
+    if (!providedToken) {
+      return Response.json({ error: "missing_admin_token" }, { status: 401 });
+    }
+
+    const enc = new TextEncoder();
+    if (!constantTimeEqual(enc.encode(providedToken), enc.encode(deps.adminToken))) {
+      return Response.json({ error: "invalid_admin_token" }, { status: 403 });
+    }
+
+    if (!deps.llm || !deps.menuSource) {
+      return Response.json(
+        { error: "benchmark_dependencies_unavailable" },
+        { status: 503 }
+      );
+    }
+
+    let body: {
+      restaurantId?: string;
+      models?: string[];
+      includeToolCallCheck?: boolean;
+    } = {};
+    try {
+      const text = await request.text();
+      if (text.trim()) {
+        body = JSON.parse(text) as typeof body;
+      }
+    } catch {
+      return Response.json({ error: "invalid_json_body" }, { status: 400 });
+    }
+
+    const restaurantId =
+      typeof body.restaurantId === "string" && body.restaurantId.trim()
+        ? body.restaurantId.trim()
+        : DEFAULT_TEST_RESTAURANT_ID;
+
+    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    if (!restaurant) {
+      return Response.json(
+        { error: "restaurant_not_found", restaurantId },
+        { status: 404 }
+      );
+    }
+
+    const activeMenu = await deps.menuSource.activeSnapshot(restaurantId);
+    if (!activeMenu) {
+      return Response.json(
+        {
+          error: "active_menu_not_found",
+          restaurantId,
+          hint: "Run the staging seed (D1 + KV) before running the LLM benchmark.",
+        },
+        { status: 404 }
+      );
+    }
+
+    const nowDate = new Date(nowMs());
+    const utcDate = nowDate.toISOString().slice(0, 10);
+    const neuronsUsedBefore = await deps.store.getDailyNeurons(restaurantId, utcDate);
+
+    if (neuronsUsedBefore >= deps.config.dailyNeuronBudget) {
+      logStructured("warn", "admin.llm_benchmark_blocked_by_budget", {
+        restaurantId,
+        neurons_used_today: neuronsUsedBefore,
+        daily_budget: deps.config.dailyNeuronBudget,
+      });
+      return Response.json(
+        {
+          error: "daily_neuron_budget_exceeded",
+          restaurantId,
+          dailyNeuronBudget: deps.config.dailyNeuronBudget,
+          neuronsUsedToday: neuronsUsedBefore,
+        },
+        { status: 429 }
+      );
+    }
+
+    const candidateModels =
+      Array.isArray(body.models) && body.models.length > 0
+        ? body.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        : [...ARCHITECTURE_CANDIDATE_MODELS];
+
+    const report = await runBudgetGuardedWorkerBenchmark({
+      adapter: deps.llm,
+      candidateModels,
+      restaurant,
+      menuSnapshotId: activeMenu.snapshotId,
+      menu: activeMenu.menu,
+      currentConfigLlmModel: deps.config.llmModel,
+      dailyNeuronBudget: deps.config.dailyNeuronBudget,
+      neuronsUsedBefore,
+      includeToolCallCheck: body.includeToolCallCheck !== false,
+      nowIso: nowDate.toISOString(),
+    });
+
+    const totalIn = report.models.reduce((s, m) => s + m.totalInputTokens, 0);
+    const totalOut = report.models.reduce((s, m) => s + m.totalOutputTokens, 0);
+    if (report.budget.neuronsUsedThisRun > 0 || totalIn > 0 || totalOut > 0) {
+      await deps.store.recordBenchmarkUsage(restaurantId, utcDate, {
+        inputTokens: totalIn,
+        outputTokens: totalOut,
+        neurons: report.budget.neuronsUsedThisRun,
+        updatedAt: nowDate.toISOString(),
+      });
+    }
+
+    logStructured("info", "admin.llm_benchmark_completed", {
+      restaurantId,
+      models_tested: report.models.length,
+      neurons_used_this_run: report.budget.neuronsUsedThisRun,
+      neurons_used_after: report.budget.neuronsUsedAfter,
+      stopped_by_budget_guard: report.budget.stoppedByBudgetGuard,
+    });
+
+    return Response.json(report, { status: 200 });
   }
 
   return new Response("Not Found", { status: 404 });
