@@ -10,6 +10,11 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "validate:menu": "tsx scripts/validate-menu.ts data/menus/test-restaurant-menu.v1.json",
+    "seed:local": "tsx scripts/seed-staging.ts --local",
+    "seed:staging": "tsx scripts/seed-staging.ts --remote",
+    "provision:staging": "tsx scripts/provision-staging.ts",
+    "benchmark:llm": "tsx scripts/run-llm-benchmark.ts",
+    "smoke:staging": "tsx scripts/smoke-staging.ts",
     "check": "npm run typecheck && npm run validate:menu && npm test"
   },
   "dependencies": {},

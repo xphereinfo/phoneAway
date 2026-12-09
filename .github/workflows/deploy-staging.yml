@@ -1,0 +1,55 @@
+name: Deploy Staging
+
+# Section 18.1 Repo Rules:
+# - `main` deploys to staging (`phoneaway-staging`) ONLY.
+# - Production is a separate manual release Mahmudul runs.
+# - Push auto-deploy activates only after `vars.STAGING_DEPLOY_ENABLED == 'true'`
+#   and staging secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) are configured.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-staging:
+    name: Deploy phoneaway-staging (Cloudflare free tier)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || vars.STAGING_DEPLOY_ENABLED == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify typecheck, menu validation, and tests
+        run: npm run check
+
+      - name: Guard against placeholder D1/KV IDs in wrangler.jsonc
+        run: |
+          if grep -q "00000000-0000-0000-0000-000000000000" wrangler.jsonc || grep -q "00000000000000000000000000000000" wrangler.jsonc; then
+            echo "ERROR: wrangler.jsonc still contains placeholder D1/KV resource IDs. Run provision:staging and update wrangler.jsonc first."
+            exit 1
+          fi
+
+      - name: Apply D1 staging migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply phoneaway-staging-db --remote
+
+      - name: Deploy Worker to staging only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
