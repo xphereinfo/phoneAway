@@ -102,6 +102,21 @@ Confirm `GET /health` returns:
 - `"llmModel": "benchmark-pending"`
 - `"recordingEnabled": false`
 
+Verify `/tickets` protection (must return `401` without auth, `200` with `Authorization: Bearer $ADMIN_TOKEN`):
+
+```bash
+# Expected: 401
+curl -sS -o /dev/null -w "%{http_code}\n" \
+  "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/tickets?restaurantId=11111111-1111-4111-8111-111111111111"
+
+# Expected: 200
+curl -sS -o /dev/null -w "%{http_code}\n" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/tickets?restaurantId=11111111-1111-4111-8111-111111111111"
+```
+
+For browser review, open `https://phoneaway-staging.<xphereinfo-subdomain>.workers.dev/tickets/login` and sign in with `ADMIN_TOKEN` (sets a 12-hour `HttpOnly; Secure; SameSite=Strict` signed cookie).
+
 ---
 
 ## Step 6 — Run the Week 1 LLM Benchmark on Staging
