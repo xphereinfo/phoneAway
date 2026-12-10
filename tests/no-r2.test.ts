@@ -8,6 +8,7 @@ import { bytesToBase64 } from "../src/audio/mulaw.js";
 import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
 import { DEFAULT_TEST_RESTAURANT_HOURS } from "../src/menu/loader.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
+import { mintStreamToken } from "../src/security/stream-token.js";
 import { D1KvCallStore } from "../src/storage/call-store.js";
 import type { Restaurant } from "../src/types/domain.js";
 import { parseRuntimeConfig } from "../src/types/env.js";
@@ -188,13 +189,25 @@ describe("Optional R2 support (no-R2 staging path + R2-ready recording hook)", (
           menuSource: { name: "stub-menu", async activeSnapshot() { return { snapshotId, checksum, menu }; } },
           store,
           config: parseRuntimeConfig({ LLM_MODEL: "sim-model" }),
+          streamTokenSecret: "no-r2-stream-secret",
           nowMs: () => Date.parse(nowIso),
         }
       );
 
       core.attachSocket({ send: () => {}, close: () => {} });
+      const startToken = await mintStreamToken(
+        providerCallId,
+        restaurant.id,
+        "no-r2-stream-secret",
+        60,
+        Date.parse(nowIso)
+      );
       await core.handleRawStreamMessage(
-        JSON.stringify({ event: "start", streamSid: "MZ1", start: { streamSid: "MZ1", callSid: providerCallId } })
+        JSON.stringify({
+          event: "start",
+          streamSid: "MZ1",
+          start: { streamSid: "MZ1", callSid: providerCallId, customParameters: { t: startToken } },
+        })
       );
       await core.handleRawStreamMessage(
         JSON.stringify({

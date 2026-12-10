@@ -19,10 +19,7 @@ import {
   verifyAdminAuth,
 } from "./security/admin-auth.js";
 import { verifyReviewerAccess } from "./security/reviewer-access.js";
-import {
-  mintStreamToken,
-  verifyStreamToken,
-} from "./security/stream-token.js";
+import { mintStreamToken } from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
 import {
@@ -55,10 +52,10 @@ export interface WorkerRouterDeps {
 /**
  * Stateless Edge Worker request router (Section 6.1, Steps 1–4 & Step 12–13):
  * - GET  /health
- * - POST /webhooks/twilio/voice   (verify signature, map `To` -> restaurant, budget guard, mint 60s token, return TwiML)
- * - GET  /call/:callSid           (verify stream token & CallSid binding, forward WebSocket upgrade to CallSession DO)
+ * - POST /webhooks/twilio/voice   (verify signature, map `To` -> restaurant, budget guard, mint 60s token as `<Parameter name="t"/>`, return TwiML)
+ * - GET  /call/:callSid           (verify known CallSid, forward WebSocket upgrade to CallSession DO; token verified on `start`)
  * - POST /webhooks/twilio/action  (return <Dial> on transfer or <Hangup/>)
- * - POST /webhooks/twilio/status  (deduplicated call status callback)
+ * - POST /webhooks/twilio/status  (deduplicated call status callback + fallback finalization)
  * - GET/POST /tickets/login       (browser login form setting 12h signed cookie)
  * - GET  /tickets & /tickets/:id  (ADMIN_TOKEN protected paginated reviewer tickets)
  * - POST /admin/benchmark         (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
@@ -168,7 +165,9 @@ export async function handleWorkerFetch(
       createdAt: nowDate.toISOString(),
     });
 
-    // Step 4: Mint single-use 60 s token bound to CallSid + restaurantId
+    // Step 4: Mint single-use 60 s token bound to CallSid + restaurantId.
+    // Twilio Media Streams strips query strings from <Stream url>, so pass `t` as a <Parameter>
+    // (delivered in the WebSocket `start` event's `customParameters.t` and verified by CallSession).
     const token = await mintStreamToken(
       inbound.providerCallId,
       restaurant.id,
@@ -178,7 +177,7 @@ export async function handleWorkerFetch(
     );
 
     const wsProtocol = url.protocol === "http:" ? "ws:" : "wss:";
-    const streamUrl = `${wsProtocol}//${url.host}/call/${encodeURIComponent(inbound.providerCallId)}?t=${encodeURIComponent(token)}`;
+    const streamUrl = `${wsProtocol}//${url.host}/call/${encodeURIComponent(inbound.providerCallId)}`;
     const actionUrl = `${url.origin}/webhooks/twilio/action`;
 
     logStructured("info", "webhook.voice_answered", {
@@ -191,39 +190,29 @@ export async function handleWorkerFetch(
     return deps.telephony.answerWithStream(streamUrl, actionUrl, {
       callId: call.id,
       restaurantId: restaurant.id,
+      t: token,
     });
   }
 
-  // WebSocket upgrade route: GET /call/:callSid?t={token}
+  // WebSocket upgrade route: GET /call/:callSid (no query token; Twilio strips <Stream> query strings).
+  // Reject unknown CallSids here; CallSession verifies `customParameters.t` on the `start` message.
   if (request.method === "GET" && url.pathname.startsWith("/call/")) {
-    const callSid = decodeURIComponent(url.pathname.slice("/call/".length));
-    const token = url.searchParams.get("t") ?? "";
+    const callSid = decodeURIComponent(url.pathname.slice("/call/".length)).trim();
 
-    if (!callSid || !token) {
-      return new Response("Missing CallSid or stream token", { status: 401 });
-    }
-
-    const verification = await verifyStreamToken(
-      token,
-      callSid,
-      deps.streamTokenSecret,
-      nowMs()
-    );
-    if (!verification.valid) {
-      return new Response(`Invalid stream token: ${verification.reason}`, { status: 403 });
+    if (!callSid) {
+      return new Response("Missing CallSid", { status: 400 });
     }
 
     const callRecord = await deps.store.getCallByProviderId(callSid);
-    if (!callRecord || callRecord.restaurantId !== verification.payload.restaurantId) {
+    if (!callRecord) {
       return new Response("Call record not found", { status: 404 });
     }
 
-    // Forward upgrade request with authenticated internal routing headers to CallSession DO
+    // Forward upgrade request with internal call routing headers to CallSession DO
     const headers = new Headers(request.headers);
     headers.set("X-PhoneAway-Call-Id", callRecord.id);
     headers.set("X-PhoneAway-Provider-Call-Id", callSid);
     headers.set("X-PhoneAway-Restaurant-Id", callRecord.restaurantId);
-    headers.set("X-PhoneAway-Token-Nonce", verification.payload.nonce);
 
     const forwardedReq = new Request(request.url, {
       method: request.method,
@@ -261,7 +250,7 @@ export async function handleWorkerFetch(
     return deps.telephony.hangup();
   }
 
-  // Step 13: Twilio status callback (deduplicated)
+  // Step 13: Twilio status callback (deduplicated + fallback finalization for pre-stream drops)
   if (request.method === "POST" && url.pathname === "/webhooks/twilio/status") {
     const inbound = await deps.telephony.parseInbound(request);
     if (deps.twilioAuthToken) {
@@ -285,6 +274,54 @@ export async function handleWorkerFetch(
         callId: call.id,
         call_status: inbound.callStatus,
       });
+
+      const status = (inbound.callStatus ?? "").toLowerCase();
+      const isTerminal =
+        status === "completed" ||
+        status === "failed" ||
+        status === "busy" ||
+        status === "no-answer" ||
+        status === "canceled";
+
+      if (isTerminal && !call.endedAt) {
+        const endedAtMs = nowMs();
+        const startedMs = Date.parse(call.startedAt);
+        const durationS = Number.isFinite(startedMs)
+          ? Math.max(0, Math.round((endedAtMs - startedMs) / 1000))
+          : 0;
+        const endedAt = new Date(endedAtMs).toISOString();
+        const utcDate = endedAt.slice(0, 10);
+        const outcome =
+          status === "canceled" || status === "no-answer" || status === "busy"
+            ? "abandoned"
+            : "error";
+
+        await deps.store.finalizeCall(call.id, call.restaurantId, utcDate, {
+          endedAt,
+          durationS,
+          outcome,
+          transferReason: null,
+          menuSnapshotId: call.menuSnapshotId,
+          recordingR2Key: call.recordingR2Key,
+          retentionUntil: computeRetentionUntil(new Date(endedAtMs), deps.config.retentionDays),
+          metrics: {
+            turnCount: 0,
+            latencyP50Ms: null,
+            latencyP95Ms: null,
+            sttMinutes: 0,
+            ttsChars: 0,
+            llmInputTokens: 0,
+            llmOutputTokens: 0,
+            bargeIns: 0,
+            falseBargeIns: 0,
+            sttNeurons: 0,
+            ttsNeurons: 0,
+            llmNeurons: 0,
+            totalNeurons: 0,
+            estCostMicrousd: 0,
+          },
+        });
+      }
     }
 
     return new Response(null, { status: 204 });

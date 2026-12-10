@@ -11,12 +11,14 @@ import { CallSessionCore } from "./call-session-core.js";
 
 /**
  * Cloudflare Durable Object: one `CallSession` instance per inbound call (Section 6.1).
- * Holds the live Twilio Media Streams WebSocket, enforces single-use stream token
- * consumption, and runs `CallSessionCore` across the full call lifecycle.
+ * Holds the live Twilio Media Streams WebSocket, verifies the signed single-use token
+ * delivered in `start.customParameters.t`, enforces one stream per call, and runs
+ * `CallSessionCore` across the full call lifecycle.
  */
 export class CallSession implements DurableObject {
   private readonly usedTokenNonces = new Set<string>();
   private activeCore: CallSessionCore | null = null;
+  private streamClaimed = false;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -41,17 +43,12 @@ export class CallSession implements DurableObject {
     const callId = request.headers.get("X-PhoneAway-Call-Id") ?? "";
     const providerCallId = request.headers.get("X-PhoneAway-Provider-Call-Id") ?? "";
     const restaurantId = request.headers.get("X-PhoneAway-Restaurant-Id") ?? "";
-    const tokenNonce = request.headers.get("X-PhoneAway-Token-Nonce") ?? "";
 
-    if (!callId || !providerCallId || !restaurantId || !tokenNonce) {
+    if (!callId || !providerCallId || !restaurantId) {
       return new Response("Missing call routing headers", { status: 400 });
     }
 
-    // Single-use stream token replay check (Section 7 Step 4 & Section 15)
-    if (this.usedTokenNonces.has(tokenNonce)) {
-      return new Response("Stream token already used", { status: 403 });
-    }
-    // Only one Media Stream accepted per call (Section 10)
+    // Only one active Media Stream accepted per call (Section 10)
     if (this.activeCore !== null) {
       return new Response("Call stream already active", { status: 409 });
     }
@@ -63,10 +60,20 @@ export class CallSession implements DurableObject {
     }
     const callRecord = await store.getCallByProviderId(providerCallId);
 
-    this.usedTokenNonces.add(tokenNonce);
-
     const config = parseRuntimeConfig(this.env);
     const aiRunner = this.env.AI as unknown as WorkersAiRunner;
+    let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+
+    const releaseResources = (targetCore: CallSessionCore) => {
+      if (watchdogTimer !== null) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      if (this.activeCore === targetCore) {
+        this.activeCore = null;
+      }
+    };
+
     const core = new CallSessionCore(
       {
         callId,
@@ -82,6 +89,15 @@ export class CallSession implements DurableObject {
         menuSource: new KvD1MenuSourceAdapter(this.env.KV, this.env.DB, this.env.R2),
         store,
         config,
+        streamTokenSecret: this.env.STREAM_TOKEN_SECRET ?? "",
+        usedTokenNonces: this.usedTokenNonces,
+        claimStreamForCall: () => {
+          if (this.streamClaimed) return false;
+          this.streamClaimed = true;
+          return true;
+        },
+        startTimeoutMs: 5000,
+        onFinalized: () => releaseResources(core),
         orderEngine: new DeterministicOrderEngine(),
         orderSink: new TicketOrderSinkAdapter(store),
       }
@@ -98,14 +114,18 @@ export class CallSession implements DurableObject {
       close: (code?: number, reason?: string) => server.close(code, reason),
     });
 
-    const silenceTimer = setInterval(() => {
+    watchdogTimer = setInterval(() => {
+      void core.checkStartTimeout();
       void core.checkSilenceTimeout();
     }, 1000);
 
     const cleanup = (reason: string) => {
-      clearInterval(silenceTimer);
+      if (watchdogTimer !== null) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
       void core.finalize(reason).finally(() => {
-        this.activeCore = null;
+        releaseResources(core);
       });
     };
 

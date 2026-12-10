@@ -36,10 +36,15 @@ Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Arc
   - Deduplicates identical `add_item` calls (same item, size, modifiers, quantity, note) within the same caller turn or matching `idempotency_key`, returning the current cart without adding a duplicate.
   - Allows genuine repeat requests for the same item in later caller turns.
   - Covered by `tests/add-item-dedup.test.ts`.
+- [x] **Twilio Media Streams `<Parameter name="t"/>` stream auth fix (`src/worker-router.ts`, `src/durable-objects/call-session.ts`, `src/durable-objects/call-session-core.ts`):**
+  - Removed query string from `<Stream url>` (Twilio strips query params) and passed the signed single-use token via `<Parameter name="t" value="..."/>` (<500 chars) alongside `callId` and `restaurantId`.
+  - `GET /call/:callSid` accepts the WebSocket upgrade without a query token (still rejecting unknown CallSids with `404`), and `CallSessionCore` verifies `start.customParameters.t` (signature, CallSid, expiry, restaurant, single-use nonce, one-stream-per-call) plus a 5 s `start` timeout before opening Flux or playing the greeting.
+  - Rejected, timed-out, or pre-stream dropped calls always finalize the D1 `call` row (`ended_at` set, `outcome="error"`), with terminal `/webhooks/twilio/status` fallback finalization.
+  - Covered by `tests/stream-auth.test.ts` and updated `tests/twilio-webhook.test.ts`.
 - [x] **Staging seed & deployment guide (`seeds/staging-seed.sql`, `scripts/seed-staging.ts`, [`docs/DEPLOY.md`](./DEPLOY.md)):**
   - Seeds test restaurant `Cedar & Spice Kitchen` and 70-item `menu.v1` v1 snapshot; leaves `transfer_e164` `NULL` and omits any `phone_number` row (no secrets or phone numbers in repo).
 - [x] **Verification passing:**
-  - `npm run check`: strict TypeScript clean, 70-item menu valid, **18 test files, 70 tests passed**.
+  - `npm run check`: strict TypeScript clean, 70-item menu valid, **19 test files, 74 tests passed**.
   - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run`: bundles cleanly with real `DB`/`KV`/`AI`/`CALL_SESSION` bindings, no `R2`, `LLM_MODEL="@cf/meta/llama-3.3-70b-instruct-fp8-fast"`, and `LLM_TIMEOUT_MS="4000"`.
 
 ## Remaining External Steps / Blockers (Not Done Here)

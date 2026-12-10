@@ -10,6 +10,7 @@ import {
 import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
 import { ALLERGY_POLICY_LINE } from "../src/menu/spoken-format.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
+import { mintStreamToken } from "../src/security/stream-token.js";
 import type { Restaurant } from "../src/types/domain.js";
 import { parseRuntimeConfig } from "../src/types/env.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
@@ -167,6 +168,7 @@ async function createScenarioCall(opts: {
       menuSource: { name: "sim-menu", async activeSnapshot() { return { snapshotId, checksum, menu }; } },
       store,
       config: parseRuntimeConfig({ LLM_MODEL: "simulated-scenario-llm" }),
+      streamTokenSecret: "scenario-stream",
       nowMs: () => clockMs,
     }
   );
@@ -179,11 +181,22 @@ async function createScenarioCall(opts: {
     },
   });
 
+  const startToken = await mintStreamToken(
+    providerCallId,
+    TEST_RESTAURANT.id,
+    "scenario-stream",
+    60,
+    clockMs
+  );
   await core.handleRawStreamMessage(
     JSON.stringify({
       event: "start",
       streamSid: `MZ_${opts.scenarioId}`,
-      start: { streamSid: `MZ_${opts.scenarioId}`, callSid: providerCallId },
+      start: {
+        streamSid: `MZ_${opts.scenarioId}`,
+        callSid: providerCallId,
+        customParameters: { t: startToken },
+      },
     })
   );
 

@@ -2,7 +2,7 @@ import type { LlmAdapter, LlmMessage, LlmResponse } from "../adapters/llm.js";
 import type { ActiveMenuSnapshot, MenuSourceAdapter } from "../adapters/menu-source.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import type { SttAdapter, SttEvent, SttSession } from "../adapters/stt.js";
-import type { StreamSocketWriter, TelephonyAdapter } from "../adapters/telephony.js";
+import type { StreamSocketWriter, TelephonyAdapter, TelephonyStreamEvent } from "../adapters/telephony.js";
 import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
 import type { TtsAdapter } from "../adapters/tts.js";
 import { WorkersAiQuotaError } from "../adapters/workers-ai-llm.js";
@@ -21,6 +21,7 @@ import {
   containsCardLikeDigits,
   redactCardNumbers,
 } from "../security/privacy.js";
+import { verifyStreamToken } from "../security/stream-token.js";
 import type { CallStore } from "../storage/call-store.js";
 import {
   CallMetricsCollector,
@@ -39,6 +40,16 @@ export interface CallSessionDeps {
   menuSource: MenuSourceAdapter;
   store: CallStore;
   config: RuntimeConfig;
+  /** Worker secret STREAM_TOKEN_SECRET used to verify `start.customParameters.t` (fail-closed). */
+  streamTokenSecret: string;
+  /** Shared single-use token nonce set owned by the CallSession Durable Object. */
+  usedTokenNonces?: Set<string>;
+  /** Enforces one authenticated stream per call across the Durable Object lifecycle. */
+  claimStreamForCall?: () => boolean;
+  /** Deadline in ms for an authenticated Twilio `start` message after WebSocket attach (default 5000). */
+  startTimeoutMs?: number;
+  /** Optional hook invoked once finalize completes so the DO can clear timers and release activeCore. */
+  onFinalized?: () => void;
   orderEngine?: DeterministicOrderEngine;
   orderSink?: OrderSinkAdapter;
   nowMs?: () => number;
@@ -65,11 +76,12 @@ const ABUSE_REGEX =
 
 const MAX_TOOL_ROUNDS_PER_TURN = 4;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
+const DEFAULT_START_TIMEOUT_MS = 5000;
 
 /**
  * Pure, testable core for the per-call `CallSession` Durable Object (Phase 1 + Phase 2).
  * Orchestrates:
- * - Twilio Media Streams (`start`, `media`, `mark`, `stop`)
+ * - Twilio Media Streams (`start`, `media`, `mark`, `stop`) with `customParameters.t` token verification
  * - 8 kHz mu-law <-> linear16 PCM conversion + 2 s audio ring buffer for Flux reconnect replay
  * - Pre-rendered/cached greeting with recording notice + automated-assistant line (D8)
  * - Deterministic order engine & all 11 order tools (PA-006, Section 7 & 9)
@@ -90,12 +102,16 @@ export class CallSessionCore {
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
   private readonly recordedInboundMulaw: Uint8Array[] = [];
+  private readonly usedTokenNonces: Set<string>;
+  private readonly startTimeoutMs: number;
 
   private startedAtMs = 0;
   private lastActivityMs = 0;
   private silencePromptCount = 0;
   private turnSeq = 0;
   private isSpeaking = false;
+  private streamAuthenticated = false;
+  private startHandling = false;
   private currentTurnAbort: AbortController | null = null;
   private pendingTurnPromise: Promise<void> = Promise.resolve();
   private outcome: CallOutcome = "question";
@@ -114,6 +130,8 @@ export class CallSessionCore {
   ) {
     this.metrics = new CallMetricsCollector(deps.config.ttsModel);
     this.nowMs = deps.nowMs ?? (() => Date.now());
+    this.usedTokenNonces = deps.usedTokenNonces ?? new Set<string>();
+    this.startTimeoutMs = Math.max(100, deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
     // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
     this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
   }
@@ -129,6 +147,14 @@ export class CallSessionCore {
     this.startedAtMs = this.nowMs();
     this.lastActivityMs = this.startedAtMs;
     return true;
+  }
+
+  isFinalized(): boolean {
+    return this.finalized;
+  }
+
+  isStreamAuthenticated(): boolean {
+    return this.streamAuthenticated;
   }
 
   getLastMarkName(): string | null {
@@ -152,9 +178,36 @@ export class CallSessionCore {
   }
 
   /**
+   * Enforces a short deadline (default 5 s) for an authenticated Twilio `start` message
+   * to arrive after WebSocket attachment. Closes and finalizes stalled streams.
+   */
+  async checkStartTimeout(): Promise<boolean> {
+    if (this.finalized || this.streamAuthenticated || this.startHandling || this.socket === null) {
+      return false;
+    }
+    const elapsedMs = this.nowMs() - this.startedAtMs;
+    if (elapsedMs < this.startTimeoutMs) {
+      return false;
+    }
+
+    this.outcome = "error";
+    logStructured("warn", "stream.start_timeout", {
+      restaurantId: this.ctx.restaurant.id,
+      callId: this.ctx.callId,
+      provider_call_id: this.ctx.providerCallId,
+      elapsed_ms: elapsedMs,
+    });
+    this.socket.close(4008, "start_timeout");
+    await this.finalize("start_timeout");
+    return true;
+  }
+
+  /**
    * Processes an inbound raw text message from the telephony WebSocket.
    */
   async handleRawStreamMessage(raw: string): Promise<void> {
+    if (this.finalized) return;
+
     const evt = this.deps.telephony.parseStreamMessage(raw);
     if (!evt) return;
 
@@ -167,17 +220,22 @@ export class CallSessionCore {
         break;
 
       case "start":
-        this.streamSid = evt.streamSid;
-        await this.onStreamStart();
+        if (this.streamAuthenticated || this.startHandling) {
+          return;
+        }
+        this.startHandling = true;
+        await this.handleStreamStart(evt);
         break;
 
       case "media":
+        if (!this.streamAuthenticated) return;
         if (evt.track === "inbound" && evt.mulawPayload.byteLength > 0) {
           this.onInboundMulawAudio(evt.mulawPayload);
         }
         break;
 
       case "mark":
+        if (!this.streamAuthenticated) return;
         this.lastMarkName = evt.name;
         if (evt.name.endsWith(":end")) {
           this.isSpeaking = false;
@@ -192,6 +250,73 @@ export class CallSessionCore {
       case "dtmf":
         break;
     }
+  }
+
+  private async rejectUnauthenticatedStart(reason: string, closeCode = 4001): Promise<void> {
+    this.outcome = "error";
+    logStructured("warn", "stream.auth_rejected", {
+      restaurantId: this.ctx.restaurant.id,
+      callId: this.ctx.callId,
+      provider_call_id: this.ctx.providerCallId,
+      reason,
+    });
+    this.socket?.close(closeCode, reason);
+    await this.finalize(`auth_rejected:${reason}`);
+  }
+
+  /**
+   * Verifies the signed single-use stream token carried in `start.customParameters.t`
+   * (signature, CallSid match, expiry, restaurant match, single-use nonce, and one-stream-per-call)
+   * before opening Flux or playing the greeting.
+   */
+  private async handleStreamStart(
+    evt: Extract<TelephonyStreamEvent, { type: "start" }>
+  ): Promise<void> {
+    const token = evt.customParameters["t"] ?? "";
+    if (!token) {
+      await this.rejectUnauthenticatedStart("missing_stream_token", 4001);
+      return;
+    }
+    if (!this.deps.streamTokenSecret) {
+      await this.rejectUnauthenticatedStart("missing_stream_secret", 4001);
+      return;
+    }
+
+    const verification = await verifyStreamToken(
+      token,
+      this.ctx.providerCallId,
+      this.deps.streamTokenSecret,
+      this.nowMs()
+    );
+    if (!verification.valid) {
+      await this.rejectUnauthenticatedStart(verification.reason, 4001);
+      return;
+    }
+
+    if (verification.payload.restaurantId !== this.ctx.restaurant.id) {
+      await this.rejectUnauthenticatedStart("restaurant_mismatch", 4001);
+      return;
+    }
+
+    if (evt.callSid && evt.callSid !== this.ctx.providerCallId) {
+      await this.rejectUnauthenticatedStart("call_sid_mismatch", 4001);
+      return;
+    }
+
+    if (!verification.payload.nonce || this.usedTokenNonces.has(verification.payload.nonce)) {
+      await this.rejectUnauthenticatedStart("token_replayed", 4001);
+      return;
+    }
+
+    if (this.deps.claimStreamForCall && !this.deps.claimStreamForCall()) {
+      await this.rejectUnauthenticatedStart("stream_already_started", 4009);
+      return;
+    }
+
+    this.usedTokenNonces.add(verification.payload.nonce);
+    this.streamAuthenticated = true;
+    this.streamSid = evt.streamSid;
+    await this.onStreamStart();
   }
 
   /**
@@ -417,7 +542,7 @@ export class CallSessionCore {
    * - After another `silenceHangupMs` (default 8 s): "I'll let you go. Call back any time." and hang up
    */
   async checkSilenceTimeout(): Promise<"none" | "prompted" | "hung_up"> {
-    if (this.finalized || this.isSpeaking) return "none";
+    if (this.finalized || !this.streamAuthenticated || this.isSpeaking) return "none";
 
     const elapsedMs = this.nowMs() - this.lastActivityMs;
     if (this.silencePromptCount === 0 && elapsedMs >= this.deps.config.silencePromptMs) {
@@ -990,6 +1115,10 @@ export class CallSessionCore {
       }
     }
 
+    if (!this.streamAuthenticated && this.outcome === "question") {
+      this.outcome = "error";
+    }
+
     const endedAtMs = this.nowMs();
     const durationS = Math.max(0, Math.round((endedAtMs - this.startedAtMs) / 1000));
     const endedAt = new Date(endedAtMs).toISOString();
@@ -1013,16 +1142,27 @@ export class CallSessionCore {
       recordingR2Key = await this.deps.store.saveCallRecording(key, merged);
     }
 
-    await this.deps.store.finalizeCall(this.ctx.callId, this.ctx.restaurant.id, utcDate, {
-      endedAt,
-      durationS,
-      outcome: this.outcome,
-      transferReason: this.transferReason,
-      menuSnapshotId: this.activeMenu?.snapshotId ?? null,
-      recordingR2Key,
-      retentionUntil,
-      metrics: summary,
-    });
+    // Do not overwrite an already-finalized valid call row if a later unauthenticated/replayed socket is rejected
+    let shouldPersistFinalization = true;
+    if (!this.streamAuthenticated) {
+      const existing = await this.deps.store.getCallByProviderId(this.ctx.providerCallId);
+      if (existing?.endedAt) {
+        shouldPersistFinalization = false;
+      }
+    }
+
+    if (shouldPersistFinalization) {
+      await this.deps.store.finalizeCall(this.ctx.callId, this.ctx.restaurant.id, utcDate, {
+        endedAt,
+        durationS,
+        outcome: this.outcome,
+        transferReason: this.transferReason,
+        menuSnapshotId: this.activeMenu?.snapshotId ?? null,
+        recordingR2Key,
+        retentionUntil,
+        metrics: summary,
+      });
+    }
 
     logStructured("info", "call.finalized", {
       restaurantId: this.ctx.restaurant.id,
@@ -1039,6 +1179,7 @@ export class CallSessionCore {
       est_cost_microusd: summary.estCostMicrousd,
     });
 
+    this.deps.onFinalized?.();
     return summary;
   }
 }

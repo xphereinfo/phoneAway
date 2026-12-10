@@ -10,6 +10,7 @@ import { bytesToBase64 } from "../src/audio/mulaw.js";
 import { runLlmBenchmark } from "../src/benchmark/llm-benchmark.js";
 import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
+import { mintStreamToken } from "../src/security/stream-token.js";
 import { parseRuntimeConfig } from "../src/types/env.js";
 import type { Restaurant } from "../src/types/domain.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
@@ -188,6 +189,7 @@ describe("Phase 1 end-to-end simulated answered call", () => {
     const outboundFrames: Array<Record<string, unknown>> = [];
     let socketClosed = false;
 
+    const streamSecret = "sim-stream-secret";
     const core = new CallSessionCore(
       { callId, providerCallId: "CA_SIM_PHASE1", restaurant: TEST_RESTAURANT },
       {
@@ -203,6 +205,7 @@ describe("Phase 1 end-to-end simulated answered call", () => {
           TTS_VOICE: "asteria",
           LLM_MODEL: "simulated-benchmark-model",
         }),
+        streamTokenSecret: streamSecret,
         nowMs: () => clockMs,
       }
     );
@@ -219,13 +222,18 @@ describe("Phase 1 end-to-end simulated answered call", () => {
     // Second socket must be rejected (one stream per call, Section 10)
     expect(core.attachSocket({ send: () => {}, close: () => {} })).toBe(false);
 
-    // 1. Twilio connected + start events
+    // 1. Twilio connected + start events (with signed customParameters.t)
+    const startToken = await mintStreamToken("CA_SIM_PHASE1", TEST_RESTAURANT.id, streamSecret, 60, clockMs);
     await core.handleRawStreamMessage(JSON.stringify({ event: "connected", protocol: "Call" }));
     await core.handleRawStreamMessage(
       JSON.stringify({
         event: "start",
         streamSid: "MZ_SIM_1",
-        start: { streamSid: "MZ_SIM_1", callSid: "CA_SIM_PHASE1" },
+        start: {
+          streamSid: "MZ_SIM_1",
+          callSid: "CA_SIM_PHASE1",
+          customParameters: { t: startToken },
+        },
       })
     );
 
@@ -437,6 +445,7 @@ describe("Phase 1 end-to-end simulated answered call", () => {
         menuSource: { name: "sim-menu", async activeSnapshot() { return null; } },
         store,
         config: parseRuntimeConfig({ LLM_MODEL: "simulated-benchmark-model" }),
+        streamTokenSecret: "sim-transfer-secret",
         nowMs: () => Date.parse(nowIso),
       }
     );
@@ -448,11 +457,22 @@ describe("Phase 1 end-to-end simulated answered call", () => {
       },
     });
 
+    const transferToken = await mintStreamToken(
+      "CA_SIM_TRANSFER",
+      TEST_RESTAURANT.id,
+      "sim-transfer-secret",
+      60,
+      Date.parse(nowIso)
+    );
     await core.handleRawStreamMessage(
       JSON.stringify({
         event: "start",
         streamSid: "MZ_SIM_2",
-        start: { streamSid: "MZ_SIM_2", callSid: "CA_SIM_TRANSFER" },
+        start: {
+          streamSid: "MZ_SIM_2",
+          callSid: "CA_SIM_TRANSFER",
+          customParameters: { t: transferToken },
+        },
       })
     );
 

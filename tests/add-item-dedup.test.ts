@@ -9,6 +9,7 @@ import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
 import { DeterministicOrderEngine } from "../src/ordering/order-engine.js";
 import { OrderToolExecutor } from "../src/ordering/tools.js";
+import { mintStreamToken } from "../src/security/stream-token.js";
 import type { Restaurant } from "../src/types/domain.js";
 import { parseRuntimeConfig } from "../src/types/env.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
@@ -343,13 +344,29 @@ describe("Duplicate add_item guard (turn-scoped and idempotency_key)", () => {
         menuSource: { name: "mock-menu", async activeSnapshot() { return { snapshotId, checksum, menu }; } },
         store,
         config: parseRuntimeConfig({ LLM_MODEL: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" }),
+        streamTokenSecret: "dedup-stream-secret",
         nowMs: () => clockMs,
       }
     );
 
     core.attachSocket({ send: () => {}, close: () => {} });
+    const startToken = await mintStreamToken(
+      providerCallId,
+      TEST_RESTAURANT.id,
+      "dedup-stream-secret",
+      60,
+      clockMs
+    );
     await core.handleRawStreamMessage(
-      JSON.stringify({ event: "start", streamSid: "MZ_DEDUP", start: { streamSid: "MZ_DEDUP", callSid: providerCallId } })
+      JSON.stringify({
+        event: "start",
+        streamSid: "MZ_DEDUP",
+        start: {
+          streamSid: "MZ_DEDUP",
+          callSid: providerCallId,
+          customParameters: { t: startToken },
+        },
+      })
     );
 
     // Caller Turn 1: one pizza requested, LLM calls add_item 3 times across 2 rounds -> only 1 in cart

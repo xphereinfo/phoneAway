@@ -10,6 +10,7 @@ import { bytesToBase64 } from "../src/audio/mulaw.js";
 import { AudioRingBuffer } from "../src/audio/ring-buffer.js";
 import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
 import { computeMenuChecksum } from "../src/menu/validator.js";
+import { mintStreamToken } from "../src/security/stream-token.js";
 import type { Restaurant } from "../src/types/domain.js";
 import { parseRuntimeConfig } from "../src/types/env.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
@@ -165,6 +166,7 @@ async function setupHarness(opts: {
         LLM_FALLBACK_MODEL: opts.llmFallbackModel,
         LLM_TIMEOUT_MS: opts.llmTimeoutMs,
       }),
+      streamTokenSecret: "fail-stream-secret",
       nowMs: () => clockMs,
     }
   );
@@ -176,8 +178,19 @@ async function setupHarness(opts: {
     },
   });
 
+  const startToken = await mintStreamToken(
+    providerCallId,
+    TEST_RESTAURANT.id,
+    "fail-stream-secret",
+    60,
+    clockMs
+  );
   await core.handleRawStreamMessage(
-    JSON.stringify({ event: "start", streamSid: "MZ_F1", start: { streamSid: "MZ_F1", callSid: providerCallId } })
+    JSON.stringify({
+      event: "start",
+      streamSid: "MZ_F1",
+      start: { streamSid: "MZ_F1", callSid: providerCallId, customParameters: { t: startToken } },
+    })
   );
   // Mark greeting finished so silence checks can fire
   await core.handleRawStreamMessage(

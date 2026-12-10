@@ -116,7 +116,7 @@ describe("Edge Worker Twilio webhooks, budget guard, and stream routing (Phase 1
     expect(unknownXml).toContain("<Hangup/>");
     expect(unknownXml).not.toContain("<Stream");
 
-    // 4. Valid inbound call -> TwiML <Connect><Stream url="wss://.../call/CA_001?t=..."/>
+    // 4. Valid inbound call -> TwiML <Connect><Stream url="wss://.../call/CA_001"> with <Parameter name="t"/> (NO query string!)
     const voiceParams = {
       CallSid: "CA_001",
       To: "+14105550100",
@@ -130,7 +130,21 @@ describe("Edge Worker Twilio webhooks, budget guard, and stream routing (Phase 1
     expect(voiceRes.status).toBe(200);
     const twiml = await voiceRes.text();
     expect(twiml).toContain("<Connect action=\"https://phoneaway.example.workers.dev/webhooks/twilio/action\">");
-    expect(twiml).toContain("wss://phoneaway.example.workers.dev/call/CA_001?t=");
+    expect(twiml).toContain('<Stream url="wss://phoneaway.example.workers.dev/call/CA_001">');
+    expect(twiml).not.toContain("?t=");
+
+    const streamUrlMatch = twiml.match(/<Stream url="([^"]+)"/);
+    expect(streamUrlMatch).not.toBeNull();
+    const rawStreamUrl = streamUrlMatch![1]!;
+    expect(rawStreamUrl).not.toContain("?");
+
+    const tokenParamMatch = twiml.match(/<Parameter name="t" value="([^"]+)"\/>/);
+    expect(tokenParamMatch).not.toBeNull();
+    const tokenParamValue = tokenParamMatch![1]!;
+    // Twilio Parameter limit: name + value must be under 500 characters
+    expect("t".length + tokenParamValue.length).toBeLessThan(500);
+    expect(twiml).toContain('<Parameter name="callId" value="');
+    expect(twiml).toContain(`<Parameter name="restaurantId" value="${TEST_RESTAURANT.id}"/>`);
 
     // 5. Idempotency on Twilio webhook retry with same CallSid
     const retryReq = await signedTwilioPost(
@@ -146,20 +160,32 @@ describe("Edge Worker Twilio webhooks, budget guard, and stream routing (Phase 1
     ).cnt;
     expect(callCount).toBe(1);
 
-    // 6. Extract stream URL from TwiML and verify WebSocket route hands off to CallSession DO
-    const match = twiml.match(/<Stream url="([^"]+)"/);
-    expect(match).not.toBeNull();
-    const streamUrl = match![1]!.replace(/^wss:/, "https:");
-    const wsRes = await handleWorkerFetch(new Request(streamUrl), routerDeps);
+    // 6. Upgrade GET /call/CA_001 WITHOUT any query string succeeds and forwards to CallSession DO
+    const streamHttpUrl = rawStreamUrl.replace(/^wss:/, "https:");
+    const wsRes = await handleWorkerFetch(new Request(streamHttpUrl), routerDeps);
     expect(wsRes.status).toBe(200);
     expect(forwardedCallSid).toBe("CA_001");
+    expect(forwardedHeaders!.get("X-PhoneAway-Call-Id")).toBeTruthy();
+    expect(forwardedHeaders!.get("X-PhoneAway-Provider-Call-Id")).toBe("CA_001");
     expect(forwardedHeaders!.get("X-PhoneAway-Restaurant-Id")).toBe(TEST_RESTAURANT.id);
-    expect(forwardedHeaders!.get("X-PhoneAway-Token-Nonce")).toBeTruthy();
 
-    // 7. Reject stream token reused on a different CallSid
-    const wrongSidUrl = streamUrl.replace("/call/CA_001", "/call/CA_OTHER");
-    const wrongSidRes = await handleWorkerFetch(new Request(wrongSidUrl), routerDeps);
-    expect(wrongSidRes.status).toBe(403);
+    // 7. Reject unknown CallSid with 404
+    const unknownSidRes = await handleWorkerFetch(
+      new Request("https://phoneaway.example.workers.dev/call/CA_UNKNOWN_SID"),
+      routerDeps
+    );
+    expect(unknownSidRes.status).toBe(404);
+
+    // 8. Terminal status callback finalizes an unfinalized dropped call row
+    const statusReq = await signedTwilioPost(
+      "https://phoneaway.example.workers.dev/webhooks/twilio/status",
+      { CallSid: "CA_001", CallStatus: "completed" }
+    );
+    const statusRes = await handleWorkerFetch(statusReq, routerDeps);
+    expect(statusRes.status).toBe(204);
+    const finalizedRow = await store.getCallByProviderId("CA_001");
+    expect(finalizedRow?.endedAt).not.toBeNull();
+    expect(finalizedRow?.outcome).toBe("error");
 
     store.close();
   });

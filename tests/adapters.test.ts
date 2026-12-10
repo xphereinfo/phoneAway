@@ -39,12 +39,14 @@ describe("provider adapters (Phase 1)", () => {
 
     const twiml = await adapter
       .answerWithStream(
-        "wss://phoneaway.example.workers.dev/call/CA_TEST_001?t=tok",
-        "https://phoneaway.example.workers.dev/webhooks/twilio/action"
+        "wss://phoneaway.example.workers.dev/call/CA_TEST_001",
+        "https://phoneaway.example.workers.dev/webhooks/twilio/action",
+        { t: "tok" }
       )
       .text();
     expect(twiml).toContain("<Connect action=");
-    expect(twiml).toContain("<Stream url=\"wss://phoneaway.example.workers.dev/call/CA_TEST_001?t=tok\"");
+    expect(twiml).toContain('<Stream url="wss://phoneaway.example.workers.dev/call/CA_TEST_001">');
+    expect(twiml).toContain('<Parameter name="t" value="tok"/>');
 
     // Parse Media Streams JSON frames
     const mediaEvent = adapter.parseStreamMessage(
