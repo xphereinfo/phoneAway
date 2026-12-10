@@ -16,7 +16,11 @@ import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type { CallStore } from "../storage/call-store.js";
 import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { MenuSnapshotV1 } from "../types/menu.js";
-import { DeterministicOrderEngine } from "./order-engine.js";
+import {
+  DeterministicOrderEngine,
+  isKitchenNotePhrase,
+  mergeKitchenNotes,
+} from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
 
 const INVALID_NAME_PLACEHOLDERS = new Set([
@@ -34,7 +38,29 @@ const INVALID_NAME_PLACEHOLDERS = new Set([
   "customer",
   "no name",
   "nothing",
+  "tbd",
+  "pending",
+  "missing",
 ]);
+
+const META_NAME_REGEX =
+  /\b(caller|customer|first\s*name|last\s*name|unknown|not\s+(yet\s+)?(known|provided|given|specified)|at\s+this\s+point|which\s+is|so\s+we|placeholder|ask\s+for|need\s+to|unnamed|missing|unavailable)\b|[,;:()[\]{}?!]/i;
+
+/**
+ * Validates that a customer first name looks like a real human name and NOT a placeholder,
+ * sentence, or leaked LLM reasoning string (e.g. "caller's first name, which is unknown...").
+ */
+export function isValidCustomerFirstName(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 30) return false;
+  if (INVALID_NAME_PLACEHOLDERS.has(trimmed.toLowerCase())) return false;
+  if (META_NAME_REGEX.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 3) return false;
+  if (!/[a-zA-Z]/.test(trimmed)) return false;
+  return true;
+}
 
 function cleanOptionalString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -839,14 +865,50 @@ export class OrderToolExecutor {
 
     const qty = typeof args["qty"] === "number" ? args["qty"] : existing.qty;
 
-    const hasExplicitModifiers =
-      Array.isArray(args["modifiers"]) && (args["modifiers"] as unknown[]).length > 0;
-    const modifiers = hasExplicitModifiers
+    const rawExplicitModifiers = Array.isArray(args["modifiers"])
       ? (args["modifiers"] as unknown[])
-          .map((m) => ({
-            optionQuery: typeof m === "string" ? m : String(m ?? ""),
-          }))
-          .filter((m) => m.optionQuery.trim().length > 0 && !isPlaceholderToolString(m.optionQuery))
+          .map((m) => (typeof m === "string" ? m : String(m ?? "")).trim())
+          .filter((m) => m.length > 0 && !isPlaceholderToolString(m))
+      : [];
+
+    // Check if the model put kitchen/prep note requests (e.g. ["Extra Sauce"], ["no onions"]) into
+    // `modifiers` when none of them match a real modifier option on this item. Preserve existing
+    // required modifiers and save those phrases onto the item note instead (Fix 2).
+    const existingMenuItem = !isSwappingItem
+      ? this.deps.menu.items.find((i) => i.id === existing.itemRef)
+      : undefined;
+    const allowedOptionNamesLower = new Set<string>();
+    if (existingMenuItem) {
+      const groupsById = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
+      for (const gid of existingMenuItem.modifierGroupIds) {
+        const g = groupsById.get(gid);
+        if (!g) continue;
+        for (const o of g.options) {
+          allowedOptionNamesLower.add(o.name.trim().toLowerCase());
+          allowedOptionNamesLower.add(o.id.trim().toLowerCase());
+        }
+      }
+    }
+
+    const notePhrasesFromModifiers: string[] = [];
+    const realModifierQueries: string[] = [];
+    for (const m of rawExplicitModifiers) {
+      const normM = m.toLowerCase();
+      if (
+        !isSwappingItem &&
+        existingMenuItem?.allowNotes &&
+        !allowedOptionNamesLower.has(normM) &&
+        isKitchenNotePhrase(m)
+      ) {
+        notePhrasesFromModifiers.push(m.toLowerCase());
+      } else {
+        realModifierQueries.push(m);
+      }
+    }
+
+    const hasExplicitModifiers = realModifierQueries.length > 0;
+    const modifiers = hasExplicitModifiers
+      ? realModifierQueries.map((optionQuery) => ({ optionQuery }))
       : isSwappingItem
         ? []
         : existing.modifiers.map((m) => ({
@@ -855,7 +917,12 @@ export class OrderToolExecutor {
           }));
 
     const cleanedNote = cleanOptionalString(args["note"]);
-    const note = cleanedNote !== undefined ? cleanedNote : existing.note;
+    const note =
+      notePhrasesFromModifiers.length > 0
+        ? mergeKitchenNotes(cleanedNote ?? existing.note, notePhrasesFromModifiers)
+        : cleanedNote !== undefined
+          ? cleanedNote
+          : existing.note;
 
     const outcome = this.deps.engine.buildValidatedCartItem(
       {
@@ -919,9 +986,13 @@ export class OrderToolExecutor {
       sizeArg === undefined &&
       !hasExplicitModifiers &&
       qty === previous.qty &&
-      cleanedNote !== undefined;
+      (cleanedNote !== undefined || notePhrasesFromModifiers.length > 0);
+    const addedNoteText =
+      notePhrasesFromModifiers.length > 0
+        ? notePhrasesFromModifiers.join(", ")
+        : (cleanedNote ?? outcome.item.note ?? "");
     const message = noteOnlyUpdate
-      ? `Got it, I added the note "${outcome.item.note}" to your ${outcome.item.nameCopy}.`
+      ? `Sure, I'll note ${addedNoteText} on the ${outcome.item.nameCopy}.`
       : `Updated to ${outcome.item.qty === 1 ? "a" : outcome.item.qty} ${outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""}${outcome.item.nameCopy}.`;
 
     return {
@@ -1057,8 +1128,8 @@ export class OrderToolExecutor {
   }
 
   private handleSetName(toolCallId: string, firstName: string): ToolExecutionResult {
-    const cleaned = firstName.trim().slice(0, 60);
-    if (!cleaned || INVALID_NAME_PLACEHOLDERS.has(cleaned.toLowerCase())) {
+    const cleaned = firstName.trim();
+    if (!isValidCustomerFirstName(cleaned)) {
       const msg = "What name should I put the order under?";
       return {
         toolCallId,
@@ -1194,7 +1265,8 @@ export class OrderToolExecutor {
       }
     }
 
-    if (!this.cart.customerFirstName) {
+    if (!isValidCustomerFirstName(this.cart.customerFirstName)) {
+      this.cart.customerFirstName = null;
       const msg = "What name should I put the order under?";
       return {
         toolCallId,
@@ -1257,7 +1329,7 @@ export class OrderToolExecutor {
         data: {
           alreadyConfirmed: true,
           order: this.confirmedOrder,
-          message: `Order number ${this.confirmedOrder.orderNumber} is already confirmed.`,
+          message: "You're all set! Anything else I can help with?",
         },
       };
     }

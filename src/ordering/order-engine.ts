@@ -256,6 +256,45 @@ function resolveSize(item: MenuItem, sizeQuery: string): MenuItemSize | null {
   return partial.length === 1 ? partial[0]! : null;
 }
 
+const KITCHEN_NOTE_PHRASE_REGEX =
+  /^(extra|more|light|less|easy|heavy|double|no|without|hold(\s+the)?|skip(\s+the)?|add\s+extra|add\s+more|lots?\s+of)\s+[a-z][a-z\s'-]{1,40}$|\b(on\s+the\s+side|well\s+done|extra\s+crispy|crispy|cut\s+in\s+half|sliced|no\s+ice|light\s+ice|allergy|allergic)\b/i;
+
+/**
+ * Recognizes kitchen/preparation requests like "extra sauce", "more sauce", "no onions",
+ * "light mayo", or "sauce on the side" that should be saved as a kitchen note on the item
+ * rather than rejected as a missing paid modifier option (Fix 2).
+ */
+export function isKitchenNotePhrase(phrase: string): boolean {
+  const cleaned = phrase.trim();
+  if (!cleaned || cleaned.length > 60) return false;
+  return KITCHEN_NOTE_PHRASE_REGEX.test(cleaned);
+}
+
+export function mergeKitchenNotes(
+  existingNote: string | null | undefined,
+  additions: string[]
+): string | null {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const addPart = (raw: string | null | undefined) => {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    parts.push(trimmed);
+  };
+  if (existingNote) {
+    for (const piece of existingNote.split(/\s*,\s*/)) {
+      addPart(piece);
+    }
+  }
+  for (const add of additions) {
+    addPart(add);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
 function resolveOptionInGroup(group: ModifierGroup, optionQuery: string): ModifierOption | null {
   const trimmed = optionQuery.trim();
   const byId = group.options.find((o) => o.id === trimmed);
@@ -565,6 +604,8 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       }
     }
 
+    const demotedKitchenNotes: string[] = [];
+
     for (const reqMod of effectiveModifiers) {
       let matchedGroup: ModifierGroup | undefined;
       let matchedOpt: ModifierOption | null = null;
@@ -586,6 +627,10 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       }
 
       if (!matchedGroup || !matchedOpt) {
+        if (item.allowNotes && isKitchenNotePhrase(reqMod.optionQuery)) {
+          demotedKitchenNotes.push(reqMod.optionQuery.trim().toLowerCase());
+          continue;
+        }
         return {
           ok: false,
           code: "MODIFIER_INVALID",
@@ -672,8 +717,9 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       }
     }
 
-    // Kitchen note validation
-    const cleanNote = input.note ? input.note.trim().slice(0, 200) : null;
+    // Kitchen note validation (includes any unmatched kitchen-note phrases demoted from modifiers)
+    const mergedNote = mergeKitchenNotes(input.note, demotedKitchenNotes);
+    const cleanNote = mergedNote ? mergedNote.slice(0, 200) : null;
     if (cleanNote && !item.allowNotes) {
       return {
         ok: false,

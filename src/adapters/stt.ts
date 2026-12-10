@@ -16,11 +16,27 @@ export interface SttOpenOptions {
 }
 
 export type SttEvent =
-  | { type: "turnStart"; timestampMs: number }
+  | { type: "turnStart"; text?: string; timestampMs: number }
   | { type: "interim"; text: string; timestampMs: number }
-  | { type: "eagerEnd"; text: string; confidence: number; timestampMs: number }
+  | {
+      type: "eagerEnd";
+      text: string;
+      /** Turn-end detection confidence (e.g. Flux `end_of_turn_confidence`), NOT word recognition quality. */
+      confidence: number;
+      /** Optional speech recognition quality score when provided by the STT engine (e.g. mean word confidence). */
+      transcriptConfidence?: number;
+      timestampMs: number;
+    }
   | { type: "turnResumed"; timestampMs: number }
-  | { type: "turnEnd"; text: string; confidence: number; timestampMs: number }
+  | {
+      type: "turnEnd";
+      text: string;
+      /** Turn-end detection confidence (e.g. Flux `end_of_turn_confidence`), NOT word recognition quality. */
+      confidence: number;
+      /** Optional speech recognition quality score when provided by the STT engine (e.g. mean word confidence). */
+      transcriptConfidence?: number;
+      timestampMs: number;
+    }
   | { type: "error"; error: Error; code?: string }
   | { type: "close"; reason?: string };
 

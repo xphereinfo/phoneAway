@@ -305,6 +305,20 @@ export class SqliteCallStore implements CallStore {
       );
   }
 
+  async markCallTurnInterrupted(
+    turnId: string,
+    restaurantId: string,
+    heardUntilMs: number
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `UPDATE call_turn
+         SET interrupted = 1, heard_until_ms = ?
+         WHERE id = ? AND restaurant_id = ?`
+      )
+      .run(Math.max(0, Math.round(heardUntilMs)), turnId, restaurantId);
+  }
+
   async finalizeCall(
     callId: string,
     restaurantId: string,

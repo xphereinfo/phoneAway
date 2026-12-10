@@ -33,17 +33,47 @@ export function parseFluxMessage(raw: string, nowMs = Date.now()): SttEvent | nu
         ? msg["confidence"]
         : 0.9;
 
+  // I-10: Extract genuine speech recognition quality separately from Flux `end_of_turn_confidence`.
+  // A low `end_of_turn_confidence` only means the caller paused or hit `eot_timeout_ms`, NOT bad audio.
+  let transcriptConfidence: number | undefined;
+  if (Array.isArray(msg["words"]) && msg["words"].length > 0) {
+    const scores = (msg["words"] as Array<Record<string, unknown>>)
+      .map((w) => (w && typeof w === "object" && typeof w["confidence"] === "number" ? w["confidence"] : null))
+      .filter((n): n is number => n !== null);
+    if (scores.length > 0) {
+      transcriptConfidence = scores.reduce((sum, n) => sum + n, 0) / scores.length;
+    }
+  } else if (typeof msg["transcript_confidence"] === "number") {
+    transcriptConfidence = msg["transcript_confidence"];
+  } else if (typeof msg["confidence"] === "number" && typeof msg["end_of_turn_confidence"] !== "number") {
+    transcriptConfidence = msg["confidence"];
+  }
+
   switch (eventType) {
     case "StartOfTurn":
-      return { type: "turnStart", timestampMs: nowMs };
+      return transcript
+        ? { type: "turnStart", text: transcript, timestampMs: nowMs }
+        : { type: "turnStart", timestampMs: nowMs };
     case "Update":
       return transcript ? { type: "interim", text: transcript, timestampMs: nowMs } : null;
     case "EagerEndOfTurn":
-      return { type: "eagerEnd", text: transcript, confidence, timestampMs: nowMs };
+      return {
+        type: "eagerEnd",
+        text: transcript,
+        confidence,
+        ...(transcriptConfidence !== undefined ? { transcriptConfidence } : {}),
+        timestampMs: nowMs,
+      };
     case "TurnResumed":
       return { type: "turnResumed", timestampMs: nowMs };
     case "EndOfTurn":
-      return { type: "turnEnd", text: transcript, confidence, timestampMs: nowMs };
+      return {
+        type: "turnEnd",
+        text: transcript,
+        confidence,
+        ...(transcriptConfidence !== undefined ? { transcriptConfidence } : {}),
+        timestampMs: nowMs,
+      };
     case "Error":
       return {
         type: "error",

@@ -278,20 +278,53 @@ export function extractToolCallsFromText(
   };
 }
 
+const META_OR_REASONING_REGEX =
+  /\b(caller'?s\s+(first\s+)?name|customer'?s\s+(first\s+)?name|unknown\s+at\s+this\s+point|which\s+is\s+unknown|not\s+(yet\s+)?(known|provided|given|specified)|placeholder|internal\s+reasoning|note\s+to\s+self|system\s+prompt|tool\s+result|calling\s+tool|as\s+an\s+ai|so\s+we'?ll?\s+(ask|skip|wait|use))\b|\[[A-Z][A-Z0-9_ ]{2,}\]|<[a-z][a-z0-9_-]{1,20}>/i;
+
+const TRUNCATED_CONTRACTION_REGEX =
+  /(?:^|\s)(?:we'l|you'r|they'r|i'v|we'v|they'v|don'|can'|won'|isn'|aren'|wasn'|weren'|doesn'|didn'|wouldn'|couldn'|shouldn'|that'|it'|let'|here'|there'|what'|who'|i'm\s+gonna\s*$|i'l)(?:[.!?,;:\s]*)$/i;
+
+/**
+ * Detects leaked LLM reasoning, placeholders, or meta-commentary that must never be spoken aloud
+ * (e.g. "for caller's first name, which is unknown at this point, so we'l").
+ */
+export function containsMetaOrReasoningText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return META_OR_REASONING_REGEX.test(trimmed);
+}
+
+/**
+ * Detects obviously truncated words/contractions or cut-off clauses that must never be spoken aloud.
+ */
+export function isTruncatedSpokenText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (TRUNCATED_CONTRACTION_REGEX.test(trimmed)) return true;
+  // Mid-word cut-off with a trailing apostrophe before punctuation/end (e.g. "so we'l.")
+  if (/\b[a-z]{1,4}'[a-z](?:\s*[.!?]?\s*)$/i.test(trimmed) && !/\b(?:i'm|i'd|it's|he's|she's|we'd|you'd|let's|o's)\s*[.!?]?\s*$/i.test(trimmed)) {
+    return true;
+  }
+  // Ends abruptly with a comma, colon, semicolon, or opening bracket
+  if (/[,:;(\[{]\s*$/.test(trimmed)) return true;
+  return false;
+}
+
 /**
  * Final hard guard before sending text to TTS or persisting agent speech:
- * never allow tool-call JSON to be spoken aloud.
+ * never allow tool-call JSON, leaked internal reasoning/placeholders, or truncated text to be spoken.
  */
 export function sanitizeSpokenReply(
   text: string,
-  allowedToolNames: ReadonlySet<string> = KNOWN_ORDER_TOOL_NAMES
-): { text: string; wasFallback: boolean } {
+  allowedToolNames: ReadonlySet<string> = KNOWN_ORDER_TOOL_NAMES,
+  fallbackText: string = UNPARSEABLE_TOOL_FALLBACK_SPEECH
+): { text: string; wasFallback: boolean; reason?: "tool_json" | "meta_reasoning" | "truncated" } {
   const trimmed = text.trim();
   if (!trimmed) {
     return { text: "", wasFallback: false };
   }
   if (looksLikeToolCallJson(trimmed, allowedToolNames)) {
-    return { text: UNPARSEABLE_TOOL_FALLBACK_SPEECH, wasFallback: true };
+    return { text: fallbackText, wasFallback: true, reason: "tool_json" };
   }
   // Strip accidental markdown emphasis/backticks for natural TTS playback
   const cleaned = trimmed
@@ -301,7 +334,26 @@ export function sanitizeSpokenReply(
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) {
-    return { text: UNPARSEABLE_TOOL_FALLBACK_SPEECH, wasFallback: true };
+    return { text: fallbackText, wasFallback: true, reason: "tool_json" };
   }
+
+  // Block leaked reasoning / meta text (e.g. "caller's first name, which is unknown at this point, so we'l")
+  if (containsMetaOrReasoningText(cleaned)) {
+    return { text: fallbackText, wasFallback: true, reason: "meta_reasoning" };
+  }
+
+  // Block truncated mid-word / cut-off sentences so the caller never hears clipped words
+  if (isTruncatedSpokenText(cleaned)) {
+    // If there are earlier complete sentences before a truncated trailing fragment, keep only complete sentences
+    const sentences = cleaned
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !isTruncatedSpokenText(s) && !containsMetaOrReasoningText(s));
+    if (sentences.length > 0 && /[.!?]$/.test(sentences[sentences.length - 1]!)) {
+      return { text: sentences.join(" "), wasFallback: true, reason: "truncated" };
+    }
+    return { text: fallbackText, wasFallback: true, reason: "truncated" };
+  }
+
   return { text: cleaned, wasFallback: false };
 }

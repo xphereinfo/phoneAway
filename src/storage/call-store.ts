@@ -72,6 +72,11 @@ export interface CallStore {
   getCallByProviderId(providerCallId: string): Promise<CallRecord | null>;
   upsertCallStart(record: CallRecord): Promise<{ call: CallRecord; created: boolean }>;
   recordCallTurn(turn: CallTurnRecord): Promise<void>;
+  markCallTurnInterrupted?(
+    turnId: string,
+    restaurantId: string,
+    heardUntilMs: number
+  ): Promise<void>;
   finalizeCall(
     callId: string,
     restaurantId: string,
@@ -418,6 +423,21 @@ export class D1KvCallStore implements CallStore {
         turn.toolCalls ? JSON.stringify(turn.toolCalls) : null,
         turn.createdAt
       )
+      .run();
+  }
+
+  async markCallTurnInterrupted(
+    turnId: string,
+    restaurantId: string,
+    heardUntilMs: number
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE call_turn
+         SET interrupted = 1, heard_until_ms = ?
+         WHERE id = ? AND restaurant_id = ?`
+      )
+      .bind(Math.max(0, Math.round(heardUntilMs)), turnId, restaurantId)
       .run();
   }
 

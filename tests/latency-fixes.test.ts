@@ -76,6 +76,7 @@ async function createLatencyHarness(opts: {
   startClockIso?: string;
   fillerDelayMs?: number;
   fillerAudioCache?: Map<string, Uint8Array>;
+  prewarmFiller?: boolean;
   preferFirstSentencePipelining?: boolean;
   llmTimeoutMs?: number;
   nowMs?: () => number;
@@ -172,8 +173,9 @@ async function createLatencyHarness(opts: {
       }),
       streamTokenSecret: "latency-test-secret",
       nowMs: getNowMs,
-      fillerDelayMs: opts.fillerDelayMs ?? 2500,
+      fillerDelayMs: opts.fillerDelayMs ?? 1000,
       fillerAudioCache: opts.fillerAudioCache,
+      prewarmFiller: opts.prewarmFiller,
       preferFirstSentencePipelining: opts.preferFirstSentencePipelining,
       closeMarkGraceMs: 250,
     }
@@ -739,6 +741,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
       tts: abortAwareTts,
       fillerDelayMs: 15,
       fillerAudioCache: sharedFillerCache,
+      prewarmFiller: false,
       llm: {
         name: "35ms-llm",
         async respond(_msgs, _tools, o) {

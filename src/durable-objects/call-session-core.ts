@@ -18,9 +18,9 @@ import {
 } from "../audio/mulaw.js";
 import { AudioRingBuffer } from "../audio/ring-buffer.js";
 import { extractSpokenPickupTime } from "../menu/hours.js";
-import { buildMenuQaSystemPrompt, extractFluxKeyterms } from "../menu/menu-search.js";
+import { buildMenuQaSystemPrompt, extractFluxKeyterms, searchMenu } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
-import { DeterministicOrderEngine } from "../ordering/order-engine.js";
+import { DeterministicOrderEngine, resolveMenuItem } from "../ordering/order-engine.js";
 import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor } from "../ordering/tools.js";
 import {
   computeRetentionUntil,
@@ -57,8 +57,10 @@ export interface CallSessionDeps {
   claimStreamForCall?: () => boolean;
   /** Deadline in ms for an authenticated Twilio `start` message after WebSocket attach (default 5000). */
   startTimeoutMs?: number;
-  /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 2500). */
+  /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 1000). */
   fillerDelayMs?: number;
+  /** Pre-synthesizes "One moment." in the background at call start (defaults to true when fillerAudioCache is provided). */
+  prewarmFiller?: boolean;
   /** Extra safety buffer (ms) beyond audio duration when waiting for Twilio's final `mark` before socket close. */
   closeMarkGraceMs?: number;
   /** Optional isolate-level in-memory cache for synthesized greeting audio (works even without R2). */
@@ -131,6 +133,94 @@ const ERROR_ACKNOWLEDGMENT_REGEX =
 const CALLER_MENU_QUESTION_REGEX =
   /\b(how much|what (kind|types|sizes|else|do you have|are your|is in|comes with|options|flavors|sides|drinks|desserts|pizzas|burgers|salads|wings|sandwiches)|do you have|any (vegan|vegetarian|gluten|dairy|nut|spicy)|allerg|ingredient|calories|price|cost|menu|recommend)\b/i;
 
+const PICKUP_ORDER_INTENT_REGEX =
+  /\b(make|place|start|do)\s+(an?\s+)?(pickup\s+)?order(\s+for\s+pickup)?\b|\border\s+for\s+pickup\b|\bi'?d\s+like\s+to\s+order\b|\bi\s+want\s+to\s+order\b|\bready\s+to\s+order\b/i;
+
+const KNOW_WHAT_I_WANT_REGEX =
+  /\b(i\s+(think\s+i\s+)?know\s+what\s+i\s+want|i\s+already\s+know|no\s+need\s+to\s+read)\b/i;
+
+const ORDER_NUMBER_QUESTION_REGEX =
+  /\b(order\s*number|confirmation\s*number|what\s+(is|was)\s+(my|the)\s+number|number\s+again)\b/i;
+
+const POST_CONFIRM_CLOSING_GOODBYE_REGEX =
+  /\b(goodbye|bye(\s+now)?|have\s+a\s+(good|great|nice)\s+(day|one|evening|night)|that'?s\s+(all|it|everything)|nothing\s+else|no\s+thanks|no,?\s+i'?m\s+good|all\s+set|take\s+care)\b/i;
+
+const POST_CONFIRM_CLOSING_ACK_REGEX =
+  /\b(that\s+sounds\s+(good|great|perfect)|sounds\s+(good|great|perfect)|thank\s+you|thanks|awesome|perfect|great|appreciate\s+it|wonderful|all\s+good|cool|okay|ok)\b/i;
+
+const YES_NO_QUESTION_REGEX =
+  /\b(does\s+that|do\s+you|would\s+you|did\s+you|is\s+that|are\s+you|can\s+i|should\s+i|want\s+(me\s+to|to|one|any|some)|anything\s+else|sound\s+(right|good)|all\s+set|still\s+there|go\s+ahead|confirm|ready\s+to)\b/i;
+
+const SHORT_CUTOFF_FRAGMENT_PATTERNS: RegExp[] = [
+  /^(can|could|would|will|do|did|does|may|might|should)\s+(you|i|we|they)$/i,
+  /^(can|could|would|may)\s+(i|you)\s+(get|have|order|add|do|make|change|remove|ask|put)$/i,
+  /^(i|we)\s+(want|would\s+like|need|am|was|have)(\s+to)?$/i,
+  /^(i'?d\s+like)(\s+to)?$/i,
+  /^(what|how)\s+(about|is|are|do|does)$/i,
+  /^(let\s+me|give\s+me|tell\s+me|show\s+me)$/i,
+  /^(um+|uh+|er+|hmm+)$/i,
+];
+
+/**
+ * Matches obviously cut-off incomplete caller fragments like "Can you", "Could you",
+ * "I want to", or "Let me" so we can prompt naturally right away without burning LLM rounds (Fix 4).
+ * Never matches real names, menu items, sizes, times, "Yes", "No", "Okay", "Nothing", or "Goodbye".
+ */
+export function isShortCutoffFragment(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/[.!?,;:\s]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  const words = cleaned.split(" ");
+  if (words.length > 3) return false;
+  return SHORT_CUTOFF_FRAGMENT_PATTERNS.some((re) => re.test(cleaned));
+}
+
+const BACKCHANNEL_REGEX =
+  /^(mm[- ]?hm+|mhm+|uh[- ]?huh|yeah|yep|yup|right|gotcha|i\s+see|aha|uh)$/i;
+
+/**
+ * Matches short passive listener backchannels ("mm-hm", "uh-huh", "yeah", etc.) that should NOT
+ * trigger barge-in or a new LLM turn while the agent is speaking and not waiting for an answer (I-03).
+ */
+export function isBackchannelUtterance(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/[.!?,;:\s]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  return BACKCHANNEL_REGEX.test(cleaned);
+}
+
+/**
+ * Estimates the prefix of `fullText` that the caller plausibly heard before barge-in at `heardMs`
+ * out of `totalDurationMs`, snapping cleanly to a word boundary (I-04).
+ */
+export function estimateHeardText(
+  fullText: string,
+  heardMs: number,
+  totalDurationMs: number
+): string {
+  const trimmed = fullText.trim();
+  if (!trimmed || heardMs <= 0) return "";
+  if (totalDurationMs <= 0 || heardMs >= totalDurationMs) return trimmed;
+
+  const fraction = Math.max(0, Math.min(1, heardMs / totalDurationMs));
+  const targetChars = Math.max(1, Math.floor(trimmed.length * fraction));
+  if (targetChars >= trimmed.length) return trimmed;
+
+  // Snap to the nearest word boundary at or before targetChars (keep at least the first word if >=150ms heard)
+  let cut = trimmed.lastIndexOf(" ", targetChars);
+  if (cut <= 0) {
+    if (heardMs < 150) return "";
+    const firstSpace = trimmed.indexOf(" ");
+    cut = firstSpace > 0 ? firstSpace : targetChars;
+  }
+  const prefix = trimmed.slice(0, cut).replace(/[,;:\s]+$/, "");
+  return prefix ? `${prefix}...` : "";
+}
+
 const DIRECT_SPEAK_TOOLS = new Set([
   "add_item",
   "change_item",
@@ -144,13 +234,14 @@ const DIRECT_SPEAK_TOOLS = new Set([
 const MAX_TOOL_ROUNDS_PER_TURN = 3;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
-const DEFAULT_FILLER_DELAY_MS = 2500;
+const DEFAULT_FILLER_DELAY_MS = 1000;
 const DEFAULT_CLOSE_MARK_GRACE_MS = 250;
 const LLM_RETRY_TIMEOUT_CAP_MS = 2500;
 const MAX_CALLER_SPEAKING_GUARD_MS = 15_000;
 const MAX_DISCUSSED_MENU_ITEMS = 4;
 const MAX_HISTORY_USER_TURNS = 4;
 const MAX_HISTORY_TOOL_TURNS = 2;
+const ESTIMATED_SPEECH_CHARS_PER_SEC = 15;
 const LLM_SINGLE_TURN_FALLBACK_SPEECH =
   "Sorry, I had a quick hiccup there. Could you say that one more time?";
 
@@ -163,9 +254,22 @@ interface TurnLatencyBreakdown {
 }
 
 interface SpokenPlaybackInfo {
+  turnId: string | null;
   lastMarkName: string | null;
   totalAudioBytes: number;
   interrupted: boolean;
+  heardUntilMs: number | null;
+  heardText: string;
+}
+
+interface ActiveAgentPlayback {
+  turnId: string;
+  turnSeq: number;
+  historyIndex: number;
+  fullText: string;
+  playbackStartMs: number;
+  totalAudioDurationMs: number;
+  bargeInAtMs: number | null;
 }
 
 interface PendingCloseDrain {
@@ -197,12 +301,14 @@ export class CallSessionCore {
   private readonly metrics: CallMetricsCollector;
   private readonly history: LlmMessage[] = [];
   private readonly discussedItemIds: string[] = [];
+  private readonly recentCallerUtterances: string[] = [];
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
   private readonly recordedInboundMulaw: Uint8Array[] = [];
   private readonly usedTokenNonces: Set<string>;
   private readonly startTimeoutMs: number;
   private readonly fillerDelayMs: number;
+  private readonly prewarmFiller: boolean;
   private readonly closeMarkGraceMs: number;
 
   private startedAtMs = 0;
@@ -211,6 +317,9 @@ export class CallSessionCore {
   private turnSeq = 0;
   private isSpeaking = false;
   private activePlaybackMarkName: string | null = null;
+  private activeAgentPlayback: ActiveAgentPlayback | null = null;
+  private callerTurnStartedWhileAgentSpeaking = false;
+  private bargeInSuppressedForBackchannel = false;
   private isCallerSpeaking = false;
   private callerSpeechLastEventMs = 0;
   private isSilencePromptInFlight = false;
@@ -225,6 +334,7 @@ export class CallSessionCore {
   private finalized = false;
   private lastMarkName: string | null = null;
   private cachedFillerAudio: Uint8Array | null = null;
+  private fillerPrewarmPromise: Promise<void> | null = null;
   private ttsSupportsStreaming = true;
   private pendingCloseDrain: PendingCloseDrain | null = null;
   private lastSpokenReply = "";
@@ -247,6 +357,7 @@ export class CallSessionCore {
     this.usedTokenNonces = deps.usedTokenNonces ?? new Set<string>();
     this.startTimeoutMs = Math.max(100, deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
     this.fillerDelayMs = Math.max(0, deps.fillerDelayMs ?? DEFAULT_FILLER_DELAY_MS);
+    this.prewarmFiller = deps.prewarmFiller ?? Boolean(deps.fillerAudioCache);
     this.closeMarkGraceMs = Math.max(0, deps.closeMarkGraceMs ?? DEFAULT_CLOSE_MARK_GRACE_MS);
     // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
     this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
@@ -362,6 +473,7 @@ export class CallSessionCore {
         ) {
           this.isSpeaking = false;
           this.activePlaybackMarkName = null;
+          this.activeAgentPlayback = null;
           this.lastActivityMs = this.nowMs();
         }
         if (this.pendingCloseDrain && this.pendingCloseDrain.markName === evt.name) {
@@ -477,6 +589,12 @@ export class CallSessionCore {
       })();
 
       await Promise.all([greetingPromise, menuAndFluxPromise]);
+
+      // I-01: Pre-synthesize and cache "One moment." in the background (non-blocking) so the very
+      // first slow-reply filler plays instantly at ~1000 ms without waiting on TTS.
+      if (this.prewarmFiller && !this.finalized) {
+        this.fillerPrewarmPromise = this.prewarmFillerAudio();
+      }
     } finally {
       this.isGreetingInProgress = false;
       this.lastActivityMs = this.nowMs();
@@ -564,10 +682,16 @@ export class CallSessionCore {
     }
 
     const seq = this.turnSeq++;
+    const greetingTurnId = crypto.randomUUID();
+    const playbackStartMs = this.nowMs();
+    const audioDurationMs = Math.max(
+      Math.round(mulawDurationSeconds(audio.byteLength) * 1000),
+      Math.round((greetingText.length / ESTIMATED_SPEECH_CHARS_PER_SEC) * 1000)
+    );
     this.sendMulawAudio(audio, `greeting:${seq}:end`);
 
     await this.deps.store.recordCallTurn({
-      id: crypto.randomUUID(),
+      id: greetingTurnId,
       callId: this.ctx.callId,
       restaurantId: this.ctx.restaurant.id,
       seq,
@@ -585,6 +709,16 @@ export class CallSessionCore {
     });
 
     this.history.push({ role: "assistant", content: greetingText });
+    this.lastSpokenReply = greetingText;
+    this.activeAgentPlayback = {
+      turnId: greetingTurnId,
+      turnSeq: seq,
+      historyIndex: this.history.length - 1,
+      fullText: greetingText,
+      playbackStartMs,
+      totalAudioDurationMs: audioDurationMs,
+      bargeInAtMs: null,
+    };
   }
 
   /**
@@ -600,6 +734,52 @@ export class CallSessionCore {
     this.audioRingBuffer.push(pcmBytes);
     if (this.sttSession) {
       this.sttSession.sendAudio(pcmBytes);
+    }
+  }
+
+  /**
+   * True when a read-back confirmation or a yes/no question is pending so short affirmations like
+   * "yeah" / "yes" / "uh-huh" are NEVER suppressed as passive backchannels (I-03).
+   */
+  private isAwaitingYesNoOrConfirmation(): boolean {
+    if (this.orderTools?.isAwaitingReadbackConfirmation()) {
+      return true;
+    }
+    const recentAgentText = (this.activeAgentPlayback?.fullText || this.lastSpokenReply).trim();
+    if (!recentAgentText) return false;
+    // Check the trailing sentence of the assistant's prompt for a yes/no question
+    const sentences = recentAgentText.split(/(?<=[.!?])\s+/).filter(Boolean);
+    const tail = sentences[sentences.length - 1] ?? recentAgentText;
+    if (!tail.endsWith("?")) return false;
+    return YES_NO_QUESTION_REGEX.test(tail);
+  }
+
+  /**
+   * I-04: When barge-in interrupts a reply whose audio was already queued to Twilio,
+   * estimates how much of the reply the caller plausibly heard, updates conversation history
+   * to only that prefix, and updates `interrupted=1, heard_until_ms` in D1.
+   */
+  private applyPlaybackBargeInTruncation(bargeInAtMs: number): void {
+    const active = this.activeAgentPlayback;
+    if (!active) return;
+    active.bargeInAtMs = bargeInAtMs;
+    if (active.historyIndex >= 0 && active.historyIndex < this.history.length) {
+      const heardMs = Math.max(
+        0,
+        Math.min(active.totalAudioDurationMs, Math.round(bargeInAtMs - active.playbackStartMs))
+      );
+      const heardText = estimateHeardText(active.fullText, heardMs, active.totalAudioDurationMs);
+      this.history[active.historyIndex] = {
+        role: "assistant",
+        content: heardText,
+      };
+      this.lastSpokenReply = heardText;
+      if (this.deps.store.markCallTurnInterrupted) {
+        void this.deps.store
+          .markCallTurnInterrupted(active.turnId, this.ctx.restaurant.id, heardMs)
+          .catch(() => {});
+      }
+      this.activeAgentPlayback = null;
     }
   }
 
@@ -624,21 +804,47 @@ export class CallSessionCore {
       this.lastActivityMs = now;
       this.silencePromptCount = 0;
 
+      // I-03: Ignore short passive backchannels ("mm-hm", "uh-huh", "yeah") while the agent is
+      // speaking and NOT awaiting a confirmation or yes/no answer — do NOT trigger barge-in.
+      if (
+        this.isSpeaking &&
+        event.text &&
+        isBackchannelUtterance(event.text) &&
+        !this.isAwaitingYesNoOrConfirmation()
+      ) {
+        this.callerTurnStartedWhileAgentSpeaking = true;
+        this.bargeInSuppressedForBackchannel = true;
+        return;
+      }
+
+      this.callerTurnStartedWhileAgentSpeaking = this.isSpeaking;
+      this.bargeInSuppressedForBackchannel = false;
+
       if (this.pendingCloseDrain?.cancelOnBargeIn) {
         this.resolvePendingCloseDrain(false);
       }
 
-      if (this.isSpeaking && this.socket && this.streamSid) {
-        // Step 9: Barge-in — clear Twilio's buffer, cancel active generation, keep cart
-        this.deps.telephony.clearAudio(this.socket, this.streamSid);
-        this.isSpeaking = false;
-        this.activePlaybackMarkName = null;
-        this.currentTurnAbort?.abort();
+      const wasSpeaking = this.isSpeaking;
+      const wasGenerating = Boolean(this.currentTurnAbort && !this.currentTurnAbort.signal.aborted);
+
+      if (wasSpeaking || wasGenerating) {
+        // Step 9 & I-02: Cancel active playback OR pending generation before audio starts playing,
+        // keeping the cart completely intact.
+        if (wasSpeaking && this.socket && this.streamSid) {
+          this.deps.telephony.clearAudio(this.socket, this.streamSid);
+          this.isSpeaking = false;
+          this.activePlaybackMarkName = null;
+          this.applyPlaybackBargeInTruncation(now);
+        }
+        if (wasGenerating) {
+          this.currentTurnAbort?.abort();
+        }
         this.metrics.recordBargeIn(false);
 
         logStructured("info", "call.barge_in", {
           restaurantId: this.ctx.restaurant.id,
           callId: this.ctx.callId,
+          phase: wasSpeaking ? "speaking" : "generating",
         });
       }
       return;
@@ -649,12 +855,34 @@ export class CallSessionCore {
       this.isCallerSpeaking = false;
       this.lastActivityMs = now;
       this.silencePromptCount = 0;
+      const startedWhileSpeaking = this.callerTurnStartedWhileAgentSpeaking;
+      const suppressedBackchannel = this.bargeInSuppressedForBackchannel;
+      this.callerTurnStartedWhileAgentSpeaking = false;
+      this.bargeInSuppressedForBackchannel = false;
+
       const text = event.text.trim();
       if (!text) return;
 
+      // I-03: Do not answer short backchannels ("mm-hm", "uh-huh", "yeah") uttered while the agent
+      // was speaking and not awaiting a read-back confirmation or yes/no answer.
+      if (
+        isBackchannelUtterance(text) &&
+        (this.isSpeaking || startedWhileSpeaking || suppressedBackchannel) &&
+        !this.isAwaitingYesNoOrConfirmation()
+      ) {
+        logStructured("info", "call.backchannel_ignored", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          text,
+        });
+        return;
+      }
+
       this.activeTurnCount++;
       this.pendingTurnPromise = this.pendingTurnPromise
-        .then(() => this.handleCallerTurn(text, event.confidence, event.timestampMs))
+        .then(() =>
+          this.handleCallerTurn(text, event.confidence, event.timestampMs, event.transcriptConfidence)
+        )
         .catch((err) => {
           logStructured("error", "turn.unhandled_error", {
             restaurantId: this.ctx.restaurant.id,
@@ -878,14 +1106,89 @@ export class CallSessionCore {
   private async handleCallerTurn(
     rawText: string,
     confidence: number,
-    callerEotMs: number
+    callerEotMs: number,
+    transcriptConfidence?: number
   ): Promise<void> {
     if (this.finalized) return;
 
+    const abortController = new AbortController();
+    this.currentTurnAbort = abortController;
+    try {
+      await this.runCallerTurn(
+        rawText,
+        confidence,
+        callerEotMs,
+        transcriptConfidence,
+        abortController
+      );
+    } finally {
+      if (this.currentTurnAbort === abortController) {
+        this.currentTurnAbort = null;
+      }
+    }
+  }
+
+  private hasStrongMenuItemMatch(text: string): boolean {
+    if (!this.activeMenu) return false;
+    const matches = searchMenu(this.activeMenu.menu, text, 1);
+    return matches.length > 0 && matches[0]!.score >= 35;
+  }
+
+  /**
+   * Fix 1: Prevents hallucinated `add_item` calls (like asking about Crispy Chicken Wings when the
+   * caller never mentioned wings). Returns true when the requested item is already in the cart,
+   * pending selection, recently discussed via `search_menu`, or matched in recent caller speech.
+   */
+  private isAddItemMentionedOrInContext(args: Record<string, unknown>): boolean {
+    if (!this.activeMenu) return true;
+    const rawItem = typeof args["item"] === "string" ? args["item"].trim() : "";
+    if (!rawItem) return true;
+
+    const resolved = resolveMenuItem(this.activeMenu.menu, rawItem);
+    if (resolved.kind !== "matched") return true; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
+    const item = resolved.item;
+
+    // 1. Already in cart, pending choice, or recently discussed in this call
+    const cart = this.orderTools?.getCart();
+    if (cart?.items.some((l) => l.itemRef === item.id)) return true;
+    if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return true;
+    if (this.discussedItemIds.includes(item.id)) return true;
+
+    // 2. Check recent caller utterances for menu match or token/nickname overlap
+    const combinedCallerText = this.recentCallerUtterances.join(" ").toLowerCase();
+    if (!combinedCallerText.trim()) return false;
+
+    const directMatches = searchMenu(this.activeMenu.menu, combinedCallerText, 8);
+    if (directMatches.some((m) => m.item.id === item.id && m.score >= 18)) {
+      return true;
+    }
+
+    const rawNorm = rawItem.toLowerCase();
+    if (combinedCallerText.includes(rawNorm) || combinedCallerText.includes(item.name.toLowerCase())) {
+      return true;
+    }
+    if (item.spokenNicknames.some((nick) => nick.length >= 3 && combinedCallerText.includes(nick.toLowerCase()))) {
+      return true;
+    }
+    return false;
+  }
+
+  private async runCallerTurn(
+    rawText: string,
+    confidence: number,
+    callerEotMs: number,
+    transcriptConfidence: number | undefined,
+    abortController: AbortController
+  ): Promise<void> {
     const hasCardDigits = containsCardLikeDigits(rawText);
     const redactedText = redactCardNumbers(rawText);
     const callerSeq = this.turnSeq++;
     const now = this.nowMs();
+
+    this.recentCallerUtterances.push(redactedText);
+    while (this.recentCallerUtterances.length > 6) {
+      this.recentCallerUtterances.shift();
+    }
 
     const turnStartedMs = Math.max(0, callerEotMs - this.startedAtMs);
     const turnEndedMs = Math.max(turnStartedMs, now - this.startedAtMs);
@@ -908,8 +1211,28 @@ export class CallSessionCore {
       createdAt: new Date(now).toISOString(),
     });
 
-    const abortController = new AbortController();
-    this.currentTurnAbort = abortController;
+    const recordAndSpeakSimpleReply = async (
+      line: string,
+      toolCalls?: Array<Record<string, unknown>>
+    ): Promise<SpokenPlaybackInfo> => {
+      const playback = await this.speakAgentReply(
+        line,
+        callerEotMs,
+        now,
+        abortController.signal,
+        toolCalls
+      );
+      if (!playback.interrupted || playback.heardText.length > 0) {
+        this.history.push({ role: "user", content: redactedText });
+        const spokenForHistory = playback.interrupted ? playback.heardText : line;
+        this.history.push({ role: "assistant", content: spokenForHistory });
+        this.lastSpokenReply = spokenForHistory;
+        if (this.activeAgentPlayback && this.activeAgentPlayback.turnId === playback.turnId) {
+          this.activeAgentPlayback.historyIndex = this.history.length - 1;
+        }
+      }
+      return playback;
+    };
 
     // Policy fast-path 1: Card number spoken (Section 9 & 10, S14)
     if (hasCardDigits) {
@@ -962,8 +1285,12 @@ export class CallSessionCore {
       return;
     }
 
-    // Policy fast-path 5: Noisy line / low recognition confidence (Section 10: 2 consecutive -> transfer)
-    if (confidence < this.deps.config.lowConfidenceThreshold) {
+    // Policy fast-path 5 (I-10): Noisy line / low recognition quality ONLY — never use Flux
+    // `end_of_turn_confidence`, which drops naturally when a caller pauses or hits eot_timeout_ms.
+    if (
+      transcriptConfidence !== undefined &&
+      transcriptConfidence < this.deps.config.lowConfidenceThreshold
+    ) {
       this.consecutiveLowConfidence++;
       if (this.consecutiveLowConfidence >= 2) {
         await this.initiateTransfer(
@@ -982,6 +1309,18 @@ export class CallSessionCore {
       return;
     }
     this.consecutiveLowConfidence = 0;
+
+    // Conversation fast-path A (Fix 4): Short cut-off fragment like "Can you", "I want to", "Let me"
+    // gets a quick natural prompt with zero LLM rounds.
+    if (isShortCutoffFragment(redactedText)) {
+      const prompt = this.pickVariedLine([
+        "Sorry, I didn't catch that. Go ahead.",
+        "Go ahead, I'm listening.",
+        "Sorry, you cut out there. Go ahead.",
+      ]);
+      await recordAndSpeakSimpleReply(prompt);
+      return;
+    }
 
     // Fast-path in code (Section 8.2): Clear affirmative right after read-back confirms without an LLM round-trip!
     if (
@@ -1003,9 +1342,7 @@ export class CallSessionCore {
           const line =
             confirmRes.mandatorySpokenText ??
             String(confirmRes.data["message"] ?? "Your order is confirmed.");
-          this.history.push({ role: "user", content: redactedText });
-          this.history.push({ role: "assistant", content: line });
-          await this.speakAgentReply(line, callerEotMs, now, abortController.signal, [
+          await recordAndSpeakSimpleReply(line, [
             { name: "confirm_order", arguments: { caller_confirmed: true }, ok: true },
           ]);
           return;
@@ -1019,6 +1356,52 @@ export class CallSessionCore {
           error: err instanceof Error ? err.message : String(err),
         });
       }
+    }
+
+    // Conversation fast-path B (Fix 5): After an order is confirmed, answer closing remarks like
+    // "That sounds good", "Thanks", or "No, that's all" warmly without repeating "Order number N is already confirmed."
+    if (
+      this.orderTools?.getConfirmedOrder() &&
+      !ORDER_NUMBER_QUESTION_REGEX.test(redactedText) &&
+      !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
+      !this.hasStrongMenuItemMatch(redactedText)
+    ) {
+      const words = redactedText.split(/\s+/).filter(Boolean);
+      if (POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(redactedText) && words.length <= 10) {
+        const goodbye = `Thanks for calling ${this.ctx.restaurant.name}! Have a great day.`;
+        const playback = await recordAndSpeakSimpleReply(goodbye);
+        await this.closeSocketAfterAudioDrains("end_call", playback, { cancelOnBargeIn: true });
+        return;
+      }
+      if (POST_CONFIRM_CLOSING_ACK_REGEX.test(redactedText) && words.length <= 8) {
+        const ack = this.pickVariedLine([
+          "Glad to hear it! Anything else I can help with?",
+          "You're welcome! Anything else I can help with?",
+          "Sounds great — anything else I can help with?",
+        ]);
+        await recordAndSpeakSimpleReply(ack);
+        return;
+      }
+    }
+
+    // Conversation fast-path C (Fix 1): When the caller says they want to place a pickup order or
+    // says they know what they want (without naming a menu item yet), ask what they'd like to order —
+    // never offer to read the menu unprompted and never invent an unmentioned item.
+    if (
+      this.orderTools &&
+      this.orderTools.getCart().items.length === 0 &&
+      !this.orderTools.getPendingItemSelection() &&
+      !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
+      !this.hasStrongMenuItemMatch(redactedText) &&
+      (PICKUP_ORDER_INTENT_REGEX.test(redactedText) || KNOW_WHAT_I_WANT_REGEX.test(redactedText))
+    ) {
+      const opener = this.pickVariedLine([
+        "Sure, what would you like to order?",
+        "Go right ahead, what can I get started for you?",
+        "Of course, what would you like to order today?",
+      ]);
+      await recordAndSpeakSimpleReply(opener);
+      return;
     }
 
     // Standard LLM turn with deterministic tool-calling loop (Section 7 Step 7)
@@ -1144,30 +1527,44 @@ export class CallSessionCore {
           }
 
           let result: Awaited<ReturnType<OrderToolExecutor["execute"]>>;
-          try {
-            result = await this.orderTools.execute(tc, {
-              turnId: callerSeq,
-              callerText: redactedText,
-            });
-          } catch (toolErr) {
-            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-            logStructured("error", "tool.execution_error", {
-              restaurantId: this.ctx.restaurant.id,
-              callId: this.ctx.callId,
-              tool: tc.name,
-              round,
-              error: errMsg,
-            });
+          if (tc.name === "add_item" && !this.isAddItemMentionedOrInContext(tc.arguments ?? {})) {
+            const msg = "Go right ahead, what would you like to order?";
             result = {
               toolCallId: tc.id,
               name: tc.name,
               ok: false,
               data: {
-                code: "TOOL_EXECUTION_ERROR",
-                message: "Sorry, something went wrong saving that change. Could you try once more?",
-                error: "Sorry, something went wrong saving that change. Could you try once more?",
+                code: "UNMENTIONED_ITEM",
+                message: msg,
+                error: msg,
               },
             };
+          } else {
+            try {
+              result = await this.orderTools.execute(tc, {
+                turnId: callerSeq,
+                callerText: redactedText,
+              });
+            } catch (toolErr) {
+              const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+              logStructured("error", "tool.execution_error", {
+                restaurantId: this.ctx.restaurant.id,
+                callId: this.ctx.callId,
+                tool: tc.name,
+                round,
+                error: errMsg,
+              });
+              result = {
+                toolCallId: tc.id,
+                name: tc.name,
+                ok: false,
+                data: {
+                  code: "TOOL_EXECUTION_ERROR",
+                  message: "Sorry, something went wrong saving that change. Could you try once more?",
+                  error: "Sorry, something went wrong saving that change. Could you try once more?",
+                },
+              };
+            }
           }
 
           roundResults.push(result);
@@ -1448,12 +1845,23 @@ export class CallSessionCore {
       fillerAbortController.abort();
     }
 
-    // Final hard guard: never allow raw tool-call JSON to be spoken or stored as agent speech
-    const sanitized = sanitizeSpokenReply(finalReplyText);
+    // Final hard guard (Fix 3): never allow raw tool-call JSON, leaked internal reasoning/meta text
+    // ("caller's first name, which is unknown at this point, so we'l"), or truncated words to be spoken.
+    let contextualFallback = UNPARSEABLE_TOOL_FALLBACK_SPEECH;
+    if (this.orderTools && this.orderTools.getCart().items.length > 0 && !this.orderTools.getConfirmedOrder()) {
+      const state = this.orderTools.getCheckoutState(this.nowMs());
+      if (state === "needs_name") {
+        contextualFallback = "What name should I put the order under?";
+      } else if (state === "needs_pickup_time") {
+        contextualFallback = this.orderTools.getMissingCheckoutDetailPrompt(this.nowMs()).message;
+      }
+    }
+    const sanitized = sanitizeSpokenReply(finalReplyText, undefined, contextualFallback);
     if (sanitized.wasFallback) {
       logStructured("warn", "llm.blocked_json_speech_at_guard", {
         restaurantId: this.ctx.restaurant.id,
         callId: this.ctx.callId,
+        reason: sanitized.reason ?? "tool_json",
       });
     }
     finalReplyText = sanitized.text;
@@ -1461,6 +1869,22 @@ export class CallSessionCore {
 
     if (abortController.signal.aborted) return;
 
+    if (controlAction?.type === "transfer") {
+      this.outcome = "transfer";
+      this.transferReason = controlAction.reason;
+    }
+
+    const playback = await this.speakAgentReply(
+      finalReplyText,
+      callerEotMs,
+      llmStartMs,
+      abortController.signal,
+      executedToolLog.length > 0 ? executedToolLog : undefined,
+      breakdown
+    );
+
+    // I-02 & I-04: Always record the caller turn + executed tools, and record only the plausibly
+    // heard portion of the assistant reply (omit completely if cancelled before audio started).
     this.history.push({ role: "user", content: redactedText });
     for (const entry of executedToolLog) {
       const tcId = String(entry["id"] ?? crypto.randomUUID());
@@ -1485,22 +1909,14 @@ export class CallSessionCore {
         });
       }
     }
-    this.history.push({ role: "assistant", content: finalReplyText });
-    this.lastSpokenReply = finalReplyText;
-
-    if (controlAction?.type === "transfer") {
-      this.outcome = "transfer";
-      this.transferReason = controlAction.reason;
+    if (!playback.interrupted || playback.heardText.length > 0) {
+      const spokenForHistory = playback.interrupted ? playback.heardText : finalReplyText;
+      this.history.push({ role: "assistant", content: spokenForHistory });
+      this.lastSpokenReply = spokenForHistory;
+      if (this.activeAgentPlayback && this.activeAgentPlayback.turnId === playback.turnId) {
+        this.activeAgentPlayback.historyIndex = this.history.length - 1;
+      }
     }
-
-    const playback = await this.speakAgentReply(
-      finalReplyText,
-      callerEotMs,
-      llmStartMs,
-      abortController.signal,
-      executedToolLog.length > 0 ? executedToolLog : undefined,
-      breakdown
-    );
 
     if (controlAction?.type === "transfer") {
       await this.closeSocketAfterAudioDrains("transfer", playback, { cancelOnBargeIn: false });
@@ -2069,11 +2485,59 @@ export class CallSessionCore {
     throw lastError;
   }
 
+  private getFillerCacheKey(): string {
+    return `filler:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
+  }
+
+  private async prewarmFillerAudio(): Promise<void> {
+    const fillerKey = this.getFillerCacheKey();
+    const existing = this.cachedFillerAudio ?? this.deps.fillerAudioCache?.get(fillerKey) ?? null;
+    if (existing) {
+      this.cachedFillerAudio = existing;
+      return;
+    }
+    try {
+      const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
+        model: this.deps.config.ttsModel,
+        voice: this.deps.config.ttsVoice,
+        format: "mulaw",
+        rate: 8000,
+      });
+      this.metrics.addTtsChars(ttsRes.characters);
+      if (ttsRes.audio.byteLength > 0) {
+        this.cachedFillerAudio = ttsRes.audio;
+        if (this.deps.fillerAudioCache) {
+          if (this.deps.fillerAudioCache.size >= 16) {
+            const oldest = this.deps.fillerAudioCache.keys().next().value;
+            if (oldest) this.deps.fillerAudioCache.delete(oldest);
+          }
+          this.deps.fillerAudioCache.set(fillerKey, ttsRes.audio);
+        }
+      }
+    } catch {
+      // Best-effort prewarm; playFillerPhrase can still synthesize on demand
+    }
+  }
+
   private async playFillerPhrase(signal: AbortSignal, onSent?: () => void): Promise<void> {
     if (signal.aborted) return;
-    const fillerKey = `filler:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
+    const fillerKey = this.getFillerCacheKey();
     try {
       let audio = this.cachedFillerAudio ?? this.deps.fillerAudioCache?.get(fillerKey) ?? null;
+      if (!audio && this.fillerPrewarmPromise) {
+        await Promise.race([
+          this.fillerPrewarmPromise,
+          new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        if (signal.aborted) return;
+        audio = this.cachedFillerAudio ?? this.deps.fillerAudioCache?.get(fillerKey) ?? null;
+      }
       if (!audio) {
         const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
           model: this.deps.config.ttsModel,
@@ -2134,7 +2598,7 @@ export class CallSessionCore {
     const confirmed = this.orderTools.getConfirmedOrder();
     switch (state) {
       case "confirmed":
-        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Answer any follow-up briefly. Call end_call ONLY if the caller says goodbye or says they need nothing else.`;
+        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Do NOT repeat the order number unless the caller asks for it. Answer closing remarks like "that sounds good" or "thanks" warmly or ask "Anything else?", and call end_call only if they say goodbye or need nothing else.`;
       case "awaiting_confirmation":
         return "CHECKOUT STATE: awaiting_confirmation (read_back already delivered). If the caller confirms, call confirm_order(caller_confirmed=true) right away and do NOT call end_call. If they want a change, update the cart first.";
       case "needs_readback":
@@ -2301,11 +2765,23 @@ export class CallSessionCore {
       : groupSentencesForTts(replyText, 1200);
 
     if (chunks.length === 0) {
-      return { lastMarkName: null, totalAudioBytes: 0, interrupted: false };
+      return {
+        turnId: null,
+        lastMarkName: null,
+        totalAudioBytes: 0,
+        interrupted: false,
+        heardUntilMs: null,
+        heardText: "",
+      };
     }
 
     const agentSeq = this.turnSeq++;
+    const agentTurnId = crypto.randomUUID();
     const turnStartedMs = Math.max(0, this.nowMs() - this.startedAtMs);
+    const estimatedFullDurationMs = Math.max(
+      200,
+      Math.round((replyText.length / ESTIMATED_SPEECH_CHARS_PER_SEC) * 1000)
+    );
     let firstAudioSentMs: number | null = null;
     let firstTtsMs: number | null = null;
     let interrupted = false;
@@ -2319,6 +2795,15 @@ export class CallSessionCore {
       if (firstAudioSentMs === null) {
         firstAudioSentMs = this.nowMs();
         firstTtsMs = Math.max(0, firstAudioSentMs - ttsStartMs);
+        this.activeAgentPlayback = {
+          turnId: agentTurnId,
+          turnSeq: agentSeq,
+          historyIndex: -1,
+          fullText: replyText,
+          playbackStartMs: firstAudioSentMs,
+          totalAudioDurationMs: estimatedFullDurationMs,
+          bargeInAtMs: null,
+        };
       }
     };
 
@@ -2368,6 +2853,12 @@ export class CallSessionCore {
         this.activePlaybackMarkName = markName;
         this.deps.telephony.mark(this.socket, this.streamSid, markName);
       }
+      if (this.activeAgentPlayback && this.activeAgentPlayback.turnId === agentTurnId) {
+        this.activeAgentPlayback.totalAudioDurationMs = Math.max(
+          estimatedFullDurationMs,
+          Math.round(mulawDurationSeconds(totalAudioBytes) * 1000)
+        );
+      }
       lastSentMarkName = markName;
     };
 
@@ -2415,6 +2906,30 @@ export class CallSessionCore {
       }
     }
 
+    const totalAudioDurationMs = Math.max(
+      estimatedFullDurationMs,
+      Math.round(mulawDurationSeconds(totalAudioBytes) * 1000)
+    );
+    let heardUntilMs: number | null = null;
+    let heardText = replyText;
+
+    if (interrupted) {
+      if (firstAudioSentMs !== null) {
+        const bargeInAt =
+          this.activeAgentPlayback?.turnId === agentTurnId && this.activeAgentPlayback.bargeInAtMs !== null
+            ? this.activeAgentPlayback.bargeInAtMs
+            : this.nowMs();
+        heardUntilMs = Math.max(0, Math.min(totalAudioDurationMs, Math.round(bargeInAt - firstAudioSentMs)));
+        heardText = estimateHeardText(replyText, heardUntilMs, totalAudioDurationMs);
+      } else {
+        heardUntilMs = 0;
+        heardText = "";
+      }
+      if (this.activeAgentPlayback?.turnId === agentTurnId) {
+        this.activeAgentPlayback = null;
+      }
+    }
+
     const responseLatencyMs =
       firstAudioSentMs !== null ? Math.max(0, firstAudioSentMs - callerEotMs) : null;
 
@@ -2439,11 +2954,12 @@ export class CallSessionCore {
         tts_first_audio_ms: firstTtsMs,
         filler_played: breakdown?.fillerPlayed ?? false,
         interrupted,
+        heard_until_ms: heardUntilMs,
       });
     }
 
     await this.deps.store.recordCallTurn({
-      id: crypto.randomUUID(),
+      id: agentTurnId,
       callId: this.ctx.callId,
       restaurantId: this.ctx.restaurant.id,
       seq: agentSeq,
@@ -2454,16 +2970,19 @@ export class CallSessionCore {
       eotConfidence: null,
       eagerUsed: false,
       interrupted,
-      heardUntilMs: null,
+      heardUntilMs,
       responseLatencyMs,
       toolCalls: toolCalls ?? null,
       createdAt: new Date(this.nowMs()).toISOString(),
     });
 
     return {
+      turnId: agentTurnId,
       lastMarkName: lastSentMarkName,
       totalAudioBytes,
       interrupted,
+      heardUntilMs,
+      heardText,
     };
   }
 

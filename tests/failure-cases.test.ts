@@ -249,12 +249,24 @@ describe("Section 10 failure cases (Phase 2)", () => {
   it("handles noisy line: asks to repeat once, transfers after 2 consecutive low-confidence turns", async () => {
     const h = await setupHarness({});
 
-    h.flux.emit({ type: "turnEnd", text: "mumble mumble", confidence: 0.25, timestampMs: h.getClockMs() });
+    h.flux.emit({
+      type: "turnEnd",
+      text: "mumble mumble",
+      confidence: 0.25,
+      transcriptConfidence: 0.25,
+      timestampMs: h.getClockMs(),
+    });
     await h.core.flushPendingTurns();
     expect(h.spoken.some((s) => s.toLowerCase().includes("repeat"))).toBe(true);
     expect(h.core.getOutcome()).not.toBe("transfer");
 
-    h.flux.emit({ type: "turnEnd", text: "static crackle", confidence: 0.2, timestampMs: h.getClockMs() });
+    h.flux.emit({
+      type: "turnEnd",
+      text: "static crackle",
+      confidence: 0.2,
+      transcriptConfidence: 0.2,
+      timestampMs: h.getClockMs(),
+    });
     await h.core.flushPendingTurns();
     expect(h.core.getOutcome()).toBe("transfer");
     expect(h.core.getTransferReason()).toBe("repeated_misunderstanding");

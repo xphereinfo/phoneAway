@@ -122,24 +122,71 @@ export function searchMenu(
 }
 
 /**
- * Extracts menu item names and spoken nicknames as Flux keyterms (Section 10, 17).
+ * Extracts Flux keyterms spread across ALL menu categories within `maxKeyterms` (default 50, I-11):
+ * Pass 1 selects item names round-robin across every category (available items first) so later
+ * categories like Pizzas, Entrees, Sides, and Drinks are covered alongside Starters/Burgers.
+ * Pass 2 fills any remaining slots with spoken nicknames round-robin across items.
  */
 export function extractFluxKeyterms(menu: MenuSnapshotV1, maxKeyterms = 50): string[] {
+  if (maxKeyterms <= 0) return [];
   const seen = new Set<string>();
   const keyterms: string[] = [];
 
-  for (const item of menu.items) {
-    const candidates = [item.name, ...item.spokenNicknames];
-    for (const phrase of candidates) {
-      const trimmed = phrase.trim();
-      const key = trimmed.toLowerCase();
-      if (trimmed && !seen.has(key)) {
-        seen.add(key);
-        keyterms.push(trimmed);
-        if (keyterms.length >= maxKeyterms) return keyterms;
-      }
+  const pushUnique = (phrase: string): boolean => {
+    const trimmed = phrase.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) return false;
+    seen.add(key);
+    keyterms.push(trimmed);
+    return keyterms.length >= maxKeyterms;
+  };
+
+  // Group items by category sortOrder, prioritizing available items within each category
+  const sortedCategories = menu.categories.slice().sort((a, b) => a.sortOrder - b.sortOrder);
+  const buckets: MenuItem[][] = [];
+  const knownCategoryIds = new Set<string>();
+
+  for (const cat of sortedCategories) {
+    knownCategoryIds.add(cat.id);
+    const items = menu.items.filter((i) => i.categoryId === cat.id);
+    if (items.length > 0) {
+      const available = items.filter((i) => i.available && !i.is86);
+      const unavailable = items.filter((i) => !i.available || i.is86);
+      buckets.push([...available, ...unavailable]);
     }
   }
+  const uncategorized = menu.items.filter((i) => !knownCategoryIds.has(i.categoryId));
+  if (uncategorized.length > 0) {
+    buckets.push(uncategorized);
+  }
+
+  // Pass 1: Item names round-robin across all categories
+  const maxBucketLen = buckets.reduce((max, b) => Math.max(max, b.length), 0);
+  for (let idx = 0; idx < maxBucketLen; idx++) {
+    for (const bucket of buckets) {
+      const item = bucket[idx];
+      if (!item) continue;
+      if (pushUnique(item.name)) return keyterms;
+    }
+  }
+
+  // Pass 2: Spoken nicknames round-robin across items (when slots remain under maxKeyterms)
+  const allItemsRoundRobin: MenuItem[] = [];
+  for (let idx = 0; idx < maxBucketLen; idx++) {
+    for (const bucket of buckets) {
+      const item = bucket[idx];
+      if (item) allItemsRoundRobin.push(item);
+    }
+  }
+  const maxNicks = allItemsRoundRobin.reduce((max, it) => Math.max(max, it.spokenNicknames.length), 0);
+  for (let nIdx = 0; nIdx < maxNicks; nIdx++) {
+    for (const item of allItemsRoundRobin) {
+      const nick = item.spokenNicknames[nIdx];
+      if (!nick) continue;
+      if (pushUnique(nick)) return keyterms;
+    }
+  }
+
   return keyterms;
 }
 
@@ -283,10 +330,10 @@ export function buildMenuQaSystemPrompt(
 
   const systemPrompt = [
     `You are the warm, concise phone assistant for ${restaurant.name}.`,
-    `Speak naturally in 1–2 short sentences with contractions; vary phrasing, never repeat lines back to back, and never output JSON, markdown, bullets, parentheses, or semicolons.`,
+    `Speak naturally in 1–2 short sentences with contractions; never output JSON, markdown, bullets, reasoning, or placeholders.`,
     `Hours: ${openLine} Categories: ${categoryList}.`,
-    `Ordering steps: (1) Take items and ask for missing required choices (never guess defaults); (2) ask first name (set_name); (3) ask pickup time (set_pickup_time, scheduled during open hours when closed); (4) call read_back for items, total, and pickup time; (5) call confirm_order only after caller says yes, then confirm; (6) never call end_call with an unconfirmed draft unless caller asks to cancel or hang up.`,
-    `Rules: Quote only items/prices from MENU CONTEXT (no invented items or math). Speak prices as written. Never claim a name, pickup time, note, or order is saved/confirmed unless that tool returned ok:true; if a tool failed, ask only for what is missing. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup only (never take card numbers). For allergies, read listed text and add: "${ALLERGY_POLICY_LINE}"`,
+    `Ordering steps: (1) If caller wants to order or knows what they want, ask what they'd like (don't offer the menu unless asked; never add/ask about unmentioned items); (2) take items and ask missing required choices (never guess defaults), and save "extra sauce"/"no onions" as change_item(note); (3) ask real first name (set_name, never a placeholder); (4) ask pickup time (set_pickup_time); (5) call read_back only after name is known; (6) call confirm_order only after yes; (7) after confirm, answer "thanks"/"sounds good" warmly without repeating the order number unless asked; never call end_call on an unconfirmed draft unless caller cancels/hangs up.`,
+    `Rules: Quote only MENU CONTEXT items/prices (no invented items/math). Speak prices as written. Never claim a name, time, note, or order succeeded unless the tool returned ok:true. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup only (no card numbers). Allergies: read listed text and add: "${ALLERGY_POLICY_LINE}"`,
     `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,
   ].join("\n");
