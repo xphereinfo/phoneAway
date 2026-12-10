@@ -9,7 +9,7 @@ Billing rule: **free Cloudflare allowance only** during development (D1, PA-009)
 - **D1 (`DB`):** `phoneaway-staging-db` (`09c113f1-d6d2-47aa-870b-3d0f98a2038d`)
 - **KV (`KV`):** `phoneaway-staging` (`2cd2e54a293747bcada6d6bfd2a1381c`)
 - **R2:** Not enabled on this account yet (`r2_buckets` omitted from `wrangler.jsonc`). With no R2 binding, TTS audio caching is skipped (no cache) and call audio recording stays off while transcripts, orders, tickets, and telemetry work normally.
-- **LLM:** `LLM_MODEL` stays `"benchmark-pending"` until Step 6 measures the candidate models.
+- **LLM:** `LLM_MODEL` is set to `"@cf/meta/llama-3.3-70b-instruct-fp8-fast"` (Week 1 staging benchmark winner, PA-004) with `LLM_TIMEOUT_MS="4000"`.
 
 ---
 
@@ -99,7 +99,7 @@ npm run smoke:staging -- https://phoneaway-staging.<xphereinfo-subdomain>.worker
 Confirm `GET /health` returns:
 - `"service": "phoneAway"`
 - `"status": "ok"`
-- `"llmModel": "benchmark-pending"`
+- `"llmModel": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"`
 - `"recordingEnabled": false`
 
 Verify `/tickets` protection (must return `401` without auth, `200` with `Authorization: Bearer $ADMIN_TOKEN`):

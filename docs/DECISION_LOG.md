@@ -44,7 +44,7 @@ This log records Mahmudul Hoque's twelve decisions (`D1`–`D12`) and five high-
 | **PA-001** | Separate private repo and service | Build in `xphereinfo/phoneAway` (private) on the existing XphereInfo Cloudflare account (D3); connect to Tap Away later only via the versioned interface in Section 6.4. |
 | **PA-002** | Build our own voice pipeline on Cloudflare (Option A) | Twilio Media Streams, Edge Worker, one Durable Object per call, Flux, benchmarked Workers AI LLM, Aura-2 — each behind an adapter. |
 | **PA-003** | Twilio for telephony in the test, behind an adapter | Upgraded Twilio account with one local number (D2); all Twilio specifics isolated inside the telephony adapter. |
-| **PA-004** | Flux to listen, Aura-2 to speak, model by benchmark | `@cf/deepgram/flux` + `@cf/deepgram/aura-2-en` (`aura-1` for cheap runs); pick LLM in Week 1 via benchmark on tool-call accuracy, TTFT, and neurons per turn. |
+| **PA-004** | Flux to listen, Aura-2 to speak, model by benchmark | `@cf/deepgram/flux` + `@cf/deepgram/aura-2-en` (`aura-1` for cheap runs); Week 1 staging benchmark selected `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (see note below). |
 | **PA-005** | Number identifies restaurant; menu stored as versioned snapshots | Called number maps to one restaurant location; active `menu.v1` snapshot loaded at call start; version recorded on every order. |
 | **PA-006** | Deterministic order engine; the model never prices | Cart, prices, modifiers, tax, hours, 86, and read-back are ordinary code. Model acts only via validated tools. |
 | **PA-007** | No payment on the call | Pay at pickup only. Never collect or store card numbers by voice; redact card-like digit runs from transcripts and logs. |
@@ -52,3 +52,11 @@ This log records Mahmudul Hoque's twelve decisions (`D1`–`D12`) and five high-
 | **PA-009** | Workers Paid when ready to test the product | Stay on free Cloudflare allowance during development; upgrade shared account only when ready to test (D1). |
 | **PA-010** | Recordings with notice; 30-day retention | Recording notice + brief automated-assistant line in greeting (D8); stereo WAV in R2; 30-day deletion except consented evaluation calls (D12). |
 | **PA-011** | Use the existing XphereInfo Cloudflare account | Shared Cloudflare account with Tap Away and website (D3); keep phoneAway usage visible separately; report any quota clash before billing changes. |
+
+---
+
+## PA-004 Benchmark Selection Note (Recorded 9 December 2026)
+
+- **Selected model (`LLM_MODEL`):** `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (approved by Mahmudul after staging `POST /admin/benchmark` runs: **5/5** menu Q&A accuracy and tool-call check passed twice).
+- **Live-call LLM timeout (`LLM_TIMEOUT_MS`):** Raised from `1500 ms` to configurable `LLM_TIMEOUT_MS=4000` after measured Llama tool-call (~2222 ms) and menu Q&A (up to ~2200 ms) turns, keeping the existing retry-once + `"One moment."` filler behavior when exceeded.
+- **Duplicate `add_item` safeguard:** Because Llama emitted duplicate `add_item` tool calls for one request during the benchmark, `OrderToolExecutor` deduplicates identical `add_item` calls within the same caller turn (or matching `idempotency_key`) by returning the current cart without adding a duplicate, while allowing genuine repeat orders in later turns.
