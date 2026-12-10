@@ -68,6 +68,15 @@ export interface CallTurnRecord {
   createdAt: string;
 }
 
+export interface CallTurnReviewRecord {
+  callId: string;
+  turnId: string;
+  restaurantId: string;
+  actedDifferently: string | null;
+  placeToImprove: string | null;
+  updatedAt: string;
+}
+
 export interface CallRecord {
   id: string;
   restaurantId: string;

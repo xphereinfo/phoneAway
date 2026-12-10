@@ -242,7 +242,7 @@ describe("Tickets authentication (/tickets, /tickets/:id, /tickets/login)", () =
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Strict");
-    expect(setCookie).toContain("Path=/tickets");
+    expect(setCookie).toContain("Path=/;");
     expect(setCookie).toContain(`Max-Age=${ADMIN_SESSION_TTL_SECONDS}`);
     expect(setCookie).not.toContain(secretToken);
 

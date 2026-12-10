@@ -34,7 +34,7 @@ npx wrangler whoami
 npx wrangler d1 migrations apply phoneaway-staging-db --remote
 ```
 
-This applies `migrations/0001_initial_schema.sql` (all 12 Section 13 tables and indexes).
+This applies `migrations/0001_initial_schema.sql` (all 12 Section 13 tables and indexes) and `migrations/0002_transcript_review_notes.sql` (`call_turn_review` for `/phoneAwayTranscriptLog`).
 
 ---
 

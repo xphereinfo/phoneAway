@@ -88,9 +88,11 @@ export async function mintAdminSessionCookieValue(
 
 /**
  * Formats the `Set-Cookie` header with HttpOnly, Secure, SameSite=Strict, and 12h Max-Age.
+ * Path=/ allows the signed session cookie to cover both `/tickets` and `/phoneAwayTranscriptLog`
+ * (API routes like `/admin/benchmark` explicitly pass `allowCookie: false`).
  */
 export function buildAdminSessionSetCookieHeader(cookieValue: string): string {
-  return `${ADMIN_SESSION_COOKIE_NAME}=${cookieValue}; HttpOnly; Secure; SameSite=Strict; Path=/tickets; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`;
+  return `${ADMIN_SESSION_COOKIE_NAME}=${cookieValue}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`;
 }
 
 /**
@@ -161,20 +163,33 @@ export async function verifyAdminAuth(
 }
 
 /**
- * Prevents open redirects after `/tickets/login` by allowing only relative `/tickets` paths.
+ * Prevents open redirects after `/tickets/login` by allowing only relative `/tickets`
+ * or `/phoneAwayTranscriptLog` paths.
  */
 export function sanitizeTicketsRedirect(next: string | null | undefined): string {
   if (!next) return "/tickets";
   const trimmed = next.trim();
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\r") ||
+    trimmed.includes("\n")
+  ) {
+    return "/tickets";
+  }
   const isTicketsPath =
     trimmed === "/tickets" ||
     trimmed.startsWith("/tickets/") ||
     trimmed.startsWith("/tickets?");
+  const isTranscriptLogPath =
+    trimmed === "/phoneAwayTranscriptLog" ||
+    trimmed.startsWith("/phoneAwayTranscriptLog/") ||
+    trimmed.startsWith("/phoneAwayTranscriptLog?");
   const isLoginPath =
     trimmed === "/tickets/login" ||
     trimmed.startsWith("/tickets/login?") ||
     trimmed.startsWith("/tickets/login/");
-  if (isTicketsPath && !isLoginPath && !trimmed.startsWith("//")) {
+  if ((isTicketsPath || isTranscriptLogPath) && !isLoginPath) {
     return trimmed;
   }
   return "/tickets";

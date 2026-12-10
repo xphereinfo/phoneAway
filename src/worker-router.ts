@@ -27,6 +27,12 @@ import {
   renderTicketListHtml,
   renderTicketLoginHtml,
 } from "./tickets/ticket-view.js";
+import {
+  buildCallListRows,
+  formatNewYorkTime,
+  renderTranscriptCallDetailHtml,
+  renderTranscriptCallListHtml,
+} from "./transcript-log/transcript-view.js";
 import type { RuntimeConfig } from "./types/env.js";
 
 const DEFAULT_TEST_RESTAURANT_ID = "11111111-1111-4111-8111-111111111111";
@@ -38,7 +44,7 @@ export interface WorkerRouterDeps {
   twilioAuthToken?: string;
   streamTokenSecret: string;
   callerHashSalt: string;
-  /** Worker secret ADMIN_TOKEN protecting `/tickets` and `/admin/*` routes (never logged). */
+  /** Worker secret ADMIN_TOKEN protecting `/tickets`, `/phoneAwayTranscriptLog`, and `/admin/*` routes (never logged). */
   adminToken?: string;
   /** Optional LLM adapter for `POST /admin/benchmark`. */
   llm?: LlmAdapter;
@@ -52,13 +58,15 @@ export interface WorkerRouterDeps {
 /**
  * Stateless Edge Worker request router (Section 6.1, Steps 1–4 & Step 12–13):
  * - GET  /health
- * - POST /webhooks/twilio/voice   (verify signature, map `To` -> restaurant, budget guard, mint 60s token as `<Parameter name="t"/>`, return TwiML)
- * - GET  /call/:callSid           (verify known CallSid, forward WebSocket upgrade to CallSession DO; token verified on `start`)
- * - POST /webhooks/twilio/action  (return <Dial> on transfer or <Hangup/>)
- * - POST /webhooks/twilio/status  (deduplicated call status callback + fallback finalization)
- * - GET/POST /tickets/login       (browser login form setting 12h signed cookie)
- * - GET  /tickets & /tickets/:id  (ADMIN_TOKEN protected paginated reviewer tickets)
- * - POST /admin/benchmark         (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
+ * - POST /webhooks/twilio/voice            (verify signature, map `To` -> restaurant, budget guard, mint 60s token as `<Parameter name="t"/>`, return TwiML)
+ * - GET  /call/:callSid                    (verify known CallSid, forward WebSocket upgrade to CallSession DO; token verified on `start`)
+ * - POST /webhooks/twilio/action           (return <Dial> on transfer or <Hangup/>)
+ * - POST /webhooks/twilio/status           (deduplicated call status callback + fallback finalization)
+ * - GET/POST /tickets/login                (browser login form setting 12h signed cookie)
+ * - GET  /tickets & /tickets/:id           (ADMIN_TOKEN protected paginated reviewer tickets)
+ * - GET  /phoneAwayTranscriptLog & /:id    (ADMIN_TOKEN protected staging transcript review log)
+ * - POST /phoneAwayTranscriptLog/:id/review (save per-turn review notes into `call_turn_review`)
+ * - POST /admin/benchmark                  (ADMIN_TOKEN protected Week 1 LLM benchmark with daily neuron budget guard)
  */
 export async function handleWorkerFetch(
   request: Request,
@@ -475,6 +483,217 @@ export async function handleWorkerFetch(
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
       },
+    });
+  }
+
+  // Staging Transcript Review Log (/phoneAwayTranscriptLog)
+  // Protected with the same ADMIN_TOKEN + 12h signed cookie from /tickets/login.
+  // Signed-out browser visitors are redirected to /tickets/login?next=... and return after signing in.
+  // Reads only from `call` and `call_turn`; review notes save exclusively to `call_turn_review`.
+  const isTranscriptLogRoute =
+    url.pathname === "/phoneAwayTranscriptLog" ||
+    url.pathname.startsWith("/phoneAwayTranscriptLog/");
+  if (isTranscriptLogRoute) {
+    const auth = await verifyAdminAuth(request, deps.adminToken, {
+      allowCookie: true,
+      nowMs: nowMs(),
+    });
+    if (!auth.ok) {
+      const wantsJson = (request.headers.get("Accept") ?? "").includes("application/json");
+      const hasAuthHeader = request.headers.has("Authorization");
+      if (request.method === "GET" && !wantsJson && !hasAuthHeader) {
+        const nextTarget = `${url.pathname}${url.search}`;
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `/tickets/login?next=${encodeURIComponent(nextTarget)}`,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      return new Response(
+        "Unauthorized. Sign in at /tickets/login or pass Authorization: Bearer <token>.",
+        {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": 'Bearer realm="phoneAway"',
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    const access = verifyReviewerAccess(request, {
+      requireCloudflareAccess: deps.config.requireCloudflareAccess,
+      allowedEmailSuffix: deps.config.cfAccessAllowedEmailSuffix,
+    });
+    if (!access.allowed) {
+      return new Response(access.reason ?? "Unauthorized", {
+        status: 401,
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
+
+    // List view: GET /phoneAwayTranscriptLog (and trailing slash)
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/phoneAwayTranscriptLog" || url.pathname === "/phoneAwayTranscriptLog/")
+    ) {
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? "20") || 20));
+      const offset = Math.max(0, Number(url.searchParams.get("offset") ?? "0") || 0);
+      const page = await deps.store.listCallsForTranscriptLog(limit, offset);
+      const rows = buildCallListRows(page.calls, page.turnsByCallId, page.reviewsByCallId);
+
+      if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+        return Response.json(
+          { limit, offset, total: page.total, calls: rows },
+          { headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      return new Response(
+        renderTranscriptCallListHtml(rows, { limit, offset, total: page.total }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    const suffix = url.pathname.slice("/phoneAwayTranscriptLog/".length);
+    const segments = suffix.split("/").filter((s) => s.length > 0);
+
+    // Save review notes: POST /phoneAwayTranscriptLog/:callId/review
+    if (request.method === "POST" && segments.length === 2 && segments[1] === "review") {
+      let callId: string;
+      try {
+        callId = decodeURIComponent(segments[0]!);
+      } catch {
+        return new Response("Invalid callId", {
+          status: 400,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      let turnId = "";
+      let actedDifferently: string | null | undefined = undefined;
+      let placeToImprove: string | null | undefined = undefined;
+      const contentType = request.headers.get("Content-Type") ?? "";
+
+      if (contentType.includes("application/json")) {
+        try {
+          const body = (await request.json()) as {
+            turnId?: unknown;
+            actedDifferently?: unknown;
+            placeToImprove?: unknown;
+          };
+          if (typeof body.turnId === "string") turnId = body.turnId.trim();
+          if (typeof body.actedDifferently === "string" || body.actedDifferently === null) {
+            actedDifferently = body.actedDifferently;
+          }
+          if (typeof body.placeToImprove === "string" || body.placeToImprove === null) {
+            placeToImprove = body.placeToImprove;
+          }
+        } catch {
+          return Response.json(
+            { error: "invalid_json_body" },
+            { status: 400, headers: { "Cache-Control": "no-store" } }
+          );
+        }
+      } else {
+        const form = new URLSearchParams(await request.text());
+        turnId = (form.get("turnId") ?? "").trim();
+        if (form.has("actedDifferently")) {
+          actedDifferently = form.get("actedDifferently") ?? "";
+        }
+        if (form.has("placeToImprove")) {
+          placeToImprove = form.get("placeToImprove") ?? "";
+        }
+      }
+
+      if (!turnId) {
+        return new Response("turnId is required", {
+          status: 400,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      const saved = await deps.store.upsertCallTurnReview({
+        callId,
+        turnId,
+        actedDifferently,
+        placeToImprove,
+        updatedAt: new Date(nowMs()).toISOString(),
+      });
+      if (!saved) {
+        return new Response("Turn not found for call", {
+          status: 404,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+        return Response.json(
+          {
+            ok: true,
+            review: saved,
+            updatedAtDisplay: formatNewYorkTime(saved.updatedAt),
+          },
+          { status: 200, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: `/phoneAwayTranscriptLog/${encodeURIComponent(callId)}#turn-${encodeURIComponent(turnId)}`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    // Call detail view: GET /phoneAwayTranscriptLog/:callId
+    if (request.method === "GET" && segments.length === 1) {
+      let callId: string;
+      try {
+        callId = decodeURIComponent(segments[0]!);
+      } catch {
+        return new Response("Invalid callId", {
+          status: 400,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      const detail = await deps.store.getCallTranscriptDetail(callId);
+      if (!detail) {
+        return new Response("Call not found", {
+          status: 404,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      if ((request.headers.get("Accept") ?? "").includes("application/json")) {
+        return Response.json(detail, { headers: { "Cache-Control": "no-store" } });
+      }
+
+      return new Response(
+        renderTranscriptCallDetailHtml(detail.call, detail.turns, detail.reviews),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "Cache-Control": "no-store" },
     });
   }
 

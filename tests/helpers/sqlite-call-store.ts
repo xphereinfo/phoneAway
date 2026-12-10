@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
@@ -6,11 +6,15 @@ import type {
   CallFinalizationUpdate,
   CallStore,
   RestaurantLookupResult,
+  TranscriptCallDetail,
+  TranscriptCallListPage,
+  UpsertCallTurnReviewInput,
 } from "../../src/storage/call-store.js";
 import type {
   CallOutcome,
   CallRecord,
   CallTurnRecord,
+  CallTurnReviewRecord,
   CartItem,
   CartItemModifier,
   ConfirmedOrder,
@@ -21,7 +25,7 @@ import type {
 
 /**
  * Test implementation of `CallStore` backed by real SQLite (`node:sqlite`)
- * running the actual `migrations/0001_initial_schema.sql` schema.
+ * running the actual `migrations/*.sql` schema files in order.
  */
 export class SqliteCallStore implements CallStore {
   private readonly greetingCache = new Map<string, Uint8Array>();
@@ -30,11 +34,14 @@ export class SqliteCallStore implements CallStore {
 
   static async create(): Promise<SqliteCallStore> {
     const db = new DatabaseSync(":memory:");
-    const sql = await readFile(
-      resolve(process.cwd(), "migrations/0001_initial_schema.sql"),
-      "utf8"
-    );
-    db.exec(sql);
+    const migrationsDir = resolve(process.cwd(), "migrations");
+    const files = (await readdir(migrationsDir))
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    for (const file of files) {
+      const sql = await readFile(resolve(migrationsDir, file), "utf8");
+      db.exec(sql);
+    }
     db.exec("PRAGMA foreign_keys = ON;");
     return new SqliteCallStore(db);
   }
@@ -640,6 +647,234 @@ export class SqliteCallStore implements CallStore {
       )
       .all(restaurantId, safeLimit, safeOffset) as Array<Record<string, unknown>>;
     return rows.map((r) => this.hydrateOrder(r));
+  }
+
+  private mapCallRow(row: Record<string, unknown>): CallRecord {
+    return {
+      id: String(row["id"]),
+      restaurantId: String(row["restaurant_id"]),
+      phoneNumberId: String(row["phone_number_id"]),
+      provider: row["provider"] as CallRecord["provider"],
+      providerCallId: String(row["provider_call_id"]),
+      fromHash: String(row["from_hash"]),
+      fromMasked: String(row["from_masked"]),
+      forwardedFromMasked: (row["forwarded_from_masked"] as string | null) ?? null,
+      startedAt: String(row["started_at"]),
+      answeredAt: (row["answered_at"] as string | null) ?? null,
+      endedAt: (row["ended_at"] as string | null) ?? null,
+      durationS: (row["duration_s"] as number | null) ?? null,
+      outcome: (row["outcome"] as CallOutcome | null) ?? null,
+      transferReason: (row["transfer_reason"] as string | null) ?? null,
+      menuSnapshotId: (row["menu_snapshot_id"] as string | null) ?? null,
+      sttModel: String(row["stt_model"]),
+      llmModel: String(row["llm_model"]),
+      ttsModel: String(row["tts_model"]),
+      voice: String(row["voice"]),
+      configVersion: String(row["config_version"]),
+      latencyP50Ms: (row["latency_p50_ms"] as number | null) ?? null,
+      latencyP95Ms: (row["latency_p95_ms"] as number | null) ?? null,
+      bargeIns: Number(row["barge_ins"] ?? 0),
+      falseBargeIns: Number(row["false_barge_ins"] ?? 0),
+      neuronsUsed: Number(row["neurons_used"] ?? 0),
+      estCostMicrousd: Number(row["est_cost_microusd"] ?? 0),
+      recordingR2Key: (row["recording_r2_key"] as string | null) ?? null,
+      retentionUntil: (row["retention_until"] as string | null) ?? null,
+      evalConsent: Number(row["eval_consent"] ?? 0) === 1,
+      createdAt: String(row["created_at"]),
+    };
+  }
+
+  private mapCallTurnRow(row: Record<string, unknown>): CallTurnRecord {
+    let toolCalls: unknown[] | null = null;
+    const rawTools = row["tool_calls"];
+    if (typeof rawTools === "string" && rawTools.trim() !== "") {
+      try {
+        const parsed: unknown = JSON.parse(rawTools);
+        toolCalls = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        toolCalls = null;
+      }
+    }
+    return {
+      id: String(row["id"]),
+      callId: String(row["call_id"]),
+      restaurantId: String(row["restaurant_id"]),
+      seq: Number(row["seq"]),
+      speaker: row["speaker"] as CallTurnRecord["speaker"],
+      textRedacted: String(row["text_redacted"] ?? ""),
+      startedMs: Number(row["started_ms"] ?? 0),
+      endedMs: (row["ended_ms"] as number | null) ?? null,
+      eotConfidence: (row["eot_confidence"] as number | null) ?? null,
+      eagerUsed: Number(row["eager_used"] ?? 0) === 1,
+      interrupted: Number(row["interrupted"] ?? 0) === 1,
+      heardUntilMs: (row["heard_until_ms"] as number | null) ?? null,
+      responseLatencyMs: (row["response_latency_ms"] as number | null) ?? null,
+      toolCalls,
+      createdAt: String(row["created_at"]),
+    };
+  }
+
+  private mapCallTurnReviewRow(row: Record<string, unknown>): CallTurnReviewRecord {
+    return {
+      callId: String(row["call_id"]),
+      turnId: String(row["turn_id"]),
+      restaurantId: String(row["restaurant_id"]),
+      actedDifferently: (row["acted_differently"] as string | null) ?? null,
+      placeToImprove: (row["place_to_improve"] as string | null) ?? null,
+      updatedAt: String(row["updated_at"]),
+    };
+  }
+
+  async listCallsForTranscriptLog(limit: number, offset: number): Promise<TranscriptCallListPage> {
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM call`)
+      .get() as { total: number } | undefined;
+    const total = Number(countRow?.total ?? 0);
+
+    const callRows = this.db
+      .prepare(
+        `SELECT * FROM call
+         ORDER BY started_at DESC, created_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(safeLimit, safeOffset) as Array<Record<string, unknown>>;
+
+    const calls = callRows.map((r) => this.mapCallRow(r));
+    const turnsByCallId: Record<string, CallTurnRecord[]> = {};
+    const reviewsByCallId: Record<string, CallTurnReviewRecord[]> = {};
+
+    if (calls.length === 0) {
+      return { calls, total, turnsByCallId, reviewsByCallId };
+    }
+
+    const callIds = calls.map((c) => c.id);
+    const placeholders = callIds.map(() => "?").join(", ");
+
+    const turnRows = this.db
+      .prepare(
+        `SELECT * FROM call_turn
+         WHERE call_id IN (${placeholders})
+         ORDER BY call_id ASC, seq ASC`
+      )
+      .all(...callIds) as Array<Record<string, unknown>>;
+
+    for (const row of turnRows) {
+      const turn = this.mapCallTurnRow(row);
+      const list = turnsByCallId[turn.callId] ?? [];
+      list.push(turn);
+      turnsByCallId[turn.callId] = list;
+    }
+
+    const reviewRows = this.db
+      .prepare(
+        `SELECT * FROM call_turn_review
+         WHERE call_id IN (${placeholders})`
+      )
+      .all(...callIds) as Array<Record<string, unknown>>;
+
+    for (const row of reviewRows) {
+      const review = this.mapCallTurnReviewRow(row);
+      const list = reviewsByCallId[review.callId] ?? [];
+      list.push(review);
+      reviewsByCallId[review.callId] = list;
+    }
+
+    return { calls, total, turnsByCallId, reviewsByCallId };
+  }
+
+  async getCallTranscriptDetail(callId: string): Promise<TranscriptCallDetail | null> {
+    const callRow = this.db
+      .prepare(`SELECT * FROM call WHERE id = ? LIMIT 1`)
+      .get(callId) as Record<string, unknown> | undefined;
+    if (!callRow) return null;
+
+    const turnRows = this.db
+      .prepare(
+        `SELECT * FROM call_turn
+         WHERE call_id = ?
+         ORDER BY seq ASC`
+      )
+      .all(callId) as Array<Record<string, unknown>>;
+
+    const reviewRows = this.db
+      .prepare(
+        `SELECT * FROM call_turn_review
+         WHERE call_id = ?`
+      )
+      .all(callId) as Array<Record<string, unknown>>;
+
+    return {
+      call: this.mapCallRow(callRow),
+      turns: turnRows.map((r) => this.mapCallTurnRow(r)),
+      reviews: reviewRows.map((r) => this.mapCallTurnReviewRow(r)),
+    };
+  }
+
+  async upsertCallTurnReview(
+    input: UpsertCallTurnReviewInput
+  ): Promise<CallTurnReviewRecord | null> {
+    const turnRow = this.db
+      .prepare(
+        `SELECT id, call_id, restaurant_id
+         FROM call_turn
+         WHERE id = ? AND call_id = ?
+         LIMIT 1`
+      )
+      .get(input.turnId, input.callId) as
+      | { id: string; call_id: string; restaurant_id: string }
+      | undefined;
+    if (!turnRow) return null;
+
+    const existing = this.db
+      .prepare(
+        `SELECT acted_differently, place_to_improve
+         FROM call_turn_review
+         WHERE call_id = ? AND turn_id = ?
+         LIMIT 1`
+      )
+      .get(input.callId, input.turnId) as
+      | { acted_differently: string | null; place_to_improve: string | null }
+      | undefined;
+
+    const actedDifferently =
+      input.actedDifferently !== undefined
+        ? input.actedDifferently
+        : (existing?.acted_differently ?? null);
+    const placeToImprove =
+      input.placeToImprove !== undefined
+        ? input.placeToImprove
+        : (existing?.place_to_improve ?? null);
+
+    this.db
+      .prepare(
+        `INSERT INTO call_turn_review (
+           call_id, turn_id, restaurant_id, acted_differently, place_to_improve, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(call_id, turn_id) DO UPDATE SET
+           acted_differently = excluded.acted_differently,
+           place_to_improve = excluded.place_to_improve,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        turnRow.call_id,
+        turnRow.id,
+        turnRow.restaurant_id,
+        actedDifferently,
+        placeToImprove,
+        input.updatedAt
+      );
+
+    return {
+      callId: turnRow.call_id,
+      turnId: turnRow.id,
+      restaurantId: turnRow.restaurant_id,
+      actedDifferently,
+      placeToImprove,
+      updatedAt: input.updatedAt,
+    };
   }
 
   close(): void {

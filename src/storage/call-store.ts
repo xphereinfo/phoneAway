@@ -2,6 +2,7 @@ import type {
   CallOutcome,
   CallRecord,
   CallTurnRecord,
+  CallTurnReviewRecord,
   CartItem,
   CartItemModifier,
   ConfirmedOrder,
@@ -31,6 +32,27 @@ export interface BenchmarkUsageDelta {
   inputTokens: number;
   outputTokens: number;
   neurons: number;
+  updatedAt: string;
+}
+
+export interface TranscriptCallListPage {
+  calls: CallRecord[];
+  total: number;
+  turnsByCallId: Record<string, CallTurnRecord[]>;
+  reviewsByCallId: Record<string, CallTurnReviewRecord[]>;
+}
+
+export interface TranscriptCallDetail {
+  call: CallRecord;
+  turns: CallTurnRecord[];
+  reviews: CallTurnReviewRecord[];
+}
+
+export interface UpsertCallTurnReviewInput {
+  callId: string;
+  turnId: string;
+  actedDifferently?: string | null;
+  placeToImprove?: string | null;
   updatedAt: string;
 }
 
@@ -72,6 +94,11 @@ export interface CallStore {
   ): Promise<void>;
   getOrderById(orderId: string, restaurantId: string): Promise<ConfirmedOrder | null>;
   listOrders(restaurantId: string, limit: number, offset: number): Promise<ConfirmedOrder[]>;
+
+  // Transcript review log (/phoneAwayTranscriptLog): read-only over call/call_turn, writes only call_turn_review
+  listCallsForTranscriptLog(limit: number, offset: number): Promise<TranscriptCallListPage>;
+  getCallTranscriptDetail(callId: string): Promise<TranscriptCallDetail | null>;
+  upsertCallTurnReview(input: UpsertCallTurnReviewInput): Promise<CallTurnReviewRecord | null>;
 }
 
 interface RestaurantRow {
@@ -107,6 +134,84 @@ function mapRestaurantRow(row: RestaurantRow): Restaurant {
     tapawayTenantId: row.tapaway_tenant_id,
     tapawayLocationId: row.tapaway_location_id,
     createdAt: row.created_at,
+  };
+}
+
+function parseToolCalls(raw: unknown): unknown[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return null;
+  }
+}
+
+function mapCallRow(row: Record<string, unknown>): CallRecord {
+  return {
+    id: String(row["id"]),
+    restaurantId: String(row["restaurant_id"]),
+    phoneNumberId: String(row["phone_number_id"]),
+    provider: row["provider"] as CallRecord["provider"],
+    providerCallId: String(row["provider_call_id"]),
+    fromHash: String(row["from_hash"]),
+    fromMasked: String(row["from_masked"]),
+    forwardedFromMasked: (row["forwarded_from_masked"] as string | null) ?? null,
+    startedAt: String(row["started_at"]),
+    answeredAt: (row["answered_at"] as string | null) ?? null,
+    endedAt: (row["ended_at"] as string | null) ?? null,
+    durationS: (row["duration_s"] as number | null) ?? null,
+    outcome: (row["outcome"] as CallOutcome | null) ?? null,
+    transferReason: (row["transfer_reason"] as string | null) ?? null,
+    menuSnapshotId: (row["menu_snapshot_id"] as string | null) ?? null,
+    sttModel: String(row["stt_model"]),
+    llmModel: String(row["llm_model"]),
+    ttsModel: String(row["tts_model"]),
+    voice: String(row["voice"]),
+    configVersion: String(row["config_version"]),
+    latencyP50Ms: (row["latency_p50_ms"] as number | null) ?? null,
+    latencyP95Ms: (row["latency_p95_ms"] as number | null) ?? null,
+    bargeIns: Number(row["barge_ins"] ?? 0),
+    falseBargeIns: Number(row["false_barge_ins"] ?? 0),
+    neuronsUsed: Number(row["neurons_used"] ?? 0),
+    estCostMicrousd: Number(row["est_cost_microusd"] ?? 0),
+    recordingR2Key: (row["recording_r2_key"] as string | null) ?? null,
+    retentionUntil: (row["retention_until"] as string | null) ?? null,
+    evalConsent: Number(row["eval_consent"] ?? 0) === 1,
+    createdAt: String(row["created_at"]),
+  };
+}
+
+function mapCallTurnRow(row: Record<string, unknown>): CallTurnRecord {
+  return {
+    id: String(row["id"]),
+    callId: String(row["call_id"]),
+    restaurantId: String(row["restaurant_id"]),
+    seq: Number(row["seq"]),
+    speaker: row["speaker"] as CallTurnRecord["speaker"],
+    textRedacted: String(row["text_redacted"] ?? ""),
+    startedMs: Number(row["started_ms"] ?? 0),
+    endedMs: (row["ended_ms"] as number | null) ?? null,
+    eotConfidence: (row["eot_confidence"] as number | null) ?? null,
+    eagerUsed: Number(row["eager_used"] ?? 0) === 1,
+    interrupted: Number(row["interrupted"] ?? 0) === 1,
+    heardUntilMs: (row["heard_until_ms"] as number | null) ?? null,
+    responseLatencyMs: (row["response_latency_ms"] as number | null) ?? null,
+    toolCalls: parseToolCalls(row["tool_calls"]),
+    createdAt: String(row["created_at"]),
+  };
+}
+
+function mapCallTurnReviewRow(row: Record<string, unknown>): CallTurnReviewRecord {
+  return {
+    callId: String(row["call_id"]),
+    turnId: String(row["turn_id"]),
+    restaurantId: String(row["restaurant_id"]),
+    actedDifferently: (row["acted_differently"] as string | null) ?? null,
+    placeToImprove: (row["place_to_improve"] as string | null) ?? null,
+    updatedAt: String(row["updated_at"]),
   };
 }
 
@@ -692,5 +797,172 @@ export class D1KvCallStore implements CallStore {
       orders.push(await this.hydrateOrder(r));
     }
     return orders;
+  }
+
+  async listCallsForTranscriptLog(limit: number, offset: number): Promise<TranscriptCallListPage> {
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+
+    const countRow = await this.db
+      .prepare(`SELECT COUNT(*) AS total FROM call`)
+      .first<{ total: number }>();
+    const total = Number(countRow?.total ?? 0);
+
+    const callRows = (
+      await this.db
+        .prepare(
+          `SELECT * FROM call
+           ORDER BY started_at DESC, created_at DESC, id DESC
+           LIMIT ? OFFSET ?`
+        )
+        .bind(safeLimit, safeOffset)
+        .all<Record<string, unknown>>()
+    ).results;
+
+    const calls = callRows.map(mapCallRow);
+    const turnsByCallId: Record<string, CallTurnRecord[]> = {};
+    const reviewsByCallId: Record<string, CallTurnReviewRecord[]> = {};
+
+    if (calls.length === 0) {
+      return { calls, total, turnsByCallId, reviewsByCallId };
+    }
+
+    const callIds = calls.map((c) => c.id);
+    const placeholders = callIds.map(() => "?").join(", ");
+
+    const turnRows = (
+      await this.db
+        .prepare(
+          `SELECT * FROM call_turn
+           WHERE call_id IN (${placeholders})
+           ORDER BY call_id ASC, seq ASC`
+        )
+        .bind(...callIds)
+        .all<Record<string, unknown>>()
+    ).results;
+
+    for (const row of turnRows) {
+      const turn = mapCallTurnRow(row);
+      const list = turnsByCallId[turn.callId] ?? [];
+      list.push(turn);
+      turnsByCallId[turn.callId] = list;
+    }
+
+    const reviewRows = (
+      await this.db
+        .prepare(
+          `SELECT * FROM call_turn_review
+           WHERE call_id IN (${placeholders})`
+        )
+        .bind(...callIds)
+        .all<Record<string, unknown>>()
+    ).results;
+
+    for (const row of reviewRows) {
+      const review = mapCallTurnReviewRow(row);
+      const list = reviewsByCallId[review.callId] ?? [];
+      list.push(review);
+      reviewsByCallId[review.callId] = list;
+    }
+
+    return { calls, total, turnsByCallId, reviewsByCallId };
+  }
+
+  async getCallTranscriptDetail(callId: string): Promise<TranscriptCallDetail | null> {
+    const callRow = await this.db
+      .prepare(`SELECT * FROM call WHERE id = ? LIMIT 1`)
+      .bind(callId)
+      .first<Record<string, unknown>>();
+    if (!callRow) return null;
+
+    const turnRows = (
+      await this.db
+        .prepare(
+          `SELECT * FROM call_turn
+           WHERE call_id = ?
+           ORDER BY seq ASC`
+        )
+        .bind(callId)
+        .all<Record<string, unknown>>()
+    ).results;
+
+    const reviewRows = (
+      await this.db
+        .prepare(
+          `SELECT * FROM call_turn_review
+           WHERE call_id = ?`
+        )
+        .bind(callId)
+        .all<Record<string, unknown>>()
+    ).results;
+
+    return {
+      call: mapCallRow(callRow),
+      turns: turnRows.map(mapCallTurnRow),
+      reviews: reviewRows.map(mapCallTurnReviewRow),
+    };
+  }
+
+  async upsertCallTurnReview(
+    input: UpsertCallTurnReviewInput
+  ): Promise<CallTurnReviewRecord | null> {
+    const turnRow = await this.db
+      .prepare(
+        `SELECT id, call_id, restaurant_id
+         FROM call_turn
+         WHERE id = ? AND call_id = ?
+         LIMIT 1`
+      )
+      .bind(input.turnId, input.callId)
+      .first<{ id: string; call_id: string; restaurant_id: string }>();
+    if (!turnRow) return null;
+
+    const existing = await this.db
+      .prepare(
+        `SELECT acted_differently, place_to_improve
+         FROM call_turn_review
+         WHERE call_id = ? AND turn_id = ?
+         LIMIT 1`
+      )
+      .bind(input.callId, input.turnId)
+      .first<{ acted_differently: string | null; place_to_improve: string | null }>();
+
+    const actedDifferently =
+      input.actedDifferently !== undefined
+        ? input.actedDifferently
+        : (existing?.acted_differently ?? null);
+    const placeToImprove =
+      input.placeToImprove !== undefined
+        ? input.placeToImprove
+        : (existing?.place_to_improve ?? null);
+
+    await this.db
+      .prepare(
+        `INSERT INTO call_turn_review (
+           call_id, turn_id, restaurant_id, acted_differently, place_to_improve, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(call_id, turn_id) DO UPDATE SET
+           acted_differently = excluded.acted_differently,
+           place_to_improve = excluded.place_to_improve,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        turnRow.call_id,
+        turnRow.id,
+        turnRow.restaurant_id,
+        actedDifferently,
+        placeToImprove,
+        input.updatedAt
+      )
+      .run();
+
+    return {
+      callId: turnRow.call_id,
+      turnId: turnRow.id,
+      restaurantId: turnRow.restaurant_id,
+      actedDifferently,
+      placeToImprove,
+      updatedAt: input.updatedAt,
+    };
   }
 }

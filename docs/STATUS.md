@@ -1,6 +1,6 @@
 # phoneAway Status
 
-Last updated: 2026-12-09
+Last updated: 2026-12-10
 Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Architecture_v0.1.txt) (approved 9 December 2026)
 
 ## Done — Phases 0, 1, and 2 (Reviewed & Accepted)
@@ -48,10 +48,16 @@ Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Arc
   - **All-tool duplicate guard:** Extended per-turn deduplication in `OrderToolExecutor` to every tool (`search_menu`, `set_pickup_time`, `get_cart`, `remove_item`, etc.), reusing the first result within a turn and resetting on the next caller turn.
   - **`llm_failure` resilience:** Rich structured error logging (`error_name`, `is_timeout`, `round`, `consecutive_llm_failures`); single failed turn recovers with a short spoken fallback (or tool summary) instead of immediately transferring/dropping the call; transfers only after 2 consecutive failed turns.
   - Covered by `tests/tool-call-parser.test.ts`, `tests/live-call-fixes.test.ts`, and expanded `tests/add-item-dedup.test.ts`.
+- [x] **Staging transcript review log (`GET /phoneAwayTranscriptLog`, `src/transcript-log/`, `migrations/0002_transcript_review_notes.sql`):**
+  - Private monochrome, mobile-friendly review UI (page title `phoneAwayTranscriptLog`) protected with the same `ADMIN_TOKEN` + 12-hour signed cookie from `/tickets/login` (cookie `Path=/`; signed-out browser visitors redirect to `/tickets/login?next=...` and return after signing in).
+  - Read-only over existing `call` and `call_turn` tables (live call path, Twilio webhooks, and Durable Object untouched).
+  - Paginated newest-first call list (all outcomes including `transfer` and `error`) showing `America/New_York` start time, duration, outcome, transfer reason, turn count, short summaries of "Acted differently" and "Place to improve", and a link to open each call.
+  - Call detail renders the full transcript in turn order (speaker `caller`/`assistant`, text, time into call, response latency, and stored tool calls) with per-turn "Acted differently" (auto-flagged for assistant JSON/`{` text, `"Are you still there?"`, repeated tool call in one turn, or `transfer` with `llm_failure`; editable) and "Place to improve" notes saved to the new `call_turn_review` D1 table keyed by `(call_id, turn_id)` without modifying `call` or `call_turn`.
+  - Covered by `tests/transcript-log.test.ts` and updated `tests/tickets-auth.test.ts`.
 - [x] **Staging seed & deployment guide (`seeds/staging-seed.sql`, `scripts/seed-staging.ts`, [`docs/DEPLOY.md`](./DEPLOY.md)):**
   - Seeds test restaurant `Cedar & Spice Kitchen` and 70-item `menu.v1` v1 snapshot; leaves `transfer_e164` `NULL` and omits any `phone_number` row (no secrets or phone numbers in repo).
 - [x] **Verification passing:**
-  - `npm run check`: strict TypeScript clean, 70-item menu valid, **21 test files, 83 tests passed**.
+  - `npm run check`: strict TypeScript clean, 70-item menu valid, **22 test files, 88 tests passed**.
   - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run`: bundles cleanly with real `DB`/`KV`/`AI`/`CALL_SESSION` bindings, no `R2`, `LLM_MODEL="@cf/meta/llama-3.3-70b-instruct-fp8-fast"`, and `LLM_TIMEOUT_MS="4000"`.
 
 ## Remaining External Steps / Blockers (Not Done Here)

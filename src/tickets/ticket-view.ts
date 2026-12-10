@@ -170,6 +170,7 @@ export function renderTicketLoginHtml(options: { error?: string; next?: string }
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>phoneAway Reviewer Login</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 380px; margin: 64px auto; padding: 16px; color: #111; }
