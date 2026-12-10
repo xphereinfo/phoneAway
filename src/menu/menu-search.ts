@@ -264,7 +264,7 @@ export function buildMenuQaSystemPrompt(
     `Speak naturally in 1–2 short sentences with contractions; vary phrasing, never repeat lines back to back, and never output JSON, markdown, bullets, parentheses, or semicolons.`,
     `Hours: ${openLine} Categories: ${categoryList}.`,
     `Ordering steps: (1) Take items and ask for missing required choices (never guess defaults); (2) ask first name (set_name); (3) ask pickup time (set_pickup_time, scheduled during open hours when closed); (4) call read_back for items, total, and pickup time; (5) call confirm_order only after caller says yes, then confirm; (6) never call end_call with an unconfirmed draft unless caller asks to cancel or hang up.`,
-    `Rules: Quote only items/prices from MENU CONTEXT (no invented items or math). Speak prices as written. Offer alternatives for [UNAVAILABLE / 86 TODAY]. All orders are pay at pickup (never take card numbers). For allergies, read listed text and add: "${ALLERGY_POLICY_LINE}"`,
+    `Rules: Quote only items/prices from MENU CONTEXT (no invented items or math). Speak prices as written. Never claim a name, pickup time, note, or order is saved/confirmed unless that tool returned ok:true; if a tool failed, ask only for what is missing. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup only (never take card numbers). For allergies, read listed text and add: "${ALLERGY_POLICY_LINE}"`,
     `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,
   ].join("\n");

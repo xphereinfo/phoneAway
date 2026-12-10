@@ -274,9 +274,124 @@ export function computeImmediatePickupTime(
   };
 }
 
+const SPOKEN_HOUR_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+};
+
+const SPOKEN_MINUTE_WORDS: Record<string, number> = {
+  "o'clock": 0,
+  oclock: 0,
+  oh: 0,
+  fifteen: 15,
+  thirty: 30,
+  "forty-five": 45,
+  "forty five": 45,
+};
+
+/**
+ * Parses natural spoken or formatted local times ("12:00 PM", "12 PM", "12pm", "noon",
+ * "12:30 p.m.", "twelve pm", "13:30") into canonical 24-hour `HH:MM`, or `null` if invalid.
+ */
+export function parseLocalTimeTo24Hour(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  let norm = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!norm) return null;
+
+  if (norm === "noon" || norm === "12 noon" || norm === "12:00 noon" || norm === "midday") {
+    return "12:00";
+  }
+  if (norm === "midnight" || norm === "12 midnight" || norm === "12:00 midnight") {
+    return "00:00";
+  }
+
+  // Spoken word hours with am/pm (e.g. "twelve pm", "twelve thirty p.m.", "one fifteen pm")
+  const wordMatch = norm.match(
+    /^(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+(o'?clock|fifteen|thirty|forty[- ]five))?\s*(a\.?m\.?|p\.?m\.?)$/i
+  );
+  if (wordMatch) {
+    const h = SPOKEN_HOUR_WORDS[wordMatch[1]!.toLowerCase()]!;
+    const minWord = wordMatch[2]?.toLowerCase().replace(/\s+/g, " ");
+    const m = minWord ? (SPOKEN_MINUTE_WORDS[minWord] ?? 0) : 0;
+    const isPm = wordMatch[3]!.toLowerCase().startsWith("p");
+    const h24 = isPm ? (h === 12 ? 12 : h + 12) : h === 12 ? 0 : h;
+    return `${String(h24).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  // Strip optional trailing "o'clock" before numeric am/pm check (e.g. "12 o'clock pm")
+  norm = norm.replace(/\bo'?clock\b/g, "").replace(/\s+/g, " ").trim();
+
+  // 12-hour numeric time with AM/PM: "12:00 PM", "12 PM", "12pm", "12:30 p.m.", "12.30pm"
+  const amPmMatch = norm.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)$/i);
+  if (amPmMatch) {
+    const h = Number(amPmMatch[1]);
+    const m = amPmMatch[2] !== undefined ? Number(amPmMatch[2]) : 0;
+    if (!Number.isInteger(h) || h < 1 || h > 12 || !Number.isInteger(m) || m < 0 || m > 59) {
+      return null;
+    }
+    const isPm = amPmMatch[3]!.toLowerCase().startsWith("p");
+    const h24 = isPm ? (h === 12 ? 12 : h + 12) : h === 12 ? 0 : h;
+    return `${String(h24).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  // 24-hour numeric time: "12:00", "9:30", "17:45", "12:00:00"
+  const h24Match = norm.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (h24Match) {
+    const h = Number(h24Match[1]);
+    const m = Number(h24Match[2]);
+    if (!Number.isInteger(h) || h < 0 || h > 23 || !Number.isInteger(m) || m < 0 || m > 59) {
+      return null;
+    }
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a spoken pickup time expression from a caller utterance (e.g. "I'll pick it up at
+ * twelve PM" -> "12:00", "around 12:30 p.m." -> "12:30", "at noon" -> "12:00").
+ */
+export function extractSpokenPickupTime(utterance: string): string | null {
+  const cleaned = utterance.trim();
+  if (!cleaned) return null;
+
+  if (/\b(noon|midday)\b/i.test(cleaned)) {
+    return "12:00";
+  }
+
+  const numericAmPm = cleaned.match(/\b(\d{1,2}(?:[:.]\d{2})?\s*(?:a\.?m\.?|p\.?m\.?))\b/i);
+  if (numericAmPm?.[1]) {
+    const parsed = parseLocalTimeTo24Hour(numericAmPm[1]);
+    if (parsed) return parsed;
+  }
+
+  const wordAmPm = cleaned.match(
+    /\b((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+(?:o'?clock|fifteen|thirty|forty[- ]five))?\s*(?:a\.?m\.?|p\.?m\.?))\b/i
+  );
+  if (wordAmPm?.[1]) {
+    const parsed = parseLocalTimeTo24Hour(wordAmPm[1]);
+    if (parsed) return parsed;
+  }
+
+  return null;
+}
+
 /**
  * Validates a caller-requested scheduled pickup time against restaurant opening hours (D7, S6).
- * Accepts either a UTC ISO string OR a local `{ localDate, localTime }` pair.
+ * Accepts either a UTC ISO string OR a local `{ localDate, localTime }` pair (including spoken
+ * 12-hour times like "12:00 PM", "12 PM", "noon"). Falls back to `localTime` if `pickupAtUtc`
+ * is missing or invalid.
  */
 export function validateScheduledPickupTime(
   weeklyHours: WeeklyHours,
@@ -288,24 +403,34 @@ export function validateScheduledPickupTime(
 ): PickupTimeValidationResult {
   const next = getNextOpeningWindows(weeklyHours, holidayHours, timeZone, nowUtc, 7);
   const nextSpoken = next[0]?.spoken ?? "our next opening hours";
+  const nowLocal = getLocalParts(nowUtc, timeZone);
 
-  let targetUtc: Date;
-  if (requested.pickupAtUtc) {
-    targetUtc = new Date(requested.pickupAtUtc);
-    if (Number.isNaN(targetUtc.getTime())) {
-      return {
-        valid: false,
-        isScheduled: true,
-        error: "That pickup time could not be understood. Please choose a valid time.",
-        nextOpeningSpoken: nextSpoken,
-      };
+  const resolveLocalDate = (rawDate?: string): string => {
+    const trimmed = rawDate?.trim().toLowerCase() ?? "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    if (trimmed === "today") return nowLocal.localDate;
+    if (trimmed === "tomorrow") return addCalendarDays(nowLocal.localDate, 1);
+    return next[0]?.localDate ?? nowLocal.localDate;
+  };
+
+  let targetUtc: Date | null = null;
+  if (requested.pickupAtUtc && requested.pickupAtUtc.trim().length > 0) {
+    const parsedUtc = new Date(requested.pickupAtUtc.trim());
+    if (!Number.isNaN(parsedUtc.getTime())) {
+      targetUtc = parsedUtc;
     }
-  } else if (requested.localTime && /^\d{1,2}:\d{2}$/.test(requested.localTime)) {
-    const [hRaw, mRaw] = requested.localTime.split(":");
-    const normalizedTime = `${String(Number(hRaw)).padStart(2, "0")}:${mRaw}`;
-    const targetDate = requested.localDate ?? next[0]?.localDate ?? getLocalParts(nowUtc, timeZone).localDate;
-    targetUtc = localDateTimeToUtc(targetDate, normalizedTime, timeZone);
-  } else {
+  }
+
+  // Fall back to localTime when pickupAtUtc is missing or invalid
+  if (!targetUtc && requested.localTime) {
+    const normalizedTime = parseLocalTimeTo24Hour(requested.localTime);
+    if (normalizedTime) {
+      const targetDate = resolveLocalDate(requested.localDate);
+      targetUtc = localDateTimeToUtc(targetDate, normalizedTime, timeZone);
+    }
+  }
+
+  if (!targetUtc) {
     return {
       valid: false,
       isScheduled: true,
@@ -326,7 +451,6 @@ export function validateScheduledPickupTime(
   }
 
   const targetLocal = getLocalParts(targetUtc, timeZone);
-  const nowLocal = getLocalParts(nowUtc, timeZone);
   const dayWindows =
     holidayHours && Object.prototype.hasOwnProperty.call(holidayHours, targetLocal.localDate)
       ? (holidayHours[targetLocal.localDate] ?? [])

@@ -1,6 +1,9 @@
 import type { LlmToolCall, LlmToolDefinition } from "../adapters/llm.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
-import { normalizeToolArguments } from "../adapters/workers-ai-llm.js";
+import {
+  isPlaceholderToolString,
+  normalizeToolArguments,
+} from "../adapters/workers-ai-llm.js";
 import {
   checkOpeningHours,
   computeImmediatePickupTime,
@@ -15,6 +18,30 @@ import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain
 import type { MenuSnapshotV1 } from "../types/menu.js";
 import { DeterministicOrderEngine } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
+
+const INVALID_NAME_PLACEHOLDERS = new Set([
+  "",
+  "none",
+  "null",
+  "undefined",
+  "unknown",
+  "n/a",
+  "na",
+  "nil",
+  "anonymous",
+  "guest",
+  "caller",
+  "customer",
+  "no name",
+  "nothing",
+]);
+
+function cleanOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || isPlaceholderToolString(trimmed)) return undefined;
+  return trimmed;
+}
 
 const EXPLICIT_CANCEL_OR_HANGUP_REGEX =
   /\b(cancel(\s+(the|my|this))?\s*(order|everything|it)?|never\s*mind|forget\s+(it|the\s+order)|don'?t\s+want(\s+to\s+order)?|no\s+longer\s+want|hang\s+up|end\s+the\s+call|goodbye|bye\s+now|have\s+to\s+go|gotta\s+go)\b/i;
@@ -359,6 +386,46 @@ export class OrderToolExecutor {
     return "needs_readback";
   }
 
+  /**
+   * Returns the exact single missing checkout detail and focused spoken question so the
+   * assistant never loops on a generic "Would you like to confirm?" when name/pickup/read-back is missing.
+   */
+  getMissingCheckoutDetailPrompt(nowMs?: number): { code: string; message: string } {
+    const state = this.getCheckoutState(nowMs);
+    switch (state) {
+      case "empty":
+        return {
+          code: "EMPTY_CART",
+          message: "I don't have any items on your order yet. What can I get started for you?",
+        };
+      case "needs_name":
+        return {
+          code: "NAME_REQUIRED",
+          message: "What name should I put the order under?",
+        };
+      case "needs_pickup_time":
+        return {
+          code: "SCHEDULED_TIME_REQUIRED",
+          message: this.formatNextOpenPrompt(new Date(nowMs ?? this.nowMs())),
+        };
+      case "needs_readback":
+        return {
+          code: "READBACK_REQUIRED",
+          message: "Let me read your order back first so we can make sure everything sounds right.",
+        };
+      case "awaiting_confirmation":
+        return {
+          code: "CONFIRMATION_REQUIRED",
+          message: "Does everything I read back sound right to go ahead and place the order?",
+        };
+      case "confirmed":
+        return {
+          code: "ALREADY_CONFIRMED",
+          message: `Order number ${this.confirmedOrder?.orderNumber ?? ""} is already confirmed.`,
+        };
+    }
+  }
+
   private parseCallerConfirmed(args: Record<string, unknown>): boolean {
     const raw =
       args["caller_confirmed"] !== undefined ? args["caller_confirmed"] : args["confirmed"];
@@ -618,10 +685,10 @@ export class OrderToolExecutor {
           .filter((m) => m.optionQuery.trim().length > 0)
       : [];
 
-    const itemQuery = typeof args["item"] === "string" ? args["item"] : "";
-    const sizeQuery = typeof args["size"] === "string" ? args["size"] : undefined;
+    const itemQuery = cleanOptionalString(args["item"]) ?? "";
+    const sizeQuery = cleanOptionalString(args["size"]);
     const qty = typeof args["qty"] === "number" ? args["qty"] : 1;
-    const note = typeof args["note"] === "string" ? args["note"] : undefined;
+    const note = cleanOptionalString(args["note"]);
 
     // Never silently fill missing required choices with menu defaults; always ask the caller.
     const outcome = this.deps.engine.buildValidatedCartItem(
@@ -736,10 +803,12 @@ export class OrderToolExecutor {
     toolCallId: string,
     args: Record<string, unknown>
   ): ToolExecutionResult {
-    const idx = this.findCartLineIndex(
-      typeof args["line_id"] === "string" ? args["line_id"] : undefined,
-      typeof args["match_item"] === "string" ? args["match_item"] : undefined
-    );
+    const lineIdArg = cleanOptionalString(args["line_id"]);
+    const matchItemArg = cleanOptionalString(args["match_item"]);
+    let idx = this.findCartLineIndex(lineIdArg, matchItemArg);
+    if (idx < 0 && !lineIdArg && !matchItemArg && this.cart.items.length === 1) {
+      idx = 0;
+    }
 
     if (idx < 0) {
       const msg = "I didn't see that item on your order yet. Which item did you want to change?";
@@ -756,28 +825,28 @@ export class OrderToolExecutor {
     }
 
     const existing = this.cart.items[idx]!;
-    const itemQuery =
-      typeof args["new_item"] === "string" && args["new_item"].trim()
-        ? args["new_item"]
-        : existing.itemRef;
-    const isSwappingItem =
-      typeof args["new_item"] === "string" && args["new_item"].trim().length > 0;
+    const newItemArg = cleanOptionalString(args["new_item"]);
+    const isSwappingItem = Boolean(newItemArg);
+    const itemQuery = newItemArg ?? existing.itemRef;
 
+    const sizeArg = cleanOptionalString(args["size"]);
     const sizeQuery =
-      typeof args["size"] === "string"
-        ? args["size"]
+      sizeArg !== undefined
+        ? sizeArg
         : isSwappingItem
           ? undefined
           : (existing.sizeId ?? existing.sizeCopy ?? undefined);
 
     const qty = typeof args["qty"] === "number" ? args["qty"] : existing.qty;
 
-    const modifiers = Array.isArray(args["modifiers"])
+    const hasExplicitModifiers =
+      Array.isArray(args["modifiers"]) && (args["modifiers"] as unknown[]).length > 0;
+    const modifiers = hasExplicitModifiers
       ? (args["modifiers"] as unknown[])
           .map((m) => ({
             optionQuery: typeof m === "string" ? m : String(m ?? ""),
           }))
-          .filter((m) => m.optionQuery.trim().length > 0)
+          .filter((m) => m.optionQuery.trim().length > 0 && !isPlaceholderToolString(m.optionQuery))
       : isSwappingItem
         ? []
         : existing.modifiers.map((m) => ({
@@ -785,12 +854,8 @@ export class OrderToolExecutor {
             optionQuery: m.modifierOptionId,
           }));
 
-    const note =
-      args["note"] !== undefined
-        ? typeof args["note"] === "string"
-          ? args["note"]
-          : null
-        : existing.note;
+    const cleanedNote = cleanOptionalString(args["note"]);
+    const note = cleanedNote !== undefined ? cleanedNote : existing.note;
 
     const outcome = this.deps.engine.buildValidatedCartItem(
       {
@@ -849,12 +914,22 @@ export class OrderToolExecutor {
     }
 
     this.invalidateReadback();
+    const noteOnlyUpdate =
+      !isSwappingItem &&
+      sizeArg === undefined &&
+      !hasExplicitModifiers &&
+      qty === previous.qty &&
+      cleanedNote !== undefined;
+    const message = noteOnlyUpdate
+      ? `Got it, I added the note "${outcome.item.note}" to your ${outcome.item.nameCopy}.`
+      : `Updated to ${outcome.item.qty === 1 ? "a" : outcome.item.qty} ${outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""}${outcome.item.nameCopy}.`;
+
     return {
       toolCallId,
       name: "change_item",
       ok: true,
       data: {
-        message: `Updated to ${outcome.item.qty === 1 ? "a" : outcome.item.qty} ${outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""}${outcome.item.nameCopy}.`,
+        message,
         updatedLine: outcome.item,
         quote: limitCheck.quote,
         spokenSubtotal: formatPriceSpoken(limitCheck.quote.subtotalCents),
@@ -867,18 +942,20 @@ export class OrderToolExecutor {
     args: Record<string, unknown>
   ): ToolExecutionResult {
     const idx = this.findCartLineIndex(
-      typeof args["line_id"] === "string" ? args["line_id"] : undefined,
-      typeof args["match_item"] === "string" ? args["match_item"] : undefined
+      cleanOptionalString(args["line_id"]),
+      cleanOptionalString(args["match_item"])
     );
 
     if (idx < 0) {
+      const msg = "I didn't see that item on your order.";
       return {
         toolCallId,
         name: "remove_item",
         ok: false,
         data: {
           code: "LINE_NOT_FOUND",
-          message: "I didn't see that item in your cart.",
+          message: msg,
+          error: msg,
         },
       };
     }
@@ -941,31 +1018,21 @@ export class OrderToolExecutor {
     args: Record<string, unknown>,
     callerText?: string
   ): ToolExecutionResult {
-    const reason = typeof args["reason"] === "string" && args["reason"].trim() ? args["reason"].trim() : "completed";
+    const reason = cleanOptionalString(args["reason"]) ?? "completed";
     const callerExplicitlyCancelledOrHungUp = isExplicitCancelOrHangup(callerText ?? "");
 
     // Never allow end_call while an unconfirmed draft order with items exists,
-    // unless the caller clearly asked to cancel or hang up.
+    // unless the caller clearly asked to cancel or hang up. Ask ONLY for what is missing.
     if (this.cart.items.length > 0 && !this.confirmedOrder && !callerExplicitlyCancelledOrHungUp) {
-      let msg: string;
-      if (!this.cart.customerFirstName) {
-        msg = "Wait — your order isn't confirmed yet. Would you like to go ahead and place it? What name should I put it under?";
-      } else if (!this.cart.pickupAt) {
-        const nowUtc = new Date(this.nowMs());
-        const hours = checkOpeningHours(
-          this.deps.restaurant.hours,
-          this.deps.restaurant.holidayHours,
-          this.deps.restaurant.timezone,
-          nowUtc
-        );
-        msg = hours.acceptsImmediatePickup
-          ? "Wait — your order isn't confirmed yet. Would you like me to read it back and confirm it?"
-          : `Wait — your order isn't confirmed yet. ${this.formatNextOpenPrompt(nowUtc)}`;
-      } else if (this.isAwaitingReadbackConfirmation()) {
-        msg = "Your order isn't confirmed yet — would you like me to go ahead and place it?";
-      } else {
-        msg = "Wait — your order isn't confirmed yet. Would you like me to read it back so we can confirm it?";
-      }
+      const missing = this.getMissingCheckoutDetailPrompt(this.nowMs());
+      const msg =
+        missing.code === "NAME_REQUIRED"
+          ? "Your order isn't confirmed yet — what name should I put it under?"
+          : missing.code === "SCHEDULED_TIME_REQUIRED"
+            ? `Your order isn't confirmed yet. ${missing.message}`
+            : missing.code === "READBACK_REQUIRED"
+              ? "Your order isn't confirmed yet — let me read it back so we can confirm it."
+              : missing.message;
 
       return {
         toolCallId,
@@ -973,6 +1040,7 @@ export class OrderToolExecutor {
         ok: false,
         data: {
           code: "ORDER_NOT_CONFIRMED",
+          missingCode: missing.code,
           message: msg,
           error: msg,
         },
@@ -990,7 +1058,7 @@ export class OrderToolExecutor {
 
   private handleSetName(toolCallId: string, firstName: string): ToolExecutionResult {
     const cleaned = firstName.trim().slice(0, 60);
-    if (!cleaned) {
+    if (!cleaned || INVALID_NAME_PLACEHOLDERS.has(cleaned.toLowerCase())) {
       const msg = "What name should I put the order under?";
       return {
         toolCallId,
@@ -1017,11 +1085,10 @@ export class OrderToolExecutor {
     args: Record<string, unknown>
   ): ToolExecutionResult {
     const nowUtc = new Date(this.nowMs());
-    const mode = typeof args["mode"] === "string" ? args["mode"] : undefined;
-    const localTime = typeof args["local_time"] === "string" ? args["local_time"] : undefined;
-    const localDate = typeof args["local_date"] === "string" ? args["local_date"] : undefined;
-    const pickupAtUtc =
-      typeof args["pickup_at_utc"] === "string" ? args["pickup_at_utc"] : undefined;
+    const mode = cleanOptionalString(args["mode"]);
+    const localTime = cleanOptionalString(args["local_time"]);
+    const localDate = cleanOptionalString(args["local_date"]);
+    const pickupAtUtc = cleanOptionalString(args["pickup_at_utc"]);
 
     const isScheduledRequest =
       mode === "scheduled" || Boolean(localTime || localDate || pickupAtUtc);

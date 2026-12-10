@@ -58,25 +58,28 @@ function canonicalizeForDedup(value: unknown): unknown {
   return value;
 }
 
+const PLACEHOLDER_TOOL_STRINGS = new Set(["", "null", "undefined", "none", "n/a", "na", "nil"]);
+
+/**
+ * True when a string value is an LLM placeholder for an unused argument ("", "none", "null",
+ * "undefined", "n/a", "na", "nil").
+ */
+export function isPlaceholderToolString(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== "string") return false;
+  return PLACEHOLDER_TOOL_STRINGS.has(value.trim().toLowerCase());
+}
+
 function normalizeScalarArg(key: string, value: unknown): unknown {
   if (value === null || value === undefined) return null;
 
   if (typeof value === "string") {
     const trimmed = value.trim();
     const lower = trimmed.toLowerCase();
-    if (!trimmed || lower === "null" || lower === "undefined") {
-      return null;
-    }
-    if (BOOLEAN_TOOL_ARG_KEYS.has(key)) {
-      if (lower === "true" || lower === "yes" || lower === "1") return true;
-      if (lower === "false" || lower === "no" || lower === "0") return false;
-      return false;
-    }
-    if (NUMERIC_TOOL_ARG_KEYS.has(key)) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed)) return parsed;
-    }
     if (key === "modifiers") {
+      if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) {
+        return [];
+      }
       if (trimmed.startsWith("[")) {
         try {
           const arr = JSON.parse(trimmed) as unknown;
@@ -87,7 +90,19 @@ function normalizeScalarArg(key: string, value: unknown): unknown {
           // fall through to single-item list
         }
       }
-      return lower === "none" ? [] : [trimmed];
+      return [trimmed];
+    }
+    if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) {
+      return null;
+    }
+    if (BOOLEAN_TOOL_ARG_KEYS.has(key)) {
+      if (lower === "true" || lower === "yes" || lower === "1") return true;
+      if (lower === "false" || lower === "no" || lower === "0") return false;
+      return false;
+    }
+    if (NUMERIC_TOOL_ARG_KEYS.has(key)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) return parsed;
     }
     if (lower === "true") return true;
     if (lower === "false") return false;
@@ -118,7 +133,7 @@ function normalizeModifiersArg(items: unknown[]): unknown[] {
     if (typeof item === "string") {
       const trimmed = item.trim();
       const lower = trimmed.toLowerCase();
-      if (!trimmed || lower === "null" || lower === "undefined" || lower === "none") continue;
+      if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) continue;
       result.push(trimmed);
     } else if (typeof item === "object" && !Array.isArray(item)) {
       const normalizedObj = normalizeToolArguments(item);

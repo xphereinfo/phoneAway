@@ -17,6 +17,7 @@ import {
   mulawToFluxPcmBytes,
 } from "../audio/mulaw.js";
 import { AudioRingBuffer } from "../audio/ring-buffer.js";
+import { extractSpokenPickupTime } from "../menu/hours.js";
 import { buildMenuQaSystemPrompt, extractFluxKeyterms } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
 import { DeterministicOrderEngine } from "../ordering/order-engine.js";
@@ -101,6 +102,24 @@ export function isAffirmativeReadbackReply(text: string): boolean {
 
 const ABUSE_REGEX =
   /\b(fuck you|f\*\*\* you|go to hell|stupid bot|shut the fuck up|idiot bitch)\b/i;
+
+const FALSE_CONFIRM_CLAIM_REGEX =
+  /\b(your order is confirmed|order has been confirmed|order is placed|order has been placed|you'?re all set|order number \d+)\b/i;
+
+const FALSE_PICKUP_CLAIM_REGEX =
+  /\b(pickup (is|has been) set|scheduled (it )?for|set (your )?pickup (time )?(for|to)|i have pickup set|got pickup for)\b/i;
+
+const FALSE_NAME_CLAIM_REGEX =
+  /\b(order under none|got your name|have (the|your) order under|put (it|the order) under)\b/i;
+
+const FALSE_CHANGE_CLAIM_REGEX =
+  /\b(i'?ve added the note|added the note|added that note|i'?ve updated|updated your|got that noted|noted that)\b/i;
+
+const GENERIC_CONFIRM_QUESTION_REGEX =
+  /\b(would you like (me )?to confirm|confirm your order|go ahead and (place|confirm)|ready to confirm|shall i confirm)\b/i;
+
+const ERROR_ACKNOWLEDGMENT_REGEX =
+  /\b(sorry|couldn'?t|could not|didn'?t|did not|unable|failed|wasn'?t able|not saved|not confirmed|isn'?t confirmed|missing)\b/i;
 
 const MAX_TOOL_ROUNDS_PER_TURN = 4;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
@@ -187,6 +206,8 @@ export class CallSessionCore {
   private pendingCloseDrain: PendingCloseDrain | null = null;
   private lastSpokenReply = "";
   private fallbackRotation = 0;
+  private lastConfirmFailureCode: string | null = null;
+  private consecutiveConfirmFailureCount = 0;
 
   private consecutiveLowConfidence = 0;
   private consecutiveLlmFailureTurns = 0;
@@ -984,6 +1005,7 @@ export class CallSessionCore {
     let controlAction: { type: "transfer" | "end_call"; reason: string } | undefined;
     let confirmedInThisTurn = false;
     let sawReadbackRequired = false;
+    let sawConfirmOrEndRefusal = false;
     const fillerState: { played: boolean; pending: Promise<void> | null } = {
       played: false,
       pending: null,
@@ -1130,16 +1152,33 @@ export class CallSessionCore {
           if (result.name === "confirm_order" && result.ok) {
             this.outcome = "order";
             confirmedInThisTurn = true;
+            this.lastConfirmFailureCode = null;
+            this.consecutiveConfirmFailureCount = 0;
             if (controlAction?.type === "end_call") {
               controlAction = undefined;
             }
           }
           if (
-            result.name === "confirm_order" &&
-            !result.ok &&
-            result.data["code"] === "READBACK_REQUIRED"
+            result.ok &&
+            (result.name === "set_name" ||
+              result.name === "set_pickup_time" ||
+              result.name === "read_back")
           ) {
-            sawReadbackRequired = true;
+            this.lastConfirmFailureCode = null;
+            this.consecutiveConfirmFailureCount = 0;
+          }
+          if (result.name === "confirm_order" && !result.ok) {
+            sawConfirmOrEndRefusal = true;
+            if (result.data["code"] === "READBACK_REQUIRED") {
+              sawReadbackRequired = true;
+            }
+          }
+          if (
+            result.name === "end_call" &&
+            !result.ok &&
+            result.data["code"] === "ORDER_NOT_CONFIRMED"
+          ) {
+            sawConfirmOrEndRefusal = true;
           }
           if (result.mandatorySpokenText) {
             mandatorySpeech = result.mandatorySpokenText;
@@ -1160,7 +1199,17 @@ export class CallSessionCore {
           messages.push({
             role: "tool",
             toolCallId: tc.id,
-            content: JSON.stringify({ ok: result.ok, ...result.data }),
+            content: JSON.stringify(
+              result.ok
+                ? { ok: true, ...result.data }
+                : {
+                    ok: false,
+                    failed: true,
+                    instruction:
+                      "Tool FAILED. Do NOT claim this succeeded or was confirmed; tell the caller what failed or ask ONLY for the missing detail.",
+                    ...result.data,
+                  }
+            ),
           });
 
           // Stop executing further tools in this batch once read_back or confirm_order
@@ -1202,10 +1251,49 @@ export class CallSessionCore {
         }
       }
 
-      // Deterministic safety net: if the LLM tried confirm_order before read_back and didn't
-      // follow up with read_back, trigger read_back directly so the caller gets exact totals and can confirm.
+      // If the caller repeated/stated a pickup time in this turn and pickupAt is still unset
+      // (for example after an earlier set_pickup_time failed), retry saving it deterministically.
       if (
-        sawReadbackRequired &&
+        this.orderTools &&
+        this.orderTools.getCart().items.length > 0 &&
+        !this.orderTools.getCart().pickupAt &&
+        !this.orderTools.getConfirmedOrder()
+      ) {
+        const spokenTime = extractSpokenPickupTime(redactedText);
+        if (spokenTime) {
+          const autoPickup = await this.orderTools.execute(
+            {
+              id: "auto-pickup-time",
+              name: "set_pickup_time",
+              arguments: { mode: "scheduled", local_time: spokenTime },
+            },
+            { turnId: callerSeq, callerText: redactedText }
+          );
+          executedToolLog.push({
+            id: "auto-pickup-time",
+            name: "set_pickup_time",
+            arguments: { mode: "scheduled", local_time: spokenTime },
+            ok: autoPickup.ok,
+            data: autoPickup.data,
+          });
+          if (autoPickup.ok) {
+            this.lastConfirmFailureCode = null;
+            this.consecutiveConfirmFailureCount = 0;
+            const nextState = this.orderTools.getCheckoutState(this.nowMs());
+            if (nextState === "needs_name") {
+              finalReplyText = `${String(autoPickup.data["message"] ?? "Got your pickup time.")} What name should I put the order under?`;
+            } else if (nextState === "needs_readback") {
+              sawReadbackRequired = true;
+            }
+          }
+        }
+      }
+
+      // Deterministic safety net: if confirmation/end_call failed because read_back hasn't run yet
+      // (or pickup just saved and everything else is ready), trigger read_back directly so the caller
+      // hears exact totals and can confirm with "Yes".
+      if (
+        (sawReadbackRequired || sawConfirmOrEndRefusal) &&
         this.orderTools &&
         !this.orderTools.getConfirmedOrder() &&
         !this.orderTools.isAwaitingReadbackConfirmation() &&
@@ -1213,7 +1301,7 @@ export class CallSessionCore {
       ) {
         const autoRb = await this.orderTools.execute(
           { id: "auto-readback", name: "read_back", arguments: {} },
-          { turnId: callerSeq }
+          { turnId: callerSeq, callerText: redactedText }
         );
         if (autoRb.ok && autoRb.mandatorySpokenText) {
           executedToolLog.push({
@@ -1223,12 +1311,26 @@ export class CallSessionCore {
             ok: true,
             data: autoRb.data,
           });
+          this.lastConfirmFailureCode = null;
+          this.consecutiveConfirmFailureCount = 0;
           finalReplyText = autoRb.mandatorySpokenText;
         }
       }
 
       if (!finalReplyText.trim() && executedToolLog.length > 0) {
         finalReplyText = this.buildToolFallbackSpeech(executedToolLog);
+      }
+
+      // Post-tool truthfulness & confirmation-loop guard: never claim a failed tool succeeded,
+      // and never repeat a generic confirmation prompt while a specific detail is missing.
+      if (this.orderTools && finalReplyText.trim()) {
+        finalReplyText = this.enforceTruthfulReplyAndBreakLoop(
+          finalReplyText,
+          executedToolLog,
+          confirmedInThisTurn,
+          sawConfirmOrEndRefusal,
+          this.nowMs()
+        );
       }
     } catch (err) {
       if (abortController.signal.aborted) {
@@ -1451,6 +1553,111 @@ export class CallSessionCore {
       }
     }
     return candidates[0]!;
+  }
+
+  /**
+   * Enforces tool truthfulness (Fix 4) and breaks confirmation loops (Fix 5):
+   * - Never lets the assistant claim an order is confirmed, or that a pickup time, name, or
+   *   item note/change succeeded when the underlying tool failed and state wasn't saved.
+   * - After a failed confirm_order or refused end_call, asks ONLY for the exact missing detail
+   *   (name, pickup time, or yes to read-back) rather than repeating "Would you like to confirm?".
+   * - If the same confirmation failure repeats twice in a row, changes the question to focus
+   *   explicitly on the single missing detail.
+   */
+  private enforceTruthfulReplyAndBreakLoop(
+    replyText: string,
+    executedToolLog: Array<Record<string, unknown>>,
+    confirmedInThisTurn: boolean,
+    sawConfirmOrEndRefusal: boolean,
+    nowMs: number
+  ): string {
+    if (!this.orderTools) return replyText;
+    const cart = this.orderTools.getCart();
+    const isConfirmed = Boolean(this.orderTools.getConfirmedOrder());
+
+    const latestOf = (toolName: string): Record<string, unknown> | undefined => {
+      for (let i = executedToolLog.length - 1; i >= 0; i--) {
+        if (executedToolLog[i]!["name"] === toolName) return executedToolLog[i]!;
+      }
+      return undefined;
+    };
+    const msgOf = (entry?: Record<string, unknown>): string => {
+      const data = (entry?.["data"] ?? {}) as Record<string, unknown>;
+      if (typeof data["message"] === "string" && data["message"].trim()) return data["message"].trim();
+      if (typeof data["error"] === "string" && data["error"].trim()) return data["error"].trim();
+      return "";
+    };
+
+    // 1. Never claim confirmation when the order is still unconfirmed
+    if (!isConfirmed && cart.items.length > 0 && FALSE_CONFIRM_CLAIM_REGEX.test(replyText)) {
+      const missing = this.orderTools.getMissingCheckoutDetailPrompt(nowMs);
+      return missing.code === "NAME_REQUIRED"
+        ? "Before I can confirm your order, what name should I put it under?"
+        : missing.code === "SCHEDULED_TIME_REQUIRED"
+          ? `Before I can confirm your order, ${missing.message}`
+          : missing.message;
+    }
+
+    // 2. Never claim pickup time was set when set_pickup_time failed and pickupAt is still empty
+    const lastPickup = latestOf("set_pickup_time");
+    if (lastPickup && !lastPickup["ok"] && !cart.pickupAt) {
+      if (FALSE_PICKUP_CLAIM_REGEX.test(replyText) || !ERROR_ACKNOWLEDGMENT_REGEX.test(replyText)) {
+        const errMsg = msgOf(lastPickup);
+        if (errMsg && (FALSE_PICKUP_CLAIM_REGEX.test(replyText) || !/\b(time|pick\s*up|open)\b/i.test(replyText))) {
+          return errMsg;
+        }
+      }
+    }
+
+    // 3. Never claim name was saved (e.g. "under none") when set_name failed and name is still empty
+    const lastName = latestOf("set_name");
+    if (lastName && !lastName["ok"] && !cart.customerFirstName) {
+      if (FALSE_NAME_CLAIM_REGEX.test(replyText) || !/\bname\b/i.test(replyText)) {
+        return "What name should I put the order under?";
+      }
+    }
+
+    // 4. Never claim a note/item change succeeded when change_item failed
+    const lastChange = latestOf("change_item");
+    if (lastChange && !lastChange["ok"]) {
+      if (FALSE_CHANGE_CLAIM_REGEX.test(replyText) && !ERROR_ACKNOWLEDGMENT_REGEX.test(replyText)) {
+        return msgOf(lastChange) || "Sorry, I couldn't save that change. Which item should I update?";
+      }
+    }
+
+    // 5. Confirmation-loop breaker: after a failed confirm_order or refused end_call,
+    //    ask ONLY for the exact missing detail, and change phrasing if the same failure repeats.
+    if (sawConfirmOrEndRefusal && !confirmedInThisTurn && !isConfirmed && cart.items.length > 0) {
+      const missing = this.orderTools.getMissingCheckoutDetailPrompt(nowMs);
+      if (this.lastConfirmFailureCode === missing.code) {
+        this.consecutiveConfirmFailureCount++;
+      } else {
+        this.lastConfirmFailureCode = missing.code;
+        this.consecutiveConfirmFailureCount = 1;
+      }
+
+      if (missing.code === "NAME_REQUIRED") {
+        const hasGenericConfirm = GENERIC_CONFIRM_QUESTION_REGEX.test(replyText);
+        const asksForName = /\bname\b/i.test(replyText);
+        if (this.consecutiveConfirmFailureCount >= 2) {
+          return "I still need your first name before I can confirm your order. What's your first name?";
+        }
+        if (hasGenericConfirm || !asksForName) {
+          return "Before I can confirm your order, what name should I put it under?";
+        }
+      } else if (missing.code === "SCHEDULED_TIME_REQUIRED") {
+        const hasGenericConfirm = GENERIC_CONFIRM_QUESTION_REGEX.test(replyText);
+        const asksForTime = /\b(time|pick\s*up)\b/i.test(replyText);
+        if (this.consecutiveConfirmFailureCount >= 2) {
+          return `I still need a pickup time before I can confirm your order. ${missing.message}`;
+        }
+        if (hasGenericConfirm || !asksForTime) {
+          return `Before I can confirm your order, ${missing.message}`;
+        }
+      }
+    }
+
+    return replyText;
   }
 
   private buildToolFallbackSpeech(executedToolLog: Array<Record<string, unknown>>): string {
