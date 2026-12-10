@@ -43,3 +43,22 @@ export function groupSentencesForTts(text: string, maxChunkChars = 220): string[
   }
   return chunks;
 }
+
+/**
+ * Fallback splitter when a TTS backend cannot stream incrementally: splits longer multi-sentence
+ * replies into at most 2 parts `[firstSentence, restOfReply]` so the first sentence starts
+ * playing right away while the rest synthesizes in parallel, avoiding per-sentence pitch resets.
+ */
+export function splitFirstSentenceAndRest(text: string, minSplitChars = 140): string[] {
+  const sentences = splitIntoSentences(text);
+  if (sentences.length <= 1) return sentences;
+
+  const fullText = sentences.join(" ");
+  if (fullText.length <= minSplitChars) {
+    return [fullText];
+  }
+
+  const first = sentences[0]!;
+  const rest = sentences.slice(1).join(" ").trim();
+  return rest ? [first, rest] : [first];
+}

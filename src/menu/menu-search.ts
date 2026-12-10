@@ -149,7 +149,8 @@ export function extractFluxKeyterms(menu: MenuSnapshotV1, maxKeyterms = 50): str
 export function formatMenuItemForPrompt(
   item: MenuItem,
   categoryName: string,
-  modifierGroupsById?: ReadonlyMap<string, MenuSnapshotV1["modifierGroups"][number]>
+  modifierGroupsById?: ReadonlyMap<string, MenuSnapshotV1["modifierGroups"][number]>,
+  options: { compact?: boolean; includeAllergens?: boolean } = {}
 ): string {
   const statusTag = !item.available || item.is86 ? " [UNAVAILABLE / 86 TODAY]" : "";
   let priceDesc: string;
@@ -186,6 +187,10 @@ export function formatMenuItemForPrompt(
     }
   }
 
+  if (options.compact && !options.includeAllergens) {
+    return `- ${item.name} (${categoryName})${statusTag} — ${priceDesc}${requiredChoices}`;
+  }
+
   const tags = item.dietaryTags.length > 0 ? ` | Dietary: ${item.dietaryTags.join(", ")}` : "";
   const allergen = item.allergenText ? ` | Allergens: ${item.allergenText}` : "";
   return `- ${item.name} (${categoryName})${statusTag} — ${priceDesc}. ${item.description}${requiredChoices}${tags}${allergen}`;
@@ -194,7 +199,16 @@ export function formatMenuItemForPrompt(
 export interface BuildMenuQaPromptOptions {
   /** Extra menu item IDs (cart items, pending item, recently discussed items) to keep in context. */
   extraItemIds?: string[];
+  /** When false, skip running searchMenu for this utterance (e.g. short checkout turns like "Yes" or "12 PM"). */
+  includeSearchMatches?: boolean;
+  /** Cap searchMenu matches included in prompt (default 6). */
+  maxSearchMatches?: number;
+  /** Compact formatting omits long item descriptions when not answering a menu/allergen question. */
+  compactContext?: boolean;
 }
+
+const ALLERGY_OR_DIETARY_QUERY_REGEX =
+  /\b(allerg|peanut|tree\s*nut|nut|gluten|dairy|milk|egg|soy|wheat|shellfish|vegan|vegetarian|halal|kosher|ingredient|contain|in\s+it)\b/i;
 
 /**
  * Builds the compact system prompt for answering menu/hours questions and guiding the full
@@ -214,10 +228,13 @@ export function buildMenuQaSystemPrompt(
     nowUtc
   );
 
-  const matchedItems = searchMenu(menu, callerUtterance, 6);
+  const includeSearch = options.includeSearchMatches ?? true;
+  const maxMatches = options.maxSearchMatches ?? 6;
+  const matchedItems = includeSearch ? searchMenu(menu, callerUtterance, maxMatches) : [];
   const categoryById = new Map(menu.categories.map((c) => [c.id, c.name]));
   const modifierGroupsById = new Map(menu.modifierGroups.map((g) => [g.id, g]));
   const itemById = new Map(menu.items.map((i) => [i.id, i]));
+  const asksAllergyOrDietary = ALLERGY_OR_DIETARY_QUERY_REGEX.test(callerUtterance);
 
   const contextItems: MenuSearchMatch[] = [];
   const seenIds = new Set<string>();
@@ -251,9 +268,14 @@ export function buildMenuQaSystemPrompt(
   const matchedBlock =
     contextItems.length > 0
       ? contextItems
-          .map((m) => formatMenuItemForPrompt(m.item, m.categoryName, modifierGroupsById))
+          .map((m) =>
+            formatMenuItemForPrompt(m.item, m.categoryName, modifierGroupsById, {
+              compact: Boolean(options.compactContext),
+              includeAllergens: asksAllergyOrDietary,
+            })
+          )
           .join("\n")
-      : "(No specific item matched; mention categories and ask what they'd like.)";
+      : "(No menu lookup needed for this turn; use search_menu if caller asks about menu items.)";
 
   const openLine = hours.acceptsImmediatePickup
     ? `Open now (${hours.spokenTodayHours}, prep ~${restaurant.prepMinutes} min).`

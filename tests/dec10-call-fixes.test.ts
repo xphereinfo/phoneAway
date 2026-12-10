@@ -425,9 +425,6 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
             };
           }
           if (step === 2) {
-            return { text: "Added a small Margherita pizza. Anything else?", toolCalls: [], model: o.model, usage: { inputTokens: 200, outputTokens: 12 } };
-          }
-          if (step === 3) {
             // Caller said "Nothing." -> model wrongly tries to call end_call while order is still a draft!
             return {
               text: "",
@@ -436,16 +433,8 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
               usage: { inputTokens: 200, outputTokens: 12 },
             };
           }
-          if (step === 4) {
-            return {
-              text: "Before we finish, your order isn't confirmed yet — would you like to confirm it? What name should I put it under?",
-              toolCalls: [],
-              model: o.model,
-              usage: { inputTokens: 200, outputTokens: 22 },
-            };
-          }
-          // Caller explicitly cancels and says goodbye -> end_call IS allowed now
-          if (step === 5) {
+          // Caller explicitly cancels and says goodbye -> end_call IS allowed now (accepted end_call runs Round 2 goodbye)
+          if (step === 3) {
             return {
               text: "",
               toolCalls: [{ id: "p3", name: "end_call", arguments: { reason: "caller_cancelled" } }],
@@ -541,7 +530,7 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
         async respond(msgs, _tools, o) {
           step++;
           if (step === 1) {
-            // Turn 1: Caller asks for Smokehouse BBQ Bacon Burger without cook temp or side
+            // Turn 1: Caller asks for Smokehouse BBQ Bacon Burger without cook temp or side (1 round via direct question)
             return {
               text: "",
               toolCalls: [
@@ -562,15 +551,7 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
             };
           }
           if (step === 2) {
-            return {
-              text: "How would you like the Smokehouse BBQ Bacon Burger cooked: medium rare, medium, medium well, or well done?",
-              toolCalls: [],
-              model: o.model,
-              usage: { inputTokens: 320, outputTokens: 20 },
-            };
-          }
-          if (step === 3) {
-            // Turn 2: Caller says ONLY "I want it in medium"
+            // Turn 2: Caller says ONLY "I want it in medium" (1 round via direct side question)
             capturedTurn2Messages.push(...msgs);
             // Verify prompt still remembers Smokehouse BBQ Bacon Burger + pending choice + prior tool result!
             return {
@@ -590,16 +571,8 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
               usage: { inputTokens: 340, outputTokens: 25 },
             };
           }
-          if (step === 4) {
-            return {
-              text: "And what side would you like with the Smokehouse BBQ Bacon Burger: sea salt fries, sweet potato fries, apple cider slaw, house side salad, or crispy onion rings?",
-              toolCalls: [],
-              model: o.model,
-              usage: { inputTokens: 360, outputTokens: 24 },
-            };
-          }
-          if (step === 5) {
-            // Turn 3: Caller says "Fries please, and also a Double Smash Burger with onion rings."
+          if (step === 3) {
+            // Turn 3: Caller says "Fries please, and also a Double Smash Burger with onion rings." (1 round via direct summary)
             return {
               text: "",
               toolCalls: [
@@ -625,7 +598,7 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
             };
           }
           return {
-            text: "Got it — a Smokehouse BBQ Bacon Burger cooked medium with sea salt fries, and a Double Smash Burger with crispy onion rings. Anything else?",
+            text: "Anything else?",
             toolCalls: [],
             model: o.model,
             usage: { inputTokens: 400, outputTokens: 25 },

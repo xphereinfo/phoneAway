@@ -36,7 +36,10 @@ import {
 } from "../telemetry/metrics.js";
 import type { CallOutcome, Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
-import { groupSentencesForTts } from "../voice/sentence-splitter.js";
+import {
+  groupSentencesForTts,
+  splitFirstSentenceAndRest,
+} from "../voice/sentence-splitter.js";
 
 export interface CallSessionDeps {
   telephony: TelephonyAdapter;
@@ -54,12 +57,16 @@ export interface CallSessionDeps {
   claimStreamForCall?: () => boolean;
   /** Deadline in ms for an authenticated Twilio `start` message after WebSocket attach (default 5000). */
   startTimeoutMs?: number;
-  /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 2000). */
+  /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 2500). */
   fillerDelayMs?: number;
   /** Extra safety buffer (ms) beyond audio duration when waiting for Twilio's final `mark` before socket close. */
   closeMarkGraceMs?: number;
   /** Optional isolate-level in-memory cache for synthesized greeting audio (works even without R2). */
   greetingAudioCache?: Map<string, Uint8Array>;
+  /** Optional isolate-level in-memory cache for short filler audio ("One moment."). */
+  fillerAudioCache?: Map<string, Uint8Array>;
+  /** Optional hint to force 2-part first-sentence pipelining when TTS cannot stream. */
+  preferFirstSentencePipelining?: boolean;
   /** Optional hook invoked once finalize completes so the DO can clear timers and release activeCore. */
   onFinalized?: () => void;
   orderEngine?: DeterministicOrderEngine;
@@ -121,14 +128,29 @@ const GENERIC_CONFIRM_QUESTION_REGEX =
 const ERROR_ACKNOWLEDGMENT_REGEX =
   /\b(sorry|couldn'?t|could not|didn'?t|did not|unable|failed|wasn'?t able|not saved|not confirmed|isn'?t confirmed|missing)\b/i;
 
-const MAX_TOOL_ROUNDS_PER_TURN = 4;
+const CALLER_MENU_QUESTION_REGEX =
+  /\b(how much|what (kind|types|sizes|else|do you have|are your|is in|comes with|options|flavors|sides|drinks|desserts|pizzas|burgers|salads|wings|sandwiches)|do you have|any (vegan|vegetarian|gluten|dairy|nut|spicy)|allerg|ingredient|calories|price|cost|menu|recommend)\b/i;
+
+const DIRECT_SPEAK_TOOLS = new Set([
+  "add_item",
+  "change_item",
+  "remove_item",
+  "set_name",
+  "set_pickup_time",
+  "read_back",
+  "confirm_order",
+]);
+
+const MAX_TOOL_ROUNDS_PER_TURN = 3;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
-const DEFAULT_FILLER_DELAY_MS = 2000;
+const DEFAULT_FILLER_DELAY_MS = 2500;
 const DEFAULT_CLOSE_MARK_GRACE_MS = 250;
+const LLM_RETRY_TIMEOUT_CAP_MS = 2500;
 const MAX_CALLER_SPEAKING_GUARD_MS = 15_000;
-const MAX_DISCUSSED_MENU_ITEMS = 12;
-const MAX_HISTORY_USER_TURNS = 6;
+const MAX_DISCUSSED_MENU_ITEMS = 4;
+const MAX_HISTORY_USER_TURNS = 4;
+const MAX_HISTORY_TOOL_TURNS = 2;
 const LLM_SINGLE_TURN_FALLBACK_SPEECH =
   "Sorry, I had a quick hiccup there. Could you say that one more time?";
 
@@ -203,6 +225,7 @@ export class CallSessionCore {
   private finalized = false;
   private lastMarkName: string | null = null;
   private cachedFillerAudio: Uint8Array | null = null;
+  private ttsSupportsStreaming = true;
   private pendingCloseDrain: PendingCloseDrain | null = null;
   private lastSpokenReply = "";
   private fallbackRotation = 0;
@@ -1006,8 +1029,15 @@ export class CallSessionCore {
     let confirmedInThisTurn = false;
     let sawReadbackRequired = false;
     let sawConfirmOrEndRefusal = false;
-    const fillerState: { played: boolean; pending: Promise<void> | null } = {
+    const fillerAbortController = new AbortController();
+    abortController.signal.addEventListener(
+      "abort",
+      () => fillerAbortController.abort(),
+      { once: true }
+    );
+    const fillerState: { played: boolean; sentToTwilio: boolean; pending: Promise<void> | null } = {
       played: false,
+      sentToTwilio: false,
       pending: null,
     };
     const breakdown: TurnLatencyBreakdown = {
@@ -1023,7 +1053,9 @@ export class CallSessionCore {
       if (fillerState.played || turnResolved || abortController.signal.aborted) return;
       fillerState.played = true;
       breakdown.fillerPlayed = true;
-      fillerState.pending = this.playFillerPhrase(abortController.signal);
+      fillerState.pending = this.playFillerPhrase(fillerAbortController.signal, () => {
+        fillerState.sentToTwilio = true;
+      });
     };
 
     const fillerTimer =
@@ -1054,7 +1086,8 @@ export class CallSessionCore {
           abortController.signal,
           round,
           triggerFillerOnce,
-          breakdown
+          breakdown,
+          executedToolLog.length > 0
         );
         breakdown.llmRounds++;
         breakdown.llmTotalMs += Math.max(0, this.nowMs() - roundStartMs);
@@ -1101,6 +1134,7 @@ export class CallSessionCore {
         // Execute every tool call deterministically through OrderToolExecutor
         let mandatorySpeech: string | undefined;
         let allCallsDeduplicated = true;
+        const roundResults: Array<Awaited<ReturnType<OrderToolExecutor["execute"]>>> = [];
 
         const toolStartMs = this.nowMs();
         for (const tc of effectiveToolCalls) {
@@ -1136,6 +1170,7 @@ export class CallSessionCore {
             };
           }
 
+          roundResults.push(result);
           this.rememberDiscussedItemsFromToolResult(result.data);
 
           if (!result.data["deduplicated"]) {
@@ -1241,6 +1276,20 @@ export class CallSessionCore {
           break;
         }
 
+        // Skip the extra LLM round when self-contained ordering tools already have a clear,
+        // natural spoken reply or question (saves ~2.5–6 s per ordering turn).
+        const directReply = await this.tryBuildDirectToolReply(
+          roundResults,
+          redactedText,
+          callerSeq,
+          executedToolLog,
+          this.nowMs()
+        );
+        if (directReply) {
+          finalReplyText = directReply;
+          break;
+        }
+
         // If the model repeated only already-executed tools in this round, nudge it to speak now.
         if (allCallsDeduplicated) {
           messages.push({
@@ -1336,6 +1385,7 @@ export class CallSessionCore {
       if (abortController.signal.aborted) {
         turnResolved = true;
         if (fillerTimer !== null) clearTimeout(fillerTimer);
+        fillerAbortController.abort();
         return;
       }
 
@@ -1375,7 +1425,7 @@ export class CallSessionCore {
         } else {
           turnResolved = true;
           if (fillerTimer !== null) clearTimeout(fillerTimer);
-          await fillerState.pending?.catch(() => {});
+          fillerAbortController.abort();
           await this.initiateTransfer(
             "llm_failure",
             "Sorry, I'm having trouble on my side right now. Let me transfer you to someone at the restaurant.",
@@ -1393,6 +1443,11 @@ export class CallSessionCore {
 
     if (abortController.signal.aborted) return;
 
+    // Never let an un-sent filler TTS request delay the real reply: abort it immediately!
+    if (!fillerState.sentToTwilio) {
+      fillerAbortController.abort();
+    }
+
     // Final hard guard: never allow raw tool-call JSON to be spoken or stored as agent speech
     const sanitized = sanitizeSpokenReply(finalReplyText);
     if (sanitized.wasFallback) {
@@ -1404,8 +1459,6 @@ export class CallSessionCore {
     finalReplyText = sanitized.text;
     if (!finalReplyText) return;
 
-    // Wait for any in-flight filler to finish sending before real reply audio so frames never interleave
-    await fillerState.pending?.catch(() => {});
     if (abortController.signal.aborted) return;
 
     this.history.push({ role: "user", content: redactedText });
@@ -1498,8 +1551,15 @@ export class CallSessionCore {
   private compactToolResultForHistory(ok: boolean, data: Record<string, unknown>): string {
     const compact: Record<string, unknown> = { ok };
     if (typeof data["code"] === "string") compact["code"] = data["code"];
-    if (typeof data["message"] === "string") compact["message"] = data["message"];
-    else if (typeof data["error"] === "string") compact["error"] = data["error"];
+    if (!ok) {
+      const reason =
+        typeof data["message"] === "string"
+          ? data["message"]
+          : typeof data["error"] === "string"
+            ? data["error"]
+            : "";
+      if (reason) compact["error"] = reason.slice(0, 140);
+    }
     if (data["resolvedItem"] && typeof data["resolvedItem"] === "object") {
       compact["resolvedItem"] = data["resolvedItem"];
     }
@@ -1510,25 +1570,30 @@ export class CallSessionCore {
     if (data["missingGroup"] && typeof data["missingGroup"] === "object") {
       const mg = data["missingGroup"] as Record<string, unknown>;
       const opts = Array.isArray(mg["options"])
-        ? (mg["options"] as Array<Record<string, unknown>>).map((o) => o["name"]).filter(Boolean)
+        ? (mg["options"] as Array<Record<string, unknown>>).slice(0, 5).map((o) => o["name"]).filter(Boolean)
         : [];
       compact["missingGroup"] = { name: mg["name"], options: opts };
     }
     if (typeof data["spokenPickupTime"] === "string") {
-      compact["spokenPickupTime"] = data["spokenPickupTime"];
+      compact["pickup"] = data["spokenPickupTime"];
     }
     if (typeof data["customerFirstName"] === "string") {
-      compact["customerFirstName"] = data["customerFirstName"];
+      compact["name"] = data["customerFirstName"];
     }
     if (Array.isArray(data["matches"])) {
       compact["matches"] = (data["matches"] as Array<Record<string, unknown>>)
-        .slice(0, 5)
+        .slice(0, 3)
         .map((m) => m["name"])
         .filter(Boolean);
     }
     return JSON.stringify(compact);
   }
 
+  /**
+   * Keeps at most the last `MAX_HISTORY_USER_TURNS` (4) caller turns; preserves tool-call/result
+   * pairs only for the latest `MAX_HISTORY_TOOL_TURNS` (2) caller turns and trims older tool
+   * payloads so prompts stay small and fast.
+   */
   private sliceRecentHistory(): LlmMessage[] {
     if (this.history.length === 0) return [];
     const userIndices: number[] = [];
@@ -1537,11 +1602,26 @@ export class CallSessionCore {
         userIndices.push(i);
       }
     }
-    if (userIndices.length <= MAX_HISTORY_USER_TURNS) {
-      return this.history.slice();
+    const startIdx =
+      userIndices.length <= MAX_HISTORY_USER_TURNS
+        ? 0
+        : userIndices[userIndices.length - MAX_HISTORY_USER_TURNS]!;
+    const toolCutoffIdx =
+      userIndices.length <= MAX_HISTORY_TOOL_TURNS
+        ? startIdx
+        : userIndices[userIndices.length - MAX_HISTORY_TOOL_TURNS]!;
+
+    const sliced: LlmMessage[] = [];
+    for (let i = startIdx; i < this.history.length; i++) {
+      const msg = this.history[i]!;
+      if (i < toolCutoffIdx) {
+        // Older turns: drop verbose tool-call/result pairs, keep only spoken user/assistant text.
+        if (msg.role === "tool") continue;
+        if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) continue;
+      }
+      sliced.push(msg);
     }
-    const startIdx = userIndices[userIndices.length - MAX_HISTORY_USER_TURNS]!;
-    return this.history.slice(startIdx);
+    return sliced;
   }
 
   private pickVariedLine(candidates: string[]): string {
@@ -1553,6 +1633,195 @@ export class CallSessionCore {
       }
     }
     return candidates[0]!;
+  }
+
+  /**
+   * Fix 2 (Skip extra LLM round after tools): when every tool in the round is a self-contained
+   * ordering/validation tool with a clear natural spoken message or question (and the caller did
+   * not also ask a menu/price/allergen question), returns the spoken reply directly so we save
+   * an entire 2.5–6 s follow-up LLM round.
+   */
+  private async tryBuildDirectToolReply(
+    roundResults: Array<Awaited<ReturnType<OrderToolExecutor["execute"]>>>,
+    callerText: string,
+    callerSeq: number,
+    executedToolLog: Array<Record<string, unknown>>,
+    nowMs: number
+  ): Promise<string | null> {
+    if (!this.orderTools || roundResults.length === 0) return null;
+    if (CALLER_MENU_QUESTION_REGEX.test(callerText)) return null;
+
+    // Only direct-speak when every tool in this batch is self-contained (keep LLM for search_menu,
+    // get_cart, and accepted end_call goodbyes).
+    const allSelfContained = roundResults.every(
+      (r) =>
+        DIRECT_SPEAK_TOOLS.has(r.name) ||
+        (r.name === "end_call" && !r.ok && r.data["code"] === "ORDER_NOT_CONFIRMED")
+    );
+    if (!allSelfContained) return null;
+
+    // Do not short-circuit if every call was a pure duplicate no-op (e.g. model repeating add_item)
+    // unless a real failure occurred.
+    const anyFailed = roundResults.some((r) => !r.ok);
+    const anyNonDedup = roundResults.some((r) => !r.data["deduplicated"]);
+    if (!anyFailed && !anyNonDedup) return null;
+
+    // 1. If any tool failed, handle partial add_item batches via LLM and direct-speak standalone failures.
+    if (anyFailed) {
+      const hasAddedItemInBatch = roundResults.some(
+        (r) => r.ok && r.name === "add_item" && !r.data["deduplicated"]
+      );
+      const hasFailedAddItemInBatch = roundResults.some((r) => !r.ok && r.name === "add_item");
+      // Mixed multi-item request where some items succeeded and another wasn't found (e.g. S4):
+      // let the LLM acknowledge both and finish any remaining checkout tools in the caller's turn.
+      if (hasAddedItemInBatch && hasFailedAddItemInBatch) {
+        return null;
+      }
+
+      const firstFail = roundResults.find((r) => !r.ok)!;
+      // If confirm_order failed READBACK_REQUIRED and everything else is ready, run read_back now!
+      if (
+        firstFail.name === "confirm_order" &&
+        firstFail.data["code"] === "READBACK_REQUIRED" &&
+        this.orderTools.getCheckoutState(nowMs) === "needs_readback"
+      ) {
+        const autoRb = await this.orderTools.execute(
+          { id: "auto-readback", name: "read_back", arguments: {} },
+          { turnId: callerSeq, callerText }
+        );
+        if (autoRb.ok && autoRb.mandatorySpokenText) {
+          executedToolLog.push({
+            id: "auto-readback",
+            name: "read_back",
+            arguments: {},
+            ok: true,
+            data: autoRb.data,
+          });
+          this.lastConfirmFailureCode = null;
+          this.consecutiveConfirmFailureCount = 0;
+          return autoRb.mandatorySpokenText;
+        }
+      }
+
+      const rawMsg =
+        typeof firstFail.data["message"] === "string" && firstFail.data["message"].trim()
+          ? firstFail.data["message"].trim()
+          : typeof firstFail.data["error"] === "string" && firstFail.data["error"].trim()
+            ? firstFail.data["error"].trim()
+            : "";
+      if (rawMsg) {
+        if (firstFail.name === "set_pickup_time" && !/[?!]$/.test(rawMsg)) {
+          return `${rawMsg} What time works for you?`;
+        }
+        return rawMsg;
+      }
+      return this.orderTools.getMissingCheckoutDetailPrompt(nowMs).message;
+    }
+
+    // 2. All tools in the batch succeeded!
+    const nonDedupResults = roundResults.filter((r) => !r.data["deduplicated"]);
+    const hasSetName = nonDedupResults.some((r) => r.name === "set_name");
+    const hasSetPickup = nonDedupResults.some((r) => r.name === "set_pickup_time");
+    const hasCartMutation = nonDedupResults.some(
+      (r) => r.name === "add_item" || r.name === "change_item" || r.name === "remove_item"
+    );
+    const cart = this.orderTools.getCart();
+
+    // When a checkout-detail-only turn (set_name / set_pickup_time without adding new items)
+    // completes the order details, deliver read_back or ask for the remaining detail right away.
+    if (
+      (hasSetName || hasSetPickup) &&
+      !hasCartMutation &&
+      cart.items.length > 0 &&
+      !this.orderTools.getConfirmedOrder()
+    ) {
+      const state = this.orderTools.getCheckoutState(nowMs);
+      if (state === "needs_readback") {
+        // Items + name + pickup time are all ready -> deliver exact read-back right away (0 extra LLM rounds)!
+        const autoRb = await this.orderTools.execute(
+          { id: "auto-readback", name: "read_back", arguments: {} },
+          { turnId: callerSeq, callerText }
+        );
+        if (autoRb.ok && autoRb.mandatorySpokenText) {
+          executedToolLog.push({
+            id: "auto-readback",
+            name: "read_back",
+            arguments: {},
+            ok: true,
+            data: autoRb.data,
+          });
+          return autoRb.mandatorySpokenText;
+        }
+      }
+      if (hasSetPickup && state === "needs_name") {
+        const pickupRes = nonDedupResults.find((r) => r.name === "set_pickup_time")!;
+        const spokenPickup =
+          typeof pickupRes.data["spokenPickupTime"] === "string"
+            ? `Got it, pickup is set for ${pickupRes.data["spokenPickupTime"]}.`
+            : "Got your pickup time.";
+        return `${spokenPickup} What name should I put the order under?`;
+      }
+      if (hasSetName && state === "needs_pickup_time") {
+        const missing = this.orderTools.getMissingCheckoutDetailPrompt(nowMs);
+        return `Got it, ${cart.customerFirstName}. ${missing.message}`;
+      }
+    }
+
+    // Summarize successful add_item / change_item / remove_item / set_pickup_time / set_name cleanly
+    const addedLines = nonDedupResults
+      .filter((r) => r.name === "add_item" && r.data["addedLine"])
+      .map(
+        (r) =>
+          r.data["addedLine"] as {
+            qty?: number;
+            nameCopy?: string;
+            sizeCopy?: string | null;
+            modifiers?: Array<{ nameCopy: string }>;
+          }
+      );
+
+    if (addedLines.length > 1) {
+      const parts = addedLines.map((line) => {
+        const qtyPrefix = (line.qty ?? 1) === 1 ? "a" : String(line.qty);
+        const sizePrefix = line.sizeCopy ? `${line.sizeCopy} ` : "";
+        const mods =
+          line.modifiers && line.modifiers.length > 0
+            ? ` with ${line.modifiers.map((m) => m.nameCopy).join(" and ")}`
+            : "";
+        return `${qtyPrefix} ${sizePrefix}${line.nameCopy ?? ""}${mods}`.trim();
+      });
+      const summary =
+        parts.length === 2
+          ? `${parts[0]} and ${parts[1]}`
+          : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+      const followUp = this.pickVariedLine([
+        "Anything else for you?",
+        "Can I get you anything else?",
+        "What else can I add?",
+      ]);
+      return `Got it, I added ${summary}. ${followUp}`;
+    }
+
+    // Prefer the primary non-deduplicated cart-mutation message if add_item + set_name ran together.
+    const primary =
+      (hasCartMutation
+        ? [...nonDedupResults]
+            .reverse()
+            .find((r) => r.name === "add_item" || r.name === "change_item" || r.name === "remove_item")
+        : nonDedupResults[nonDedupResults.length - 1]) ?? nonDedupResults[nonDedupResults.length - 1];
+    if (!primary) return null;
+
+    const msg = typeof primary.data["message"] === "string" ? primary.data["message"].trim() : "";
+    if (!msg) return null;
+    if (/[?!]$/.test(msg)) return msg;
+
+    const followUp = this.pickVariedLine([
+      "Anything else for you?",
+      "Can I get you anything else?",
+      "What else can I add?",
+      "Anything else you'd like to add?",
+    ]);
+    return `${msg} ${followUp}`;
   }
 
   /**
@@ -1732,8 +2001,11 @@ export class CallSessionCore {
   }
 
   /**
-   * Section 10: Model timeout or error -> fire cached filler ("One moment.") without blocking
-   * the retry, retry once on the same model, then on fallback model if configured; else throw.
+   * Section 10 & Fix 4 (fewer wasted retries):
+   * - On a follow-up round after tools already executed (`hasExecutedTools`), do NOT burn another
+   *   4 s retrying on timeout — throw immediately so `handleCallerTurn` speaks the tool result directly.
+   * - On Round 0, retry once on timeout/error using a tighter timeout cap (`<= 2500 ms`) and
+   *   smaller `maxTokens: 100` so a retry never adds a full extra 4 s wait.
    */
   private async callLlmWithRetryAndFallback(
     messages: LlmMessage[],
@@ -1741,10 +2013,13 @@ export class CallSessionCore {
     signal: AbortSignal,
     round: number,
     onTriggerFiller: () => void,
-    breakdown: TurnLatencyBreakdown
+    breakdown: TurnLatencyBreakdown,
+    hasExecutedTools = false
   ): Promise<LlmResponse> {
-    const modelsToTry = [this.deps.config.llmModel, this.deps.config.llmModel];
-    if (this.deps.config.llmFallbackModel) {
+    const modelsToTry = hasExecutedTools
+      ? [this.deps.config.llmModel]
+      : [this.deps.config.llmModel, this.deps.config.llmModel];
+    if (!hasExecutedTools && this.deps.config.llmFallbackModel) {
       modelsToTry.push(this.deps.config.llmFallbackModel);
     }
 
@@ -1752,13 +2027,19 @@ export class CallSessionCore {
 
     for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
       const model = modelsToTry[attempt]!;
+      const isRetry = attempt > 0;
+      const attemptTimeoutMs = isRetry
+        ? Math.min(this.deps.config.llmTimeoutMs, LLM_RETRY_TIMEOUT_CAP_MS)
+        : this.deps.config.llmTimeoutMs;
+      const attemptMaxTokens = isRetry ? 100 : 140;
+
       breakdown.llmAttempts++;
       try {
         return await this.deps.llm.respond(messages, tools, {
           model,
           temperature: 0.2,
-          maxTokens: 150,
-          timeoutMs: this.deps.config.llmTimeoutMs,
+          maxTokens: attemptMaxTokens,
+          timeoutMs: attemptTimeoutMs,
           signal,
         });
       } catch (err) {
@@ -1772,7 +2053,7 @@ export class CallSessionCore {
           round,
           attempt: attempt + 1,
           model,
-          timeout_ms: this.deps.config.llmTimeoutMs,
+          timeout_ms: attemptTimeoutMs,
           is_timeout: err instanceof LlmTimeoutError,
           error_name: err instanceof Error ? err.name : typeof err,
           error: err instanceof Error ? err.message : String(err),
@@ -1788,10 +2069,11 @@ export class CallSessionCore {
     throw lastError;
   }
 
-  private async playFillerPhrase(signal: AbortSignal): Promise<void> {
+  private async playFillerPhrase(signal: AbortSignal, onSent?: () => void): Promise<void> {
     if (signal.aborted) return;
+    const fillerKey = `filler:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
     try {
-      let audio = this.cachedFillerAudio;
+      let audio = this.cachedFillerAudio ?? this.deps.fillerAudioCache?.get(fillerKey) ?? null;
       if (!audio) {
         const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
           model: this.deps.config.ttsModel,
@@ -1804,9 +2086,17 @@ export class CallSessionCore {
         audio = ttsRes.audio;
         if (audio.byteLength > 0) {
           this.cachedFillerAudio = audio;
+          if (this.deps.fillerAudioCache) {
+            if (this.deps.fillerAudioCache.size >= 16) {
+              const oldest = this.deps.fillerAudioCache.keys().next().value;
+              if (oldest) this.deps.fillerAudioCache.delete(oldest);
+            }
+            this.deps.fillerAudioCache.set(fillerKey, audio);
+          }
         }
       }
       if (signal.aborted || !audio || audio.byteLength === 0) return;
+      onSent?.();
       this.sendMulawAudio(audio, `filler:${this.turnSeq}:end`);
     } catch {
       // Best-effort filler
@@ -1858,6 +2148,22 @@ export class CallSessionCore {
     }
   }
 
+  private isPureCheckoutUtterance(text: string): boolean {
+    const cleaned = text.trim();
+    if (!cleaned) return false;
+    if (CALLER_MENU_QUESTION_REGEX.test(cleaned)) return false;
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length > 8) return false;
+    return (
+      isAffirmativeReadbackReply(cleaned) ||
+      extractSpokenPickupTime(cleaned) !== null ||
+      /^(my name is|it'?s|this is|nothing|that'?s all|that'?s it|no thanks|no,?\s*that'?s|nope|goodbye|bye|cancel)/i.test(
+        cleaned
+      ) ||
+      words.length <= 2
+    );
+  }
+
   private buildTurnMessages(redactedText: string, nowMs: number): LlmMessage[] {
     const recentHistory = this.sliceRecentHistory();
     const messages: LlmMessage[] = [];
@@ -1865,16 +2171,22 @@ export class CallSessionCore {
     if (this.activeMenu) {
       const extraIds: string[] = [];
       const pending = this.orderTools?.getPendingItemSelection();
+      const cart = this.orderTools?.getCart();
+      const hasCartItems = Boolean(cart && cart.items.length > 0);
+      const isCheckoutTurn = hasCartItems && !pending && this.isPureCheckoutUtterance(redactedText);
+
       if (pending) {
         extraIds.push(pending.itemId);
       }
-      if (this.orderTools) {
-        for (const item of this.orderTools.getCart().items) {
+      if (cart) {
+        for (const item of cart.items) {
           extraIds.push(item.itemRef);
         }
       }
-      for (const discussedId of this.discussedItemIds) {
-        extraIds.push(discussedId);
+      if (!isCheckoutTurn) {
+        for (const discussedId of this.discussedItemIds) {
+          extraIds.push(discussedId);
+        }
       }
 
       const { systemPrompt, matchedItems } = buildMenuQaSystemPrompt(
@@ -1882,7 +2194,12 @@ export class CallSessionCore {
         this.activeMenu.menu,
         redactedText,
         new Date(nowMs),
-        { extraItemIds: extraIds }
+        {
+          extraItemIds: extraIds,
+          includeSearchMatches: !isCheckoutTurn,
+          maxSearchMatches: hasCartItems || pending ? 4 : 6,
+          compactContext: hasCartItems || Boolean(pending),
+        }
       );
       this.rememberDiscussedItemIds(matchedItems.map((m) => m.item.id));
 
@@ -1915,12 +2232,14 @@ export class CallSessionCore {
 
   private async synthesizeSentenceWithRetry(
     sentence: string,
-    signal: AbortSignal
-  ): Promise<{ result: TtsResult | null; interrupted: boolean }> {
+    signal: AbortSignal,
+    onAudioChunk?: (chunk: Uint8Array) => void
+  ): Promise<{ result: TtsResult | null; interrupted: boolean; streamedToCallback: boolean }> {
     for (let ttsAttempt = 0; ttsAttempt < 2; ttsAttempt++) {
       if (signal.aborted) {
-        return { result: null, interrupted: true };
+        return { result: null, interrupted: true, streamedToCallback: false };
       }
+      let emittedToCallback = false;
       try {
         const synthesized = await this.deps.tts.speak(sentence, {
           model: this.deps.config.ttsModel,
@@ -1928,11 +2247,22 @@ export class CallSessionCore {
           format: "mulaw",
           rate: 8000,
           signal,
+          onAudioChunk: onAudioChunk
+            ? (chunk) => {
+                if (signal.aborted || chunk.byteLength === 0) return;
+                emittedToCallback = true;
+                onAudioChunk(chunk);
+              }
+            : undefined,
         });
-        return { result: synthesized, interrupted: false };
+        return {
+          result: synthesized,
+          interrupted: false,
+          streamedToCallback: emittedToCallback,
+        };
       } catch (err) {
         if (signal.aborted) {
-          return { result: null, interrupted: true };
+          return { result: null, interrupted: true, streamedToCallback: emittedToCallback };
         }
         logStructured("warn", "tts.attempt_failed", {
           restaurantId: this.ctx.restaurant.id,
@@ -1940,15 +2270,21 @@ export class CallSessionCore {
           attempt: ttsAttempt + 1,
           error: err instanceof Error ? err.message : String(err),
         });
+        // If partial audio was already sent to Twilio before failing, do not retry mid-sentence
+        if (emittedToCallback) {
+          return { result: null, interrupted: false, streamedToCallback: true };
+        }
       }
     }
-    return { result: null, interrupted: false };
+    return { result: null, interrupted: false, streamedToCallback: false };
   }
 
   /**
-   * Synthesizes each reply in a single Aura-2 TTS request (up to 1200 chars; Aura-2 supports
-   * up to 2000 chars per request) so intonation flows naturally across sentences without pitch
-   * resets or inter-sentence gaps. Retries once on TTS failure; transfers if still failing.
+   * Streams outbound TTS audio to Twilio as soon as the first audio bytes arrive (`onAudioChunk`
+   * -> immediate 160-byte / 20 ms mu-law frames) instead of waiting for the full reply to finish
+   * downloading. If the TTS backend cannot stream incrementally, falls back to 2-part pipelining
+   * (`[firstSentence, restOfReply]`) so the first sentence starts playing immediately while the
+   * rest synthesizes in parallel. Keeps barge-in abort working at every chunk boundary.
    */
   private async speakAgentReply(
     replyText: string,
@@ -1958,7 +2294,12 @@ export class CallSessionCore {
     toolCalls?: Array<Record<string, unknown>>,
     breakdown?: TurnLatencyBreakdown
   ): Promise<SpokenPlaybackInfo> {
-    const chunks = groupSentencesForTts(replyText, 1200);
+    const useTwoPartPipelining =
+      !this.ttsSupportsStreaming || Boolean(this.deps.preferFirstSentencePipelining);
+    const chunks = useTwoPartPipelining
+      ? splitFirstSentenceAndRest(replyText, 140)
+      : groupSentencesForTts(replyText, 1200);
+
     if (chunks.length === 0) {
       return { lastMarkName: null, totalAudioBytes: 0, interrupted: false };
     }
@@ -1971,10 +2312,69 @@ export class CallSessionCore {
     let lastSentMarkName: string | null = null;
     let totalAudioBytes = 0;
 
-    // Kick off TTS synthesis concurrently across chunks (single request for all normal replies)
     const ttsStartMs = this.nowMs();
-    const synthesisPromises = chunks.map((chunk) =>
-      this.synthesizeSentenceWithRetry(chunk, signal)
+    let residual = new Uint8Array(0);
+
+    const recordFirstAudioIfNeeded = () => {
+      if (firstAudioSentMs === null) {
+        firstAudioSentMs = this.nowMs();
+        firstTtsMs = Math.max(0, firstAudioSentMs - ttsStartMs);
+      }
+    };
+
+    const pushStreamBytes = (incoming: Uint8Array) => {
+      if (signal.aborted || incoming.byteLength === 0) return;
+      totalAudioBytes += incoming.byteLength;
+      if (!this.socket || !this.streamSid) {
+        recordFirstAudioIfNeeded();
+        return;
+      }
+
+      const combined = new Uint8Array(residual.byteLength + incoming.byteLength);
+      if (residual.byteLength > 0) combined.set(residual, 0);
+      combined.set(incoming, residual.byteLength);
+
+      let offset = 0;
+      while (offset + 160 <= combined.byteLength) {
+        if (signal.aborted) return;
+        this.isSpeaking = true;
+        recordFirstAudioIfNeeded();
+        this.deps.telephony.sendAudio(
+          this.socket,
+          this.streamSid,
+          combined.subarray(offset, offset + 160)
+        );
+        offset += 160;
+      }
+      residual = offset < combined.byteLength ? combined.slice(offset) : new Uint8Array(0);
+    };
+
+    const flushStreamWithMark = (markName: string) => {
+      if (signal.aborted) return;
+      if (residual.byteLength > 0) {
+        const padded = new Uint8Array(160).fill(0xff);
+        padded.set(residual, 0);
+        residual = new Uint8Array(0);
+        if (this.socket && this.streamSid) {
+          this.isSpeaking = true;
+          recordFirstAudioIfNeeded();
+          this.deps.telephony.sendAudio(this.socket, this.streamSid, padded);
+        } else {
+          recordFirstAudioIfNeeded();
+        }
+      }
+      if (this.socket && this.streamSid) {
+        this.isSpeaking = true;
+        this.activePlaybackMarkName = markName;
+        this.deps.telephony.mark(this.socket, this.streamSid, markName);
+      }
+      lastSentMarkName = markName;
+    };
+
+    // Kick off chunk 0 with live streaming straight to Twilio; if there is a 2nd chunk, kick it off
+    // concurrently in the background (without interleaving frames into Twilio while chunk 0 streams).
+    const synthesisPromises = chunks.map((chunk, idx) =>
+      this.synthesizeSentenceWithRetry(chunk, signal, idx === 0 ? pushStreamBytes : undefined)
     );
 
     for (let i = 0; i < chunks.length; i++) {
@@ -1998,14 +2398,21 @@ export class CallSessionCore {
         break;
       }
 
-      this.metrics.addTtsChars(outcome.result.characters);
-      if (firstAudioSentMs === null) {
-        firstAudioSentMs = this.nowMs();
-        firstTtsMs = Math.max(0, firstAudioSentMs - ttsStartMs);
+      // If the TTS backend returned a non-streaming slow blob (>1.5s), switch subsequent long
+      // replies on this call to 2-part first-sentence pipelining automatically.
+      if (outcome.result.streamed === false && outcome.result.firstAudioMs >= 1500) {
+        this.ttsSupportsStreaming = false;
       }
-      totalAudioBytes += outcome.result.audio.byteLength;
-      lastSentMarkName = markName;
-      this.sendMulawAudio(outcome.result.audio, markName);
+
+      this.metrics.addTtsChars(outcome.result.characters);
+
+      // Forward buffered audio when this chunk wasn't already streamed incrementally via onAudioChunk
+      if (!outcome.streamedToCallback && outcome.result.audio.byteLength > 0) {
+        pushStreamBytes(outcome.result.audio);
+      }
+      if (isLast) {
+        flushStreamWithMark(markName);
+      }
     }
 
     const responseLatencyMs =

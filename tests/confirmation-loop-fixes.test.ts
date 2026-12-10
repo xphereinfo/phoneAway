@@ -313,9 +313,6 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
             };
           }
           if (step === 2) {
-            return { text: "Added a Double Smash Burger with crispy onion rings.", toolCalls: [], model: o.model, usage: { inputTokens: 150, outputTokens: 12 } };
-          }
-          if (step === 3) {
             // Note-only change_item where model fills unused new_item with "none"
             return {
               text: "",
@@ -330,11 +327,8 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
               usage: { inputTokens: 150, outputTokens: 20 },
             };
           }
-          if (step === 4) {
-            return { text: "Got it, I added no lettuce to your Double Smash Burger.", toolCalls: [], model: o.model, usage: { inputTokens: 150, outputTokens: 12 } };
-          }
-          if (step === 5) {
-            // Failing set_pickup_time (9:30 AM while closed until 11 AM) where model tries to lie that pickup is set!
+          if (step === 3) {
+            // Failing set_pickup_time (9:30 AM while closed until 11 AM) on a turn with a menu question so Round 2 runs and tries to lie!
             return {
               text: "",
               toolCalls: [{ id: "c3", name: "set_pickup_time", arguments: { local_time: "9:30 AM" } }],
@@ -342,7 +336,7 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
               usage: { inputTokens: 150, outputTokens: 20 },
             };
           }
-          if (step === 6) {
+          if (step === 4) {
             return {
               text: "Great, pickup is set for 9:30 AM and your order is confirmed!",
               toolCalls: [],
@@ -365,8 +359,8 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
     expect(h.core.getOrderTools()!.getCart().items[0]!.nameCopy).toBe("Double Smash Burger");
     expect(h.core.getOrderTools()!.getCart().items[0]!.note).toBe("no lettuce");
 
-    // Failed set_pickup_time -> truthful guard blocks false "pickup is set / order is confirmed" claim!
-    h.say("Can I pick it up at nine thirty?");
+    // Failed set_pickup_time -> truthful guard blocks false "pickup is set / order is confirmed" claim even when Round 2 runs!
+    h.say("What are your hours, and can I pick it up at nine thirty?");
     await h.core.flushPendingTurns();
     const reply = h.spokenCalls[h.spokenCalls.length - 1]!.text;
     expect(reply.toLowerCase()).not.toContain("order is confirmed");
@@ -379,7 +373,7 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
   it("Fix 5: replays call 4aa60b8c sequence and breaks confirmation loop, ending confirmed with 12:00 PM local pickup and real name", async () => {
     let step = 0;
     const responses: Array<{ text: string; toolCalls?: LlmToolCall[] }> = [
-      // Turn 1: Add Double Smash Burger with onion rings
+      // Turn 1: Add Double Smash Burger with onion rings (1 round via direct reply)
       {
         text: "",
         toolCalls: [
@@ -390,7 +384,6 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
           },
         ],
       },
-      { text: "Got it, one Double Smash Burger with crispy onion rings." },
 
       // Turn 2: Caller says "no lettuce, pick up at twelve PM" -> model sends placeholder name "none", pickup_at_utc "none", local_time "12:00 PM", change_item with new_item "none"
       {
@@ -401,23 +394,18 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
           { id: "r4", name: "set_pickup_time", arguments: { local_time: "12:00 PM", pickup_at_utc: "none" } },
         ],
       },
-      // Model tries to falsely say "under none" -> guard must override and ask for name!
-      { text: "I've got your order under none for 12:00 PM." },
 
-      // Turn 3: Caller says "Yes." -> model tries confirm_order while name is still missing -> fails NAME_REQUIRED
+      // Turn 3: Caller says "Yes." -> model tries confirm_order while name is still missing -> fails NAME_REQUIRED -> asks ONLY for name
       {
         text: "",
         toolCalls: [{ id: "r5", name: "confirm_order", arguments: { caller_confirmed: true } }],
       },
-      // Model wrongly repeats generic confirmation question -> loop breaker forces focused name question!
-      { text: "Would you like me to confirm your order?" },
 
       // Turn 4: Caller says "Yes." again -> model tries end_call("order confirmed") -> refused -> 2nd consecutive NAME_REQUIRED changes question explicitly!
       {
         text: "",
         toolCalls: [{ id: "r6", name: "end_call", arguments: { reason: "order confirmed" } }],
       },
-      { text: "Would you like me to confirm your order?" },
 
       // Turn 5: Caller finally gives real name "Mahmudul" -> set_name succeeds -> read_back runs!
       {

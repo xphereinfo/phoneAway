@@ -369,11 +369,11 @@ describe("Duplicate add_item guard (turn-scoped and idempotency_key)", () => {
       })
     );
 
-    // Caller Turn 1: one pizza requested, LLM calls add_item 3 times across 2 rounds -> only 1 in cart
+    // Caller Turn 1: one pizza requested + price question (so follow-up LLM round runs and attempts a 3rd add) -> still only 1 in cart
     clockMs += 1000;
     flux.emit({
       type: "turnEnd",
-      text: "I'd like a small Margherita pizza please.",
+      text: "I'd like a small Margherita pizza please, and how much is it?",
       confidence: 0.96,
       timestampMs: clockMs,
     });

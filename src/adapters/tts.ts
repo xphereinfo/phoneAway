@@ -11,6 +11,8 @@ export interface TtsSpeakOptions {
   format: "mulaw";
   rate: 8000;
   signal?: AbortSignal;
+  /** Optional streaming callback invoked immediately as raw audio chunks arrive (header already stripped). */
+  onAudioChunk?: (chunk: Uint8Array) => void;
 }
 
 export interface TtsResult {
@@ -21,6 +23,8 @@ export interface TtsResult {
   firstAudioMs: number;
   model: string;
   voice: string;
+  /** True when audio chunks were streamed incrementally before EOF. */
+  streamed?: boolean;
 }
 
 export interface TtsAdapter {

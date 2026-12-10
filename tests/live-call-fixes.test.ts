@@ -201,13 +201,9 @@ describe("Live-call post-stream fixes (JSON tool recovery, silence watchdog, lat
       {
         text: "We have the Caprese panini and the Philly cheesesteak. Would you like to order one?",
       },
-      // Turn 2 round 0: fenced add_item JSON text
+      // Turn 2 round 0: fenced add_item JSON text (speaks direct confirmation without needing Round 1)
       {
         text: '```json\n{"type": "function", "function": {"name": "add_item", "parameters": {"item": "Wood-Fired Margherita Pizza", "size": "Small", "qty": 1}}}\n```',
-      },
-      // Turn 2 round 1: normal spoken reply
-      {
-        text: "I added a small Wood-Fired Margherita Pizza. Anything else?",
       },
       // Turn 3 round 0: truncated/unparseable tool JSON -> must NOT be spoken!
       {
@@ -249,7 +245,12 @@ describe("Live-call post-stream fixes (JSON tool recovery, silence watchdog, lat
     });
     await h.core.flushPendingTurns();
     expect(h.core.getOrderTools()!.getCart().items.length).toBe(1);
-    expect(h.spoken.some((s) => s.includes("small Wood-Fired Margherita Pizza"))).toBe(true);
+    expect(
+      h.spoken.some((s) => {
+        const lower = s.toLowerCase();
+        return lower.includes("small") && lower.includes("wood-fired margherita pizza");
+      })
+    ).toBe(true);
 
     // Turn 3 (unparseable JSON) -> speaks fallback, never raw JSON
     h.flux.emit({

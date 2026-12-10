@@ -319,7 +319,7 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
       scenarioId: "S2",
       nowIso: "2026-12-09T18:00:00.000Z",
       scriptedTurns: [
-        // Caller tries 3 wing sauces -> engine rejects (max 2)
+        // Caller tries 3 wing sauces -> engine rejects (max 2) and speaks error directly without an extra LLM round
         () => ({
           text: "",
           toolCalls: [
@@ -334,11 +334,6 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
             },
           ],
         }),
-        (msgs) => {
-          const toolReply = JSON.parse(msgs[msgs.length - 1]!.content) as { code: string };
-          expect(toolReply.code).toBe("MODIFIER_MAX_EXCEEDED");
-          return { text: "You can pick up to two sauces for the wings. Which two would you like?" };
-        },
         // Caller chooses 2 sauces + 3 more items
         () => ({
           text: "",
@@ -386,7 +381,8 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
     });
 
     await s.say("I want twelve wings with buffalo, honey bbq, and garlic parmesan.");
-    expect(s.spoken.join(" ")).toContain("up to two sauces");
+    expect(s.spoken.join(" ").toLowerCase()).toContain("up to 2");
+    expect(s.spoken.join(" ").toLowerCase()).toContain("wing sauce");
 
     await s.say(
       "Okay just buffalo and honey bbq with ranch, plus a classic cheeseburger medium with cheddar, bacon, and sweet potato fries, a large pepperoni pizza with extra mozzarella, and a large lemonade light ice for Jordan."
@@ -518,19 +514,6 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
           text: "",
           toolCalls: [{ id: "c1", name: "add_item", arguments: { item: "Chesapeake Lump Crab Dip" } }],
         }),
-        (msgs) => {
-          const toolRes = JSON.parse(msgs[msgs.length - 1]!.content) as {
-            ok: boolean;
-            code: string;
-            alternatives: Array<{ name: string }>;
-          };
-          expect(toolRes.ok).toBe(false);
-          expect(toolRes.code).toBe("UNAVAILABLE_86");
-          expect(toolRes.alternatives.length).toBeGreaterThan(0);
-          return {
-            text: `Sorry, the Chesapeake Lump Crab Dip isn't available today. Would you like ${toolRes.alternatives[0]!.name} or our Warm Spinach & Artichoke Dip instead?`,
-          };
-        },
         () => ({
           text: "",
           toolCalls: [
@@ -543,7 +526,8 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
     });
 
     await s.say("I'd like the Chesapeake crab dip.");
-    expect(s.spoken.join(" ").toLowerCase()).toContain("isn't available today");
+    expect(s.spoken.join(" ").toLowerCase()).toContain("out of the chesapeake lump crab dip");
+    expect(s.spoken.join(" ").toLowerCase()).toContain("crispy chicken wings");
 
     await s.say("Okay, give me the spinach artichoke dip for Dana.");
     await s.say("Yes");
@@ -573,15 +557,6 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
             { id: "c3", name: "set_pickup_time", arguments: { mode: "asap" } },
           ],
         }),
-        (msgs) => {
-          const toolMsgs = msgs.filter((m) => m.role === "tool").map((m) => JSON.parse(m.content) as Record<string, unknown>);
-          const pickupRes = toolMsgs[2]!;
-          expect(pickupRes["ok"]).toBe(false);
-          expect(String(pickupRes["nextOpeningSpoken"])).toContain("tomorrow from 11 AM to 9:30 PM");
-          return {
-            text: "We're closed today, but we can schedule your pickup for tomorrow between 11 AM and 9:30 PM. What time works for you?",
-          };
-        },
         () => ({
           text: "",
           toolCalls: [
@@ -597,7 +572,8 @@ describe("Phase 2 Exit Check: Scenarios S1 to S8 accuracy (simulated calls)", ()
     });
 
     await s.say("Can I order a medium Margherita pizza for pickup now? Name is Priya.");
-    expect(s.spoken.join(" ")).toContain("closed today");
+    expect(s.spoken.join(" ").toLowerCase()).toContain("closed");
+    expect(s.spoken.join(" ")).toContain("tomorrow from 11 AM to 9:30 PM");
 
     await s.say("Let's schedule it for tomorrow at 12:30 PM.");
     expect(s.spoken.join(" ")).toContain("scheduled for pickup tomorrow at 12:30 PM");

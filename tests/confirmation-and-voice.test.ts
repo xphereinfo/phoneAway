@@ -294,7 +294,7 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
   it("auto-recovers with deterministic read_back if LLM calls confirm_order before read_back", async () => {
     let llmStep = 0;
     const llmResponses: Array<{ text: string; toolCalls?: LlmToolCall[] }> = [
-      // Turn 1: adds item and name, skips read_back
+      // Turn 1: adds item and name, skips read_back -> direct-speaks addition without needing Round 2
       {
         text: "",
         toolCalls: [
@@ -302,13 +302,11 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
           { id: "a2", name: "set_name", arguments: { first_name: "Sam" } },
         ],
       },
-      { text: "Okay Sam, I have one small Margherita pizza ready. Sound good?" },
-      // Turn 2: caller says yes -> LLM calls confirm_order without read_back -> gets READBACK_REQUIRED -> replies plain text instead of calling read_back
+      // Turn 2: caller says yes -> LLM calls confirm_order without read_back -> gets READBACK_REQUIRED -> auto-runs read_back directly
       {
         text: "",
         toolCalls: [{ id: "a3", name: "confirm_order", arguments: { caller_confirmed: true } }],
       },
-      { text: "Let me double check that for you." },
     ];
 
     const h = await createHarness({
@@ -338,7 +336,7 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
     // Caller says natural affirmative -> fast-path confirms immediately with zero extra LLM calls!
     h.say("Yes, that's right, thank you.");
     await h.core.flushPendingTurns();
-    expect(llmStep).toBe(4); // no extra LLM call needed!
+    expect(llmStep).toBe(2); // 1 round for add+name, 1 round for confirm->auto-readback, 0 for fast-confirm!
     expect(h.core.getConfirmedOrder()?.status).toBe("submitted");
     expect(h.getClosedReason()).toBeNull();
 
