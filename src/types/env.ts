@@ -27,6 +27,7 @@ export interface Env {
   TTS_VOICE: string;
   LLM_MODEL: string;
   LLM_FALLBACK_MODEL?: string;
+  LLM_TIMEOUT_MS?: string;
   DAILY_NEURON_BUDGET: string;
   STT_SAMPLE_RATE?: string;
   FLUX_EOT_THRESHOLD?: string;
@@ -54,6 +55,7 @@ export interface RuntimeConfig {
   ttsVoice: string;
   llmModel: string;
   llmFallbackModel?: string;
+  llmTimeoutMs: number;
   dailyNeuronBudget: number;
   sttSampleRate: 8000 | 16000;
   fluxEotThreshold: number;
@@ -70,6 +72,11 @@ export interface RuntimeConfig {
 export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
   const sampleRateNum = Number(env.STT_SAMPLE_RATE ?? "8000");
   const sttSampleRate: 8000 | 16000 = sampleRateNum === 16000 ? 16000 : 8000;
+  const parsedLlmTimeout = Number(env.LLM_TIMEOUT_MS ?? "4000");
+  const llmTimeoutMs =
+    Number.isFinite(parsedLlmTimeout) && parsedLlmTimeout > 0
+      ? Math.round(parsedLlmTimeout)
+      : 4000;
 
   return {
     environment: env.ENVIRONMENT ?? "development",
@@ -79,6 +86,7 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
     ttsVoice: env.TTS_VOICE ?? "asteria",
     llmModel: env.LLM_MODEL ?? "benchmark-pending",
     llmFallbackModel: env.LLM_FALLBACK_MODEL || undefined,
+    llmTimeoutMs,
     dailyNeuronBudget: Math.max(0, Number(env.DAILY_NEURON_BUDGET ?? "8000") || 8000),
     sttSampleRate,
     fluxEotThreshold: Number(env.FLUX_EOT_THRESHOLD ?? "0.7") || 0.7,

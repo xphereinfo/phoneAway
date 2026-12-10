@@ -5,7 +5,7 @@ import type { LlmAdapter } from "../src/adapters/llm.js";
 import type { SttAdapter, SttEvent, SttEventListener, SttSession } from "../src/adapters/stt.js";
 import { TwilioTelephonyAdapter } from "../src/adapters/twilio-telephony.js";
 import type { TtsAdapter } from "../src/adapters/tts.js";
-import { WorkersAiQuotaError } from "../src/adapters/workers-ai-llm.js";
+import { WorkersAiLlmAdapter, WorkersAiQuotaError } from "../src/adapters/workers-ai-llm.js";
 import { bytesToBase64 } from "../src/audio/mulaw.js";
 import { AudioRingBuffer } from "../src/audio/ring-buffer.js";
 import { CallSessionCore } from "../src/durable-objects/call-session-core.js";
@@ -66,6 +66,7 @@ async function setupHarness(opts: {
   llm?: LlmAdapter;
   tts?: TtsAdapter;
   llmFallbackModel?: string;
+  llmTimeoutMs?: string;
 }) {
   const menu = JSON.parse(
     await readFile(resolve(process.cwd(), "data/menus/test-restaurant-menu.v1.json"), "utf8")
@@ -162,6 +163,7 @@ async function setupHarness(opts: {
       config: parseRuntimeConfig({
         LLM_MODEL: "primary-model",
         LLM_FALLBACK_MODEL: opts.llmFallbackModel,
+        LLM_TIMEOUT_MS: opts.llmTimeoutMs,
       }),
       nowMs: () => clockMs,
     }
@@ -380,5 +382,74 @@ describe("Section 10 failure cases (Phase 2)", () => {
     expect(ttsCalls).toBe(3);
     expect(h.core.getOutcome()).not.toBe("transfer");
     h.store.close();
+  });
+
+  it("defaults LLM_TIMEOUT_MS to 4000 ms on live calls and triggers filler + retry-once when exceeded", async () => {
+    // 1. Config parsing defaults and overrides
+    expect(parseRuntimeConfig({}).llmTimeoutMs).toBe(4000);
+    expect(parseRuntimeConfig({ LLM_TIMEOUT_MS: "5500" }).llmTimeoutMs).toBe(5500);
+    expect(parseRuntimeConfig({ LLM_TIMEOUT_MS: "0" }).llmTimeoutMs).toBe(4000);
+    expect(parseRuntimeConfig({ LLM_TIMEOUT_MS: "not-a-number" }).llmTimeoutMs).toBe(4000);
+
+    // 2. Live call passes default 4000 ms timeoutMs to LLM adapter
+    const observedTimeouts: Array<number | undefined> = [];
+    const hDefault = await setupHarness({
+      llm: {
+        name: "capture-timeout-llm",
+        async respond(_msgs, _tools, opts) {
+          observedTimeouts.push(opts.timeoutMs);
+          return {
+            text: "Our Margherita pizza starts at twelve ninety-nine.",
+            toolCalls: [],
+            model: opts.model,
+            usage: { inputTokens: 150, outputTokens: 12 },
+          };
+        },
+      },
+    });
+    hDefault.flux.emit({
+      type: "turnEnd",
+      text: "How much is the Margherita pizza?",
+      confidence: 0.96,
+      timestampMs: hDefault.getClockMs(),
+    });
+    await hDefault.core.flushPendingTurns();
+    expect(observedTimeouts).toEqual([4000]);
+    hDefault.store.close();
+
+    // 3. Real WorkersAiLlmAdapter exceeding configured LLM_TIMEOUT_MS plays "One moment." filler,
+    // retries once on the same model, and succeeds when retry finishes within timeout
+    let aiAttempts = 0;
+    const realAdapterWithSlowFirstAttempt = new WorkersAiLlmAdapter({
+      async run() {
+        aiAttempts++;
+        if (aiAttempts === 1) {
+          await new Promise((r) => setTimeout(r, 90));
+        }
+        return {
+          response: "Pickup takes about twenty minutes.",
+          usage: { prompt_tokens: 180, completion_tokens: 10 },
+        };
+      },
+    });
+
+    const hTimeout = await setupHarness({
+      llm: realAdapterWithSlowFirstAttempt,
+      llmTimeoutMs: "35",
+    });
+    hTimeout.flux.emit({
+      type: "turnEnd",
+      text: "How long does pickup take?",
+      confidence: 0.96,
+      timestampMs: hTimeout.getClockMs(),
+    });
+    await hTimeout.core.flushPendingTurns();
+
+    expect(aiAttempts).toBe(2);
+    expect(hTimeout.spoken).toContain("One moment.");
+    expect(hTimeout.spoken.some((s) => s.includes("twenty minutes"))).toBe(true);
+    expect(hTimeout.core.getOutcome()).not.toBe("transfer");
+
+    hTimeout.store.close();
   });
 });

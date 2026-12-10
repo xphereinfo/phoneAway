@@ -53,7 +53,7 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
     }
 
     const startedAt = Date.now();
-    const timeoutMs = options.timeoutMs ?? 1500;
+    const timeoutMs = options.timeoutMs ?? 4000;
 
     const input: Record<string, unknown> = {
       messages: messages.map((m) => ({

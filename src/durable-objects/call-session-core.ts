@@ -764,7 +764,7 @@ export class CallSessionCore {
           model,
           temperature: 0.2,
           maxTokens: 220,
-          timeoutMs: 1500,
+          timeoutMs: this.deps.config.llmTimeoutMs,
           signal,
         });
       } catch (err) {
