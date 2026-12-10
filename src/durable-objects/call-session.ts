@@ -9,6 +9,8 @@ import { D1KvCallStore } from "../storage/call-store.js";
 import { parseRuntimeConfig, type Env } from "../types/env.js";
 import { CallSessionCore } from "./call-session-core.js";
 
+const ISOLATE_GREETING_AUDIO_CACHE = new Map<string, Uint8Array>();
+
 /**
  * Cloudflare Durable Object: one `CallSession` instance per inbound call (Section 6.1).
  * Holds the live Twilio Media Streams WebSocket, verifies the signed single-use token
@@ -97,7 +99,8 @@ export class CallSession implements DurableObject {
           return true;
         },
         startTimeoutMs: 5000,
-        closeMarkGraceMs: 1500,
+        closeMarkGraceMs: 3000,
+        greetingAudioCache: ISOLATE_GREETING_AUDIO_CACHE,
         onFinalized: () => releaseResources(core),
         orderEngine: new DeterministicOrderEngine(),
         orderSink: new TicketOrderSinkAdapter(store),

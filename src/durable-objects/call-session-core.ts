@@ -57,6 +57,8 @@ export interface CallSessionDeps {
   fillerDelayMs?: number;
   /** Extra safety buffer (ms) beyond audio duration when waiting for Twilio's final `mark` before socket close. */
   closeMarkGraceMs?: number;
+  /** Optional isolate-level in-memory cache for synthesized greeting audio (works even without R2). */
+  greetingAudioCache?: Map<string, Uint8Array>;
   /** Optional hook invoked once finalize completes so the DO can clear timers and release activeCore. */
   onFinalized?: () => void;
   orderEngine?: DeterministicOrderEngine;
@@ -105,6 +107,9 @@ const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
 const DEFAULT_FILLER_DELAY_MS = 2000;
 const DEFAULT_CLOSE_MARK_GRACE_MS = 250;
+const MAX_CALLER_SPEAKING_GUARD_MS = 15_000;
+const MAX_DISCUSSED_MENU_ITEMS = 12;
+const MAX_HISTORY_USER_TURNS = 6;
 const LLM_SINGLE_TURN_FALLBACK_SPEECH =
   "Sorry, I had a quick hiccup there. Could you say that one more time?";
 
@@ -150,6 +155,7 @@ export class CallSessionCore {
 
   private readonly metrics: CallMetricsCollector;
   private readonly history: LlmMessage[] = [];
+  private readonly discussedItemIds: string[] = [];
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
   private readonly recordedInboundMulaw: Uint8Array[] = [];
@@ -163,6 +169,10 @@ export class CallSessionCore {
   private silencePromptCount = 0;
   private turnSeq = 0;
   private isSpeaking = false;
+  private activePlaybackMarkName: string | null = null;
+  private isCallerSpeaking = false;
+  private callerSpeechLastEventMs = 0;
+  private isSilencePromptInFlight = false;
   private isGreetingInProgress = false;
   private activeTurnCount = 0;
   private streamAuthenticated = false;
@@ -175,6 +185,8 @@ export class CallSessionCore {
   private lastMarkName: string | null = null;
   private cachedFillerAudio: Uint8Array | null = null;
   private pendingCloseDrain: PendingCloseDrain | null = null;
+  private lastSpokenReply = "";
+  private fallbackRotation = 0;
 
   private consecutiveLowConfidence = 0;
   private consecutiveLlmFailureTurns = 0;
@@ -297,8 +309,15 @@ export class CallSessionCore {
       case "mark":
         if (!this.streamAuthenticated) return;
         this.lastMarkName = evt.name;
-        if (evt.name.endsWith(":end")) {
+        // Only clear `isSpeaking` when Twilio finishes the LATEST queued playback mark
+        // (prevents an earlier `filler:...:end` mark from prematurely starting the silence clock
+        // while the real assistant reply is still playing).
+        if (
+          this.activePlaybackMarkName === evt.name ||
+          (this.activePlaybackMarkName === null && evt.name.endsWith(":end"))
+        ) {
           this.isSpeaking = false;
+          this.activePlaybackMarkName = null;
           this.lastActivityMs = this.nowMs();
         }
         if (this.pendingCloseDrain && this.pendingCloseDrain.markName === evt.name) {
@@ -459,7 +478,17 @@ export class CallSessionCore {
     const cacheKey = `${this.ctx.restaurant.id}:greeting:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
     const startedMs = this.nowMs() - this.startedAtMs;
 
-    let audio = await this.deps.store.getCachedGreetingAudio(cacheKey);
+    let audio: Uint8Array | null = this.deps.greetingAudioCache?.get(cacheKey) ?? null;
+    if (!audio) {
+      audio = await this.deps.store.getCachedGreetingAudio(cacheKey);
+      if (audio && this.deps.greetingAudioCache) {
+        if (this.deps.greetingAudioCache.size >= 32) {
+          const oldest = this.deps.greetingAudioCache.keys().next().value;
+          if (oldest) this.deps.greetingAudioCache.delete(oldest);
+        }
+        this.deps.greetingAudioCache.set(cacheKey, audio);
+      }
+    }
     if (!audio) {
       try {
         const synthesized = await this.deps.tts.speak(greetingText, {
@@ -471,6 +500,13 @@ export class CallSessionCore {
         audio = synthesized.audio;
         this.metrics.addTtsChars(synthesized.characters);
         if (audio.byteLength > 0) {
+          if (this.deps.greetingAudioCache) {
+            if (this.deps.greetingAudioCache.size >= 32) {
+              const oldest = this.deps.greetingAudioCache.keys().next().value;
+              if (oldest) this.deps.greetingAudioCache.delete(oldest);
+            }
+            this.deps.greetingAudioCache.set(cacheKey, audio);
+          }
           await this.deps.store.putCachedGreetingAudio(cacheKey, audio);
         }
       } catch (err) {
@@ -524,12 +560,24 @@ export class CallSessionCore {
   }
 
   /**
-   * Handles Flux STT events including barge-in (`turnStart`), completed turns (`turnEnd`),
-   * and mid-call disconnects (`close` / `error`) with buffered replay (Section 10).
+   * Handles Flux STT events including barge-in (`turnStart`), live speech updates (`interim`,
+   * `eagerEnd`, `turnResumed`), completed turns (`turnEnd`), and mid-call disconnects (`close`/`error`).
    */
   private onSttEvent(event: SttEvent): void {
+    if (event.type === "interim" || event.type === "eagerEnd" || event.type === "turnResumed") {
+      const now = this.nowMs();
+      this.isCallerSpeaking = true;
+      this.callerSpeechLastEventMs = now;
+      this.lastActivityMs = now;
+      this.silencePromptCount = 0;
+      return;
+    }
+
     if (event.type === "turnStart") {
-      this.lastActivityMs = this.nowMs();
+      const now = this.nowMs();
+      this.isCallerSpeaking = true;
+      this.callerSpeechLastEventMs = now;
+      this.lastActivityMs = now;
       this.silencePromptCount = 0;
 
       if (this.pendingCloseDrain?.cancelOnBargeIn) {
@@ -540,6 +588,7 @@ export class CallSessionCore {
         // Step 9: Barge-in — clear Twilio's buffer, cancel active generation, keep cart
         this.deps.telephony.clearAudio(this.socket, this.streamSid);
         this.isSpeaking = false;
+        this.activePlaybackMarkName = null;
         this.currentTurnAbort?.abort();
         this.metrics.recordBargeIn(false);
 
@@ -552,7 +601,9 @@ export class CallSessionCore {
     }
 
     if (event.type === "turnEnd") {
-      this.lastActivityMs = this.nowMs();
+      const now = this.nowMs();
+      this.isCallerSpeaking = false;
+      this.lastActivityMs = now;
       this.silencePromptCount = 0;
       const text = event.text.trim();
       if (!text) return;
@@ -575,6 +626,7 @@ export class CallSessionCore {
     }
 
     if (event.type === "close" || event.type === "error") {
+      this.isCallerSpeaking = false;
       if (this.finalized) return;
 
       logStructured("warn", "stt.disconnected_mid_call", {
@@ -632,50 +684,67 @@ export class CallSessionCore {
   }
 
   /**
-   * Section 10: Silence watchdog. Never fires while greeting, processing a caller turn
-   * (LLM/tools/TTS), or while assistant audio is playing. Silence clock starts only after
-   * the assistant finishes speaking its reply:
+   * Section 10: Silence watchdog. Never fires while greeting, caller is actively speaking,
+   * an LLM/tool turn is in progress, a silence prompt is already synthesizing, or while
+   * assistant audio is playing on Twilio. Silence clock starts only after the assistant
+   * finishes playing its reply (matching Twilio `:end` mark):
    * - After `silencePromptMs` (default 6 s): "Are you still there?" once
    * - After another `silenceHangupMs` (default 8 s): "I'll let you go. Call back any time." and hang up
    */
   async checkSilenceTimeout(): Promise<"none" | "prompted" | "hung_up"> {
+    const now = this.nowMs();
+    const callerActivelySpeaking =
+      this.isCallerSpeaking && now - this.callerSpeechLastEventMs < MAX_CALLER_SPEAKING_GUARD_MS;
+
     if (
       this.finalized ||
       !this.streamAuthenticated ||
       this.isGreetingInProgress ||
       this.activeTurnCount > 0 ||
-      this.isSpeaking
+      this.isSpeaking ||
+      callerActivelySpeaking ||
+      this.isSilencePromptInFlight
     ) {
       return "none";
     }
 
-    const elapsedMs = this.nowMs() - this.lastActivityMs;
+    const elapsedMs = now - this.lastActivityMs;
     if (this.silencePromptCount === 0 && elapsedMs >= this.deps.config.silencePromptMs) {
+      this.isSilencePromptInFlight = true;
       this.silencePromptCount = 1;
-      this.lastActivityMs = this.nowMs();
-      await this.speakAgentReply(
-        CACHED_LINES.silencePrompt,
-        this.nowMs(),
-        this.nowMs(),
-        new AbortController().signal
-      );
+      this.lastActivityMs = now;
+      try {
+        await this.speakAgentReply(
+          CACHED_LINES.silencePrompt,
+          now,
+          now,
+          new AbortController().signal
+        );
+      } finally {
+        this.isSilencePromptInFlight = false;
+      }
       return "prompted";
     }
 
     if (this.silencePromptCount >= 1 && elapsedMs >= this.deps.config.silenceHangupMs) {
-      const playback = await this.speakAgentReply(
-        CACHED_LINES.silenceGoodbye,
-        this.nowMs(),
-        this.nowMs(),
-        new AbortController().signal
-      );
-      if (!this.orderTools?.getConfirmedOrder()) {
-        this.outcome = "abandoned";
+      this.isSilencePromptInFlight = true;
+      try {
+        const playback = await this.speakAgentReply(
+          CACHED_LINES.silenceGoodbye,
+          now,
+          now,
+          new AbortController().signal
+        );
+        if (!this.orderTools?.getConfirmedOrder()) {
+          this.outcome = "abandoned";
+        }
+        await this.closeSocketAfterAudioDrains("silence_timeout", playback, {
+          cancelOnBargeIn: false,
+        });
+        await this.finalize("silence_timeout");
+      } finally {
+        this.isSilencePromptInFlight = false;
       }
-      await this.closeSocketAfterAudioDrains("silence_timeout", playback, {
-        cancelOnBargeIn: false,
-      });
-      await this.finalize("silence_timeout");
       return "hung_up";
     }
 
@@ -696,8 +765,8 @@ export class CallSessionCore {
 
   /**
    * Waits for Twilio Media Streams to finish playing outbound audio (signaled by echoing the
-   * final `:end` `mark`, with an audio-duration + grace fallback timer) before closing the
-   * WebSocket so spoken confirmations, goodbyes, and transfer announcements are never cut off.
+   * final `:end` `mark`, with a fallback timeout around `closeMarkGraceMs` / ~3 s in production)
+   * before closing the WebSocket so goodbyes and transfer announcements are never cut off.
    */
   private async closeSocketAfterAudioDrains(
     reason: string,
@@ -714,7 +783,10 @@ export class CallSessionCore {
       this.lastMarkName !== playback.lastMarkName
     ) {
       const audioDurationMs = Math.ceil(mulawDurationSeconds(playback.totalAudioBytes) * 1000);
-      const waitMs = Math.max(20, audioDurationMs) + this.closeMarkGraceMs;
+      const waitMs = Math.max(
+        this.closeMarkGraceMs,
+        audioDurationMs + Math.min(this.closeMarkGraceMs, 1500)
+      );
 
       const shouldClose = await new Promise<boolean>((resolve) => {
         // Clear any stale drain waiter before installing the new one
@@ -1005,12 +1077,6 @@ export class CallSessionCore {
         }
 
         // Execute every tool call deterministically through OrderToolExecutor
-        messages.push({
-          role: "assistant",
-          content: effectiveText,
-          toolCalls: effectiveToolCalls,
-        });
-
         let mandatorySpeech: string | undefined;
         let allCallsDeduplicated = true;
 
@@ -1023,7 +1089,10 @@ export class CallSessionCore {
 
           let result: Awaited<ReturnType<OrderToolExecutor["execute"]>>;
           try {
-            result = await this.orderTools.execute(tc, { turnId: callerSeq });
+            result = await this.orderTools.execute(tc, {
+              turnId: callerSeq,
+              callerText: redactedText,
+            });
           } catch (toolErr) {
             const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
             logStructured("error", "tool.execution_error", {
@@ -1039,10 +1108,13 @@ export class CallSessionCore {
               ok: false,
               data: {
                 code: "TOOL_EXECUTION_ERROR",
-                error: "Sorry, something went wrong saving that change. Please try again.",
+                message: "Sorry, something went wrong saving that change. Could you try once more?",
+                error: "Sorry, something went wrong saving that change. Could you try once more?",
               },
             };
           }
+
+          this.rememberDiscussedItemsFromToolResult(result.data);
 
           if (!result.data["deduplicated"]) {
             allCallsDeduplicated = false;
@@ -1078,6 +1150,13 @@ export class CallSessionCore {
             }
           }
 
+          // Append each tool call as a single-tool-call assistant + tool pair so Workers AI
+          // models that enforce single tool calls per assistant turn never return 400.
+          messages.push({
+            role: "assistant",
+            content: "",
+            toolCalls: [tc],
+          });
           messages.push({
             role: "tool",
             toolCallId: tc.id,
@@ -1228,7 +1307,31 @@ export class CallSessionCore {
     if (abortController.signal.aborted) return;
 
     this.history.push({ role: "user", content: redactedText });
+    for (const entry of executedToolLog) {
+      const tcId = String(entry["id"] ?? crypto.randomUUID());
+      const tcName = String(entry["name"] ?? "");
+      const tcArgs =
+        entry["arguments"] && typeof entry["arguments"] === "object"
+          ? (entry["arguments"] as Record<string, unknown>)
+          : {};
+      if (tcName) {
+        this.history.push({
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: tcId, name: tcName, arguments: tcArgs }],
+        });
+        this.history.push({
+          role: "tool",
+          toolCallId: tcId,
+          content: this.compactToolResultForHistory(
+            Boolean(entry["ok"]),
+            (entry["data"] ?? {}) as Record<string, unknown>
+          ),
+        });
+      }
+    }
     this.history.push({ role: "assistant", content: finalReplyText });
+    this.lastSpokenReply = finalReplyText;
 
     if (controlAction?.type === "transfer") {
       this.outcome = "transfer";
@@ -1251,25 +1354,174 @@ export class CallSessionCore {
     }
   }
 
+  private rememberDiscussedItemIds(ids: string[]): void {
+    for (const rawId of ids) {
+      const id = rawId.trim();
+      if (!id) continue;
+      const existingIdx = this.discussedItemIds.indexOf(id);
+      if (existingIdx >= 0) {
+        this.discussedItemIds.splice(existingIdx, 1);
+      }
+      this.discussedItemIds.push(id);
+    }
+    while (this.discussedItemIds.length > MAX_DISCUSSED_MENU_ITEMS) {
+      this.discussedItemIds.shift();
+    }
+  }
+
+  private rememberDiscussedItemsFromToolResult(data: Record<string, unknown>): void {
+    const ids: string[] = [];
+    const pushIfId = (val: unknown) => {
+      if (val && typeof val === "object") {
+        const obj = val as Record<string, unknown>;
+        if (typeof obj["id"] === "string") ids.push(obj["id"]);
+        if (typeof obj["itemRef"] === "string") ids.push(obj["itemRef"]);
+      }
+    };
+    pushIfId(data["resolvedItem"]);
+    pushIfId(data["addedLine"]);
+    pushIfId(data["updatedLine"]);
+    for (const listKey of ["matches", "alternatives", "candidates"]) {
+      if (Array.isArray(data[listKey])) {
+        for (const item of data[listKey] as unknown[]) {
+          pushIfId(item);
+        }
+      }
+    }
+    if (ids.length > 0) {
+      this.rememberDiscussedItemIds(ids);
+    }
+  }
+
+  private compactToolResultForHistory(ok: boolean, data: Record<string, unknown>): string {
+    const compact: Record<string, unknown> = { ok };
+    if (typeof data["code"] === "string") compact["code"] = data["code"];
+    if (typeof data["message"] === "string") compact["message"] = data["message"];
+    else if (typeof data["error"] === "string") compact["error"] = data["error"];
+    if (data["resolvedItem"] && typeof data["resolvedItem"] === "object") {
+      compact["resolvedItem"] = data["resolvedItem"];
+    }
+    if (data["addedLine"] && typeof data["addedLine"] === "object") {
+      const line = data["addedLine"] as Record<string, unknown>;
+      compact["added"] = `${line["qty"] ?? 1}x ${line["nameCopy"] ?? ""}`;
+    }
+    if (data["missingGroup"] && typeof data["missingGroup"] === "object") {
+      const mg = data["missingGroup"] as Record<string, unknown>;
+      const opts = Array.isArray(mg["options"])
+        ? (mg["options"] as Array<Record<string, unknown>>).map((o) => o["name"]).filter(Boolean)
+        : [];
+      compact["missingGroup"] = { name: mg["name"], options: opts };
+    }
+    if (typeof data["spokenPickupTime"] === "string") {
+      compact["spokenPickupTime"] = data["spokenPickupTime"];
+    }
+    if (typeof data["customerFirstName"] === "string") {
+      compact["customerFirstName"] = data["customerFirstName"];
+    }
+    if (Array.isArray(data["matches"])) {
+      compact["matches"] = (data["matches"] as Array<Record<string, unknown>>)
+        .slice(0, 5)
+        .map((m) => m["name"])
+        .filter(Boolean);
+    }
+    return JSON.stringify(compact);
+  }
+
+  private sliceRecentHistory(): LlmMessage[] {
+    if (this.history.length === 0) return [];
+    const userIndices: number[] = [];
+    for (let i = 0; i < this.history.length; i++) {
+      if (this.history[i]!.role === "user") {
+        userIndices.push(i);
+      }
+    }
+    if (userIndices.length <= MAX_HISTORY_USER_TURNS) {
+      return this.history.slice();
+    }
+    const startIdx = userIndices[userIndices.length - MAX_HISTORY_USER_TURNS]!;
+    return this.history.slice(startIdx);
+  }
+
+  private pickVariedLine(candidates: string[]): string {
+    const start = this.fallbackRotation++ % candidates.length;
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const candidate = candidates[(start + offset) % candidates.length]!;
+      if (candidate !== this.lastSpokenReply) {
+        return candidate;
+      }
+    }
+    return candidates[0]!;
+  }
+
   private buildToolFallbackSpeech(executedToolLog: Array<Record<string, unknown>>): string {
     const last = executedToolLog[executedToolLog.length - 1];
+    const lastOk = Boolean(last?.["ok"]);
     const data = (last?.["data"] ?? {}) as Record<string, unknown>;
-    if (typeof data["message"] === "string" && data["message"].trim()) {
-      return data["message"].trim();
+    const rawMsg =
+      typeof data["message"] === "string" && data["message"].trim()
+        ? data["message"].trim()
+        : typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : "";
+
+    // Never swallow a failed tool error into a generic "Got it..." line.
+    if (!lastOk) {
+      if (rawMsg) return rawMsg;
+      const code = String(data["code"] ?? "");
+      if (code === "NAME_REQUIRED") return "What name should I put the order under?";
+      if (code === "SCHEDULED_TIME_REQUIRED") {
+        return "We're closed right now. What time during our open hours would you like to pick up?";
+      }
+      if (code === "ORDER_NOT_CONFIRMED") {
+        return "Your order isn't confirmed yet — would you like me to go ahead and place it?";
+      }
+      return "Sorry, I missed a detail there. Could you repeat that for me?";
     }
-    if (last?.["name"] === "set_pickup_time" && typeof data["spokenPickupTime"] === "string") {
-      return `Got it, pickup is set for ${data["spokenPickupTime"]}. What can I get started for you?`;
-    }
+
     if (last?.["name"] === "search_menu" && Array.isArray(data["matches"])) {
       const names = (data["matches"] as Array<Record<string, unknown>>)
         .slice(0, 3)
         .map((m) => String(m["name"] ?? ""))
         .filter(Boolean);
       if (names.length > 0) {
-        return `We have ${names.join(", ")}. Would you like to hear more or add one to your order?`;
+        const listStr =
+          names.length === 1
+            ? names[0]!
+            : names.length === 2
+              ? `${names[0]} and ${names[1]}`
+              : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+        return this.pickVariedLine([
+          `We have ${listStr}. Do any of those sound good?`,
+          `We've got ${listStr} — would you like to try one of those?`,
+          `For that we have ${listStr}. Which one catches your eye?`,
+        ]);
       }
     }
-    return "Got it. What else can I help you with?";
+
+    if (last?.["name"] === "set_pickup_time" && typeof data["spokenPickupTime"] === "string") {
+      return `Great, I have pickup set for ${data["spokenPickupTime"]}. ${this.pickVariedLine([
+        "Anything else I can add?",
+        "Does that look good to read back?",
+      ])}`;
+    }
+
+    if (rawMsg) {
+      if (/[?!]$/.test(rawMsg)) {
+        return rawMsg;
+      }
+      const followUp = this.pickVariedLine([
+        "Anything else for you?",
+        "Can I get you anything else?",
+        "What else would you like to add?",
+      ]);
+      return `${rawMsg} ${followUp}`;
+    }
+
+    return this.pickVariedLine([
+      "All set there. Anything else I can get you?",
+      "Got that down. What else can I add?",
+      "Sounds good. Anything else for your order?",
+    ]);
   }
 
   /**
@@ -1400,18 +1652,47 @@ export class CallSessionCore {
   }
 
   private buildTurnMessages(redactedText: string, nowMs: number): LlmMessage[] {
-    const recentHistory = this.history.slice(-8);
+    const recentHistory = this.sliceRecentHistory();
     const messages: LlmMessage[] = [];
 
     if (this.activeMenu) {
-      const { systemPrompt } = buildMenuQaSystemPrompt(
+      const extraIds: string[] = [];
+      const pending = this.orderTools?.getPendingItemSelection();
+      if (pending) {
+        extraIds.push(pending.itemId);
+      }
+      if (this.orderTools) {
+        for (const item of this.orderTools.getCart().items) {
+          extraIds.push(item.itemRef);
+        }
+      }
+      for (const discussedId of this.discussedItemIds) {
+        extraIds.push(discussedId);
+      }
+
+      const { systemPrompt, matchedItems } = buildMenuQaSystemPrompt(
         this.ctx.restaurant,
         this.activeMenu.menu,
         redactedText,
-        new Date(nowMs)
+        new Date(nowMs),
+        { extraItemIds: extraIds }
       );
+      this.rememberDiscussedItemIds(matchedItems.map((m) => m.item.id));
+
+      const pendingLine = pending
+        ? `\nPENDING ITEM AWAITING CHOICE: ${pending.itemName} (id=${pending.itemId}${
+            pending.modifiersSoFar.length > 0
+              ? `, choices_so_far=[${pending.modifiersSoFar.join(", ")}]`
+              : ""
+          }${
+            pending.missingGroupName
+              ? `, missing=${pending.missingGroupName}: ${(pending.missingOptions ?? []).join(", ")}`
+              : ""
+          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers — do NOT switch to a different menu item.`
+        : "";
+
       const cartSummary = this.orderTools
-        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}\n${this.formatCheckoutGuidance(nowMs)}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, never claim an order is confirmed without confirm_order succeeding, and never output raw JSON as text.`
+        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}${pendingLine}\n${this.formatCheckoutGuidance(nowMs)}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, never claim an order is confirmed without confirm_order succeeding, and never output raw JSON as text.`
         : "";
       messages.push({ role: "system", content: systemPrompt + cartSummary });
     } else {
@@ -1458,10 +1739,9 @@ export class CallSessionCore {
   }
 
   /**
-   * Groups short conversational replies into a single context-aware Aura-2 synthesis call
-   * (preserving natural cross-sentence prosody and eliminating inter-sentence silence seams),
-   * while pipelining multi-chunk replies (like long read-backs) concurrently.
-   * Section 10 TTS failure: retries once per chunk; if still failing, sets transfer outcome.
+   * Synthesizes each reply in a single Aura-2 TTS request (up to 1200 chars; Aura-2 supports
+   * up to 2000 chars per request) so intonation flows naturally across sentences without pitch
+   * resets or inter-sentence gaps. Retries once on TTS failure; transfers if still failing.
    */
   private async speakAgentReply(
     replyText: string,
@@ -1471,7 +1751,7 @@ export class CallSessionCore {
     toolCalls?: Array<Record<string, unknown>>,
     breakdown?: TurnLatencyBreakdown
   ): Promise<SpokenPlaybackInfo> {
-    const chunks = groupSentencesForTts(replyText);
+    const chunks = groupSentencesForTts(replyText, 1200);
     if (chunks.length === 0) {
       return { lastMarkName: null, totalAudioBytes: 0, interrupted: false };
     }
@@ -1484,7 +1764,7 @@ export class CallSessionCore {
     let lastSentMarkName: string | null = null;
     let totalAudioBytes = 0;
 
-    // Kick off TTS synthesis concurrently across chunks so chunk N+1 synthesizes while chunk N streams
+    // Kick off TTS synthesis concurrently across chunks (single request for all normal replies)
     const ttsStartMs = this.nowMs();
     const synthesisPromises = chunks.map((chunk) =>
       this.synthesizeSentenceWithRetry(chunk, signal)
@@ -1576,6 +1856,7 @@ export class CallSessionCore {
   private sendMulawAudio(audio: Uint8Array, markName: string): void {
     if (!this.socket || !this.streamSid) return;
     this.isSpeaking = true;
+    this.activePlaybackMarkName = markName;
 
     const frames = chunkMulawFrames(audio, 160, true); // exact 20 ms frames padded with mu-law silence
     for (const frame of frames) {

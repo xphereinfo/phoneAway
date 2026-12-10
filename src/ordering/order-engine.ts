@@ -63,6 +63,7 @@ export interface AddOrChangeItemOutcome {
     | "LINE_NOT_FOUND";
   message: string;
   item?: CartItem;
+  resolvedItem?: { id: string; name: string };
   alternatives?: Array<{ id: string; name: string; spokenPrice: string }>;
   candidates?: Array<{ id: string; name: string }>;
   availableSizes?: Array<{ id: string; name: string; spokenPrice: string }>;
@@ -74,6 +75,48 @@ export interface AddOrChangeItemOutcome {
     defaultNames: string[];
     options: Array<{ id: string; name: string; spokenPrice: string }>;
   };
+}
+
+function joinSpokenList(items: string[], conjunction: "or" | "and" = "or"): string {
+  const clean = items.map((s) => s.trim()).filter(Boolean);
+  if (clean.length === 0) return "";
+  if (clean.length === 1) return clean[0]!;
+  if (clean.length === 2) return `${clean[0]} ${conjunction} ${clean[1]}`;
+  return `${clean.slice(0, -1).join(", ")}, ${conjunction} ${clean[clean.length - 1]}`;
+}
+
+function formatMissingModifierQuestion(
+  itemName: string,
+  group: ModifierGroup,
+  optionNames: string[]
+): string {
+  const spokenOpts = joinSpokenList(
+    optionNames.map((o) => o.toLowerCase()),
+    "or"
+  );
+  const groupLower = group.name.trim().toLowerCase();
+  if (groupLower.includes("cook temp")) {
+    return `How would you like the ${itemName} cooked: ${spokenOpts}?`;
+  }
+  if (groupLower.includes("side")) {
+    return `What side would you like with the ${itemName}: ${spokenOpts}?`;
+  }
+  if (groupLower.includes("dressing")) {
+    return `What dressing would you like with the ${itemName}: ${spokenOpts}?`;
+  }
+  if (groupLower.includes("sauce")) {
+    return `Which sauce would you like on the ${itemName}: ${spokenOpts}?`;
+  }
+  if (groupLower.includes("bread")) {
+    return `What bread would you like for the ${itemName}: ${spokenOpts}?`;
+  }
+  if (groupLower.includes("spice")) {
+    return `What spice level would you like for the ${itemName}: ${spokenOpts}?`;
+  }
+  if (group.min > 1) {
+    return `Which ${group.min} ${groupLower} options would you like for the ${itemName}: ${spokenOpts}?`;
+  }
+  return `What ${groupLower} would you like for the ${itemName}: ${spokenOpts}?`;
 }
 
 function norm(s: string): string {
@@ -402,30 +445,32 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       return {
         ok: false,
         code: "ITEM_NOT_FOUND",
-        message: `We don't have "${input.itemQuery}" on the menu. Our categories are: ${resolved.suggestedCategories.join(", ")}.`,
+        message: `I didn't see ${input.itemQuery} on the menu. We have ${joinSpokenList(resolved.suggestedCategories, "and")}.`,
       };
     }
     if (resolved.kind === "ambiguous") {
       return {
         ok: false,
         code: "ITEM_AMBIGUOUS",
-        message: `Did you mean ${resolved.candidates.map((c) => c.name).join(" or ")}?`,
+        message: `Did you mean ${joinSpokenList(resolved.candidates.map((c) => c.name), "or")}?`,
         candidates: resolved.candidates.map((c) => ({ id: c.id, name: c.name })),
       };
     }
 
     const item = resolved.item;
+    const resolvedItemRef = { id: item.id, name: item.name };
 
     // 86 / availability check (Section 9, S5)
     if (!item.available || item.is86) {
       const alternatives = sameCategoryAlternatives(menu, item, 3);
-      const altNames = alternatives.map((a) => a.name).join(", ");
+      const altNames = joinSpokenList(alternatives.map((a) => a.name), "or");
       return {
         ok: false,
         code: "UNAVAILABLE_86",
+        resolvedItem: resolvedItemRef,
         message: altNames
-          ? `Sorry, ${item.name} is not available today. From the same section we have ${altNames}.`
-          : `Sorry, ${item.name} is not available today.`,
+          ? `Sorry, we're out of the ${item.name} today. Instead we have ${altNames}.`
+          : `Sorry, we're out of the ${item.name} today.`,
         alternatives,
       };
     }
@@ -434,6 +479,7 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
     let sizeId: string | null = null;
     let sizeCopy: string | null = null;
     let unitPriceCents: number;
+    let sizeAsModifierCandidate: string | null = null;
 
     if (item.sizes && item.sizes.length > 0) {
       const availableSizes = item.sizes.filter((s) => s.available && !s.is86);
@@ -441,7 +487,8 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "SIZE_REQUIRED",
-          message: `What size would you like for ${item.name}? Options are ${availableSizes.map((s) => `${s.name} (${formatPriceSpoken(s.priceCents)})`).join(", ")}.`,
+          resolvedItem: resolvedItemRef,
+          message: `What size would you like for the ${item.name}? We have ${joinSpokenList(availableSizes.map((s) => `${s.name} for ${formatPriceSpoken(s.priceCents)}`), "and")}.`,
           availableSizes: availableSizes.map((s) => ({
             id: s.id,
             name: s.name,
@@ -455,7 +502,8 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "SIZE_INVALID",
-          message: `"${input.sizeQuery}" isn't a size for ${item.name}. Available sizes are ${availableSizes.map((s) => s.name).join(", ")}.`,
+          resolvedItem: resolvedItemRef,
+          message: `We don't have ${input.sizeQuery} for the ${item.name} — available sizes are ${joinSpokenList(availableSizes.map((s) => s.name), "or")}.`,
           availableSizes: availableSizes.map((s) => ({
             id: s.id,
             name: s.name,
@@ -467,7 +515,8 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "UNAVAILABLE_86",
-          message: `Sorry, the ${matchedSize.name} size of ${item.name} is unavailable today.`,
+          resolvedItem: resolvedItemRef,
+          message: `Sorry, we're out of the ${matchedSize.name} size of the ${item.name} today.`,
           availableSizes: availableSizes.map((s) => ({
             id: s.id,
             name: s.name,
@@ -481,11 +530,15 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       unitPriceCents = matchedSize.priceCents;
     } else if (item.priceCents !== undefined) {
       unitPriceCents = item.priceCents;
+      if (input.sizeQuery && input.sizeQuery.trim().length > 0) {
+        sizeAsModifierCandidate = input.sizeQuery.trim();
+      }
     } else {
       return {
         ok: false,
         code: "UNAVAILABLE_86",
-        message: `Sorry, ${item.name} is currently unavailable.`,
+        resolvedItem: resolvedItemRef,
+        message: `Sorry, the ${item.name} isn't available right now.`,
       };
     }
 
@@ -500,7 +553,19 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       selectionsByGroup.set(g.id, []);
     }
 
-    for (const reqMod of input.modifiers ?? []) {
+    const effectiveModifiers = [...(input.modifiers ?? [])];
+    // If the model put a modifier value like "medium" into `size` for an item that has no sizes
+    // (e.g. a burger with Cook Temperature), resolve it as a modifier when it matches an allowed group.
+    if (sizeAsModifierCandidate) {
+      const matchesAllowedModifier = allowedGroups.some(
+        (g) => resolveOptionInGroup(g, sizeAsModifierCandidate!) !== null
+      );
+      if (matchesAllowedModifier) {
+        effectiveModifiers.push({ optionQuery: sizeAsModifierCandidate });
+      }
+    }
+
+    for (const reqMod of effectiveModifiers) {
       let matchedGroup: ModifierGroup | undefined;
       let matchedOpt: ModifierOption | null = null;
 
@@ -524,23 +589,28 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "MODIFIER_INVALID",
-          message: `"${reqMod.optionQuery}" is not a listed modifier for ${item.name}.`,
+          resolvedItem: resolvedItemRef,
+          message: `We don't have ${reqMod.optionQuery} as an option for the ${item.name}.`,
         };
       }
       if (!matchedOpt.available || matchedOpt.is86) {
         return {
           ok: false,
           code: "MODIFIER_UNAVAILABLE",
-          message: `Sorry, ${matchedOpt.name} is not available today.`,
+          resolvedItem: resolvedItemRef,
+          message: `Sorry, we're out of ${matchedOpt.name} today.`,
         };
       }
 
-      selectionsByGroup.get(matchedGroup.id)!.push({
-        modifierGroupId: matchedGroup.id,
-        modifierOptionId: matchedOpt.id,
-        nameCopy: matchedOpt.name,
-        priceCents: matchedOpt.priceCents,
-      });
+      const groupSel = selectionsByGroup.get(matchedGroup.id)!;
+      if (!groupSel.some((existing) => existing.modifierOptionId === matchedOpt!.id)) {
+        groupSel.push({
+          modifierGroupId: matchedGroup.id,
+          modifierOptionId: matchedOpt.id,
+          nameCopy: matchedOpt.name,
+          priceCents: matchedOpt.priceCents,
+        });
+      }
     }
 
     // Validate min / max on every modifier group for this item
@@ -571,7 +641,12 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "MISSING_REQUIRED_MODIFIER",
-          message: `For ${item.name}, please choose ${group.min === 1 ? "a" : `at least ${group.min}`} ${group.name}: ${availableOpts.map((o) => o.name).join(", ")}.`,
+          resolvedItem: resolvedItemRef,
+          message: formatMissingModifierQuestion(
+            item.name,
+            group,
+            availableOpts.map((o) => o.name)
+          ),
           missingGroup: {
             id: group.id,
             name: group.name,
@@ -591,7 +666,8 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
         return {
           ok: false,
           code: "MODIFIER_MAX_EXCEEDED",
-          message: `You can pick up to ${group.max} ${group.max === 1 ? "option" : "options"} for ${group.name}.`,
+          resolvedItem: resolvedItemRef,
+          message: `You can pick up to ${group.max} ${group.max === 1 ? "option" : "options"} for ${group.name.toLowerCase()}.`,
         };
       }
     }
@@ -602,15 +678,20 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       return {
         ok: false,
         code: "NOTES_NOT_ALLOWED",
-        message: `${item.name} doesn't support custom kitchen notes.`,
+        resolvedItem: resolvedItemRef,
+        message: `We can't add custom notes to the ${item.name}.`,
       };
     }
 
     const modifiers = allowedGroups.flatMap((g) => selectionsByGroup.get(g.id)!);
+    const modDesc =
+      modifiers.length > 0 ? ` with ${joinSpokenList(modifiers.map((m) => m.nameCopy), "and")}` : "";
+    const qtyPrefix = qty === 1 ? "a" : `${qty}`;
 
     return {
       ok: true,
-      message: `Validated ${qty} x ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}.`,
+      resolvedItem: resolvedItemRef,
+      message: `Got it, I added ${qtyPrefix} ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}${modDesc}.`,
       item: {
         lineId: existingLineId ?? crypto.randomUUID(),
         itemRef: item.id,

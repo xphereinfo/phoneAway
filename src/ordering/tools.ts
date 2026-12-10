@@ -1,8 +1,10 @@
 import type { LlmToolCall, LlmToolDefinition } from "../adapters/llm.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
+import { normalizeToolArguments } from "../adapters/workers-ai-llm.js";
 import {
   checkOpeningHours,
   computeImmediatePickupTime,
+  formatTimeSpoken,
   getNextOpeningWindows,
   validateScheduledPickupTime,
 } from "../menu/hours.js";
@@ -13,6 +15,31 @@ import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain
 import type { MenuSnapshotV1 } from "../types/menu.js";
 import { DeterministicOrderEngine } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
+
+const EXPLICIT_CANCEL_OR_HANGUP_REGEX =
+  /\b(cancel(\s+(the|my|this))?\s*(order|everything|it)?|never\s*mind|forget\s+(it|the\s+order)|don'?t\s+want(\s+to\s+order)?|no\s+longer\s+want|hang\s+up|end\s+the\s+call|goodbye|bye\s+now|have\s+to\s+go|gotta\s+go)\b/i;
+
+/**
+ * True only when the caller explicitly asks to cancel their unconfirmed order or hang up.
+ * Phrases like "Nothing.", "That's all.", or "No thanks." return false because they mean
+ * the caller is done adding items and ready to confirm checkout.
+ */
+export function isExplicitCancelOrHangup(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  return EXPLICIT_CANCEL_OR_HANGUP_REGEX.test(cleaned);
+}
+
+export interface PendingItemSelection {
+  itemId: string;
+  itemName: string;
+  missingReason: string;
+  missingGroupName?: string;
+  missingOptions?: string[];
+  modifiersSoFar: string[];
+  qty: number;
+  note: string | null;
+}
 
 function computeAddItemSignature(item: CartItem): string {
   const sortedMods = [...item.modifiers]
@@ -66,7 +93,8 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   },
   {
     name: "add_item",
-    description: "Validate and add an item (with optional size, modifiers, quantity, and note) to the cart.",
+    description:
+      "Validate and add an item (with size, modifiers, quantity, and note) to the cart. If a required choice is missing, ask the caller and call add_item again with the same item and their chosen modifiers.",
     parameters: {
       type: "object",
       properties: {
@@ -80,11 +108,7 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
         modifiers: {
           type: "array",
           items: { type: "string" },
-          description: "Modifier option names or IDs.",
-        },
-        use_defaults: {
-          type: "boolean",
-          description: "Fill unspecified required modifier groups with menu defaults if caller accepted.",
+          description: "Modifier option names or IDs (cook temperature, side, dressing, extras, etc.).",
         },
         note: { type: "string", description: "Short kitchen or allergy note if allowed by menu." },
         idempotency_key: {
@@ -112,7 +136,6 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
           items: { type: "string" },
           description: "Full updated list of modifier option names/IDs.",
         },
-        use_defaults: { type: "boolean" },
         note: { type: "string", description: "Updated kitchen or allergy note." },
       },
     },
@@ -194,7 +217,7 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   {
     name: "end_call",
     description:
-      "Politely end the call ONLY after the caller says goodbye or confirms they need nothing else. Never call end_call in the same turn as confirm_order.",
+      "Politely end the call ONLY after the order is confirmed (or cart is empty) and the caller says goodbye, or if the caller explicitly asks to cancel/hang up. Never call end_call while an unconfirmed draft order has items.",
     parameters: {
       type: "object",
       properties: {
@@ -239,6 +262,7 @@ export class OrderToolExecutor {
   private lastReadbackFingerprint: string | null = null;
   private confirmedOrder: ConfirmedOrder | null = null;
   private confirmedOrderSequence = 1;
+  private pendingItemSelection: PendingItemSelection | null = null;
   private currentTurnId: string | number = 0;
   private readonly turnAddedSignatures = new Map<string, string>();
   private readonly turnToolResults = new Map<string, ToolExecutionResult>();
@@ -284,6 +308,27 @@ export class OrderToolExecutor {
     return this.confirmedOrder;
   }
 
+  getPendingItemSelection(): PendingItemSelection | null {
+    return this.pendingItemSelection;
+  }
+
+  private formatNextOpenPrompt(nowUtc: Date): string {
+    const next = getNextOpeningWindows(
+      this.deps.restaurant.hours,
+      this.deps.restaurant.holidayHours,
+      this.deps.restaurant.timezone,
+      nowUtc,
+      7
+    );
+    const first = next[0];
+    if (!first) {
+      return "We're closed right now. What time during our open hours would you like to pick up?";
+    }
+    const openTime = formatTimeSpoken(first.open);
+    const openPhrase = first.dayLabel === "today" ? `at ${openTime}` : `${first.dayLabel} at ${openTime}`;
+    return `We're closed right now, and we open ${openPhrase}. What time would you like to pick up?`;
+  }
+
   isAwaitingReadbackConfirmation(): boolean {
     if (!this.lastReadbackFingerprint || this.cart.items.length === 0 || this.confirmedOrder) {
       return false;
@@ -326,7 +371,7 @@ export class OrderToolExecutor {
     }
     // If the model called confirm_order({}) with omitted argument right after read_back,
     // treat as confirmed rather than looping on CONFIRMATION_REQUIRED.
-    if (raw === undefined && this.isAwaitingReadbackConfirmation()) {
+    if ((raw === undefined || raw === null) && this.isAwaitingReadbackConfirmation()) {
       return true;
     }
     return false;
@@ -356,17 +401,20 @@ export class OrderToolExecutor {
 
   async execute(
     call: LlmToolCall,
-    context?: { turnId?: string | number }
+    context?: { turnId?: string | number; callerText?: string }
   ): Promise<ToolExecutionResult> {
     if (context?.turnId !== undefined) {
       this.beginCallerTurn(context.turnId);
     }
 
-    const args = call.arguments ?? {};
+    // Always normalize stringified primitives ("null", "false", "1") into real types or null.
+    const args = normalizeToolArguments(call.arguments ?? {});
 
     // Per-turn duplicate guard for every tool (add_item has its own canonical-item &
-    // idempotency_key guard; confirm_order has its own DB-backed idempotency guard).
-    const useGeneralTurnCache = call.name !== "add_item" && call.name !== "confirm_order";
+    // idempotency_key guard; confirm_order has its own DB-backed idempotency guard;
+    // end_call depends on live cart/confirmation state).
+    const useGeneralTurnCache =
+      call.name !== "add_item" && call.name !== "confirm_order" && call.name !== "end_call";
     const cacheKey = useGeneralTurnCache ? computeToolCallCacheKey(call.name, args) : null;
     if (cacheKey && this.turnToolResults.has(cacheKey)) {
       const cached = this.turnToolResults.get(cacheKey)!;
@@ -384,7 +432,7 @@ export class OrderToolExecutor {
     let result: ToolExecutionResult;
     switch (call.name) {
       case "search_menu":
-        result = this.handleSearchMenu(call.id, String(args["query"] ?? ""));
+        result = this.handleSearchMenu(call.id, typeof args["query"] === "string" ? args["query"] : "");
         break;
       case "add_item":
         result = this.handleAddItem(call.id, args);
@@ -399,7 +447,10 @@ export class OrderToolExecutor {
         result = this.handleGetCart(call.id);
         break;
       case "set_name":
-        result = this.handleSetName(call.id, String(args["first_name"] ?? ""));
+        result = this.handleSetName(
+          call.id,
+          typeof args["first_name"] === "string" ? args["first_name"] : ""
+        );
         break;
       case "set_pickup_time":
         result = this.handleSetPickupTime(call.id, args);
@@ -415,25 +466,28 @@ export class OrderToolExecutor {
           toolCallId: call.id,
           name: "transfer",
           ok: true,
-          data: { transferring: true, reason: String(args["reason"] ?? "requested") },
-          controlAction: { type: "transfer", reason: String(args["reason"] ?? "requested") },
+          data: {
+            transferring: true,
+            reason: typeof args["reason"] === "string" ? args["reason"] : "requested",
+          },
+          controlAction: {
+            type: "transfer",
+            reason: typeof args["reason"] === "string" ? args["reason"] : "requested",
+          },
         };
         break;
       case "end_call":
-        result = {
-          toolCallId: call.id,
-          name: "end_call",
-          ok: true,
-          data: { ending: true, reason: String(args["reason"] ?? "completed") },
-          controlAction: { type: "end_call", reason: String(args["reason"] ?? "completed") },
-        };
+        result = this.handleEndCall(call.id, args, context?.callerText);
         break;
       default:
         return {
           toolCallId: call.id,
           name: call.name,
           ok: false,
-          data: { error: `Unknown tool "${call.name}".` },
+          data: {
+            error: `Unknown tool "${call.name}".`,
+            message: "Sorry, could you say that again?",
+          },
         };
     }
 
@@ -505,7 +559,7 @@ export class OrderToolExecutor {
       data: {
         deduplicated: true,
         duplicateReason: reason,
-        message: `${existingLine?.nameCopy ?? "That item"} is already in the cart; returning the current cart without adding a duplicate.`,
+        message: `I already have the ${existingLine?.nameCopy ?? "item"} on your order.`,
         existingLine: existingLine ?? null,
         cart: {
           items: this.cart.items,
@@ -545,37 +599,62 @@ export class OrderToolExecutor {
     }
 
     const rawMods = Array.isArray(args["modifiers"])
-      ? (args["modifiers"] as unknown[]).map((m) =>
-          typeof m === "string"
-            ? { optionQuery: m }
-            : {
-                groupId:
-                  typeof (m as Record<string, unknown>)["groupId"] === "string"
-                    ? String((m as Record<string, unknown>)["groupId"])
-                    : undefined,
-                optionQuery: String(
-                  (m as Record<string, unknown>)["optionQuery"] ??
-                    (m as Record<string, unknown>)["option"] ??
-                    ""
-                ),
-              }
-        )
+      ? (args["modifiers"] as unknown[])
+          .map((m) =>
+            typeof m === "string"
+              ? { optionQuery: m }
+              : {
+                  groupId:
+                    typeof (m as Record<string, unknown>)["groupId"] === "string"
+                      ? String((m as Record<string, unknown>)["groupId"])
+                      : undefined,
+                  optionQuery: String(
+                    (m as Record<string, unknown>)["optionQuery"] ??
+                      (m as Record<string, unknown>)["option"] ??
+                      ""
+                  ),
+                }
+          )
+          .filter((m) => m.optionQuery.trim().length > 0)
       : [];
 
+    const itemQuery = typeof args["item"] === "string" ? args["item"] : "";
+    const sizeQuery = typeof args["size"] === "string" ? args["size"] : undefined;
+    const qty = typeof args["qty"] === "number" ? args["qty"] : 1;
+    const note = typeof args["note"] === "string" ? args["note"] : undefined;
+
+    // Never silently fill missing required choices with menu defaults; always ask the caller.
     const outcome = this.deps.engine.buildValidatedCartItem(
       {
-        itemQuery: String(args["item"] ?? ""),
-        sizeQuery: typeof args["size"] === "string" ? args["size"] : undefined,
-        qty: typeof args["qty"] === "number" ? args["qty"] : 1,
-        confirmedLargeQty: Boolean(args["confirmed_large_qty"]),
+        itemQuery,
+        sizeQuery,
+        qty,
+        confirmedLargeQty: args["confirmed_large_qty"] === true,
         modifiers: rawMods,
-        useDefaultsForRequired: Boolean(args["use_defaults"]),
-        note: typeof args["note"] === "string" ? args["note"] : undefined,
+        useDefaultsForRequired: false,
+        note,
       },
       this.deps.menu
     );
 
     if (!outcome.ok || !outcome.item) {
+      if (
+        outcome.resolvedItem &&
+        (outcome.code === "MISSING_REQUIRED_MODIFIER" || outcome.code === "SIZE_REQUIRED")
+      ) {
+        this.pendingItemSelection = {
+          itemId: outcome.resolvedItem.id,
+          itemName: outcome.resolvedItem.name,
+          missingReason: outcome.message,
+          missingGroupName: outcome.missingGroup?.name,
+          missingOptions:
+            outcome.missingGroup?.options.map((o) => o.name) ??
+            outcome.availableSizes?.map((s) => s.name),
+          modifiersSoFar: rawMods.map((m) => m.optionQuery),
+          qty,
+          note: note ?? null,
+        };
+      }
       return {
         toolCallId,
         name: "add_item",
@@ -583,6 +662,8 @@ export class OrderToolExecutor {
         data: {
           code: outcome.code,
           message: outcome.message,
+          error: outcome.message,
+          resolvedItem: outcome.resolvedItem,
           alternatives: outcome.alternatives,
           candidates: outcome.candidates,
           availableSizes: outcome.availableSizes,
@@ -624,6 +705,7 @@ export class OrderToolExecutor {
         data: {
           code: "ORDER_LIMIT_EXCEEDED",
           message: limitCheck.message,
+          error: limitCheck.message,
           requiresTransfer: true,
         },
         controlAction: { type: "transfer", reason: "order_limit_exceeded" },
@@ -635,6 +717,7 @@ export class OrderToolExecutor {
       this.seenAddIdempotencyKeys.set(idempotencyKey, outcome.item.lineId);
     }
 
+    this.pendingItemSelection = null;
     this.invalidateReadback();
     return {
       toolCallId,
@@ -659,13 +742,15 @@ export class OrderToolExecutor {
     );
 
     if (idx < 0) {
+      const msg = "I didn't see that item on your order yet. Which item did you want to change?";
       return {
         toolCallId,
         name: "change_item",
         ok: false,
         data: {
           code: "LINE_NOT_FOUND",
-          message: "I couldn't find that item in your cart. Let me check what's in the cart.",
+          message: msg,
+          error: msg,
         },
       };
     }
@@ -688,9 +773,11 @@ export class OrderToolExecutor {
     const qty = typeof args["qty"] === "number" ? args["qty"] : existing.qty;
 
     const modifiers = Array.isArray(args["modifiers"])
-      ? (args["modifiers"] as unknown[]).map((m) => ({
-          optionQuery: typeof m === "string" ? m : String(m),
-        }))
+      ? (args["modifiers"] as unknown[])
+          .map((m) => ({
+            optionQuery: typeof m === "string" ? m : String(m ?? ""),
+          }))
+          .filter((m) => m.optionQuery.trim().length > 0)
       : isSwappingItem
         ? []
         : existing.modifiers.map((m) => ({
@@ -710,9 +797,9 @@ export class OrderToolExecutor {
         itemQuery,
         sizeQuery,
         qty,
-        confirmedLargeQty: Boolean(args["confirmed_large_qty"]),
+        confirmedLargeQty: args["confirmed_large_qty"] === true,
         modifiers,
-        useDefaultsForRequired: Boolean(args["use_defaults"]),
+        useDefaultsForRequired: false,
         note,
       },
       this.deps.menu,
@@ -727,6 +814,8 @@ export class OrderToolExecutor {
         data: {
           code: outcome.code,
           message: outcome.message,
+          error: outcome.message,
+          resolvedItem: outcome.resolvedItem,
           alternatives: outcome.alternatives,
           availableSizes: outcome.availableSizes,
           missingGroup: outcome.missingGroup,
@@ -752,6 +841,7 @@ export class OrderToolExecutor {
         data: {
           code: "ORDER_LIMIT_EXCEEDED",
           message: limitCheck.message,
+          error: limitCheck.message,
           requiresTransfer: true,
         },
         controlAction: { type: "transfer", reason: "order_limit_exceeded" },
@@ -764,7 +854,7 @@ export class OrderToolExecutor {
       name: "change_item",
       ok: true,
       data: {
-        message: `Updated to ${outcome.item.qty}x ${outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""}${outcome.item.nameCopy}.`,
+        message: `Updated to ${outcome.item.qty === 1 ? "a" : outcome.item.qty} ${outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""}${outcome.item.nameCopy}.`,
         updatedLine: outcome.item,
         quote: limitCheck.quote,
         spokenSubtotal: formatPriceSpoken(limitCheck.quote.subtotalCents),
@@ -846,14 +936,67 @@ export class OrderToolExecutor {
     };
   }
 
+  private handleEndCall(
+    toolCallId: string,
+    args: Record<string, unknown>,
+    callerText?: string
+  ): ToolExecutionResult {
+    const reason = typeof args["reason"] === "string" && args["reason"].trim() ? args["reason"].trim() : "completed";
+    const callerExplicitlyCancelledOrHungUp = isExplicitCancelOrHangup(callerText ?? "");
+
+    // Never allow end_call while an unconfirmed draft order with items exists,
+    // unless the caller clearly asked to cancel or hang up.
+    if (this.cart.items.length > 0 && !this.confirmedOrder && !callerExplicitlyCancelledOrHungUp) {
+      let msg: string;
+      if (!this.cart.customerFirstName) {
+        msg = "Wait — your order isn't confirmed yet. Would you like to go ahead and place it? What name should I put it under?";
+      } else if (!this.cart.pickupAt) {
+        const nowUtc = new Date(this.nowMs());
+        const hours = checkOpeningHours(
+          this.deps.restaurant.hours,
+          this.deps.restaurant.holidayHours,
+          this.deps.restaurant.timezone,
+          nowUtc
+        );
+        msg = hours.acceptsImmediatePickup
+          ? "Wait — your order isn't confirmed yet. Would you like me to read it back and confirm it?"
+          : `Wait — your order isn't confirmed yet. ${this.formatNextOpenPrompt(nowUtc)}`;
+      } else if (this.isAwaitingReadbackConfirmation()) {
+        msg = "Your order isn't confirmed yet — would you like me to go ahead and place it?";
+      } else {
+        msg = "Wait — your order isn't confirmed yet. Would you like me to read it back so we can confirm it?";
+      }
+
+      return {
+        toolCallId,
+        name: "end_call",
+        ok: false,
+        data: {
+          code: "ORDER_NOT_CONFIRMED",
+          message: msg,
+          error: msg,
+        },
+      };
+    }
+
+    return {
+      toolCallId,
+      name: "end_call",
+      ok: true,
+      data: { ending: true, reason },
+      controlAction: { type: "end_call", reason },
+    };
+  }
+
   private handleSetName(toolCallId: string, firstName: string): ToolExecutionResult {
     const cleaned = firstName.trim().slice(0, 60);
     if (!cleaned) {
+      const msg = "What name should I put the order under?";
       return {
         toolCallId,
         name: "set_name",
         ok: false,
-        data: { error: "Please provide the caller's first name." },
+        data: { code: "NAME_REQUIRED", message: msg, error: msg },
       };
     }
     this.cart.customerFirstName = cleaned;
@@ -862,7 +1005,10 @@ export class OrderToolExecutor {
       toolCallId,
       name: "set_name",
       ok: true,
-      data: { customerFirstName: cleaned },
+      data: {
+        customerFirstName: cleaned,
+        message: `Got it, I have the order under ${cleaned}.`,
+      },
     };
   }
 
@@ -898,12 +1044,15 @@ export class OrderToolExecutor {
         );
 
     if (!res.valid || !res.pickupAtUtc) {
+      const msg = res.error ?? this.formatNextOpenPrompt(nowUtc);
       return {
         toolCallId,
         name: "set_pickup_time",
         ok: false,
         data: {
-          error: res.error,
+          code: "INVALID_PICKUP_TIME",
+          message: msg,
+          error: msg,
           isScheduled: true,
           nextOpeningSpoken: res.nextOpeningSpoken,
         },
@@ -923,17 +1072,21 @@ export class OrderToolExecutor {
         pickupAtUtc: res.pickupAtUtc,
         isScheduled: res.isScheduled,
         spokenPickupTime: res.spokenPickupTime,
+        message: res.spokenPickupTime
+          ? `Great, I have pickup set for ${res.spokenPickupTime}.`
+          : "Great, I have your pickup time set.",
       },
     };
   }
 
   private handleReadBack(toolCallId: string): ToolExecutionResult {
     if (this.cart.items.length === 0) {
+      const msg = "I don't have anything on your order yet. What can I get started for you?";
       return {
         toolCallId,
         name: "read_back",
         ok: false,
-        data: { error: "The cart is empty. Add at least one item before reading back." },
+        data: { code: "EMPTY_CART", message: msg, error: msg },
       };
     }
 
@@ -960,33 +1113,30 @@ export class OrderToolExecutor {
           this.spokenPickupTime = imm.spokenPickupTime ?? null;
         }
       } else {
-        const next = getNextOpeningWindows(
-          this.deps.restaurant.hours,
-          this.deps.restaurant.holidayHours,
-          this.deps.restaurant.timezone,
-          nowUtc,
-          7
-        );
+        const msg = this.formatNextOpenPrompt(nowUtc);
         return {
           toolCallId,
           name: "read_back",
           ok: false,
           data: {
             code: "SCHEDULED_TIME_REQUIRED",
-            error: `The restaurant is currently closed (today's hours: ${hours.spokenTodayHours}). Please choose a scheduled pickup time during ${next[0]?.spoken ?? "our next opening hours"}.`,
+            message: msg,
+            error: msg,
           },
         };
       }
     }
 
     if (!this.cart.customerFirstName) {
+      const msg = "What name should I put the order under?";
       return {
         toolCallId,
         name: "read_back",
         ok: false,
         data: {
           code: "NAME_REQUIRED",
-          error: "Please get the caller's first name before the final read-back.",
+          message: msg,
+          error: msg,
         },
       };
     }
@@ -1002,7 +1152,7 @@ export class OrderToolExecutor {
         toolCallId,
         name: "read_back",
         ok: false,
-        data: { code: "ORDER_LIMIT_EXCEEDED", error: limitCheck.message },
+        data: { code: "ORDER_LIMIT_EXCEEDED", message: limitCheck.message, error: limitCheck.message },
         controlAction: { type: "transfer", reason: "order_limit_exceeded" },
       };
     }
@@ -1040,58 +1190,103 @@ export class OrderToolExecutor {
         data: {
           alreadyConfirmed: true,
           order: this.confirmedOrder,
-          message: `Order #${this.confirmedOrder.orderNumber} is already confirmed.`,
+          message: `Order number ${this.confirmedOrder.orderNumber} is already confirmed.`,
         },
       };
     }
 
     if (!callerConfirmed) {
+      const msg = "Just want to make sure — would you like me to go ahead and place that order?";
       return {
         toolCallId,
         name: "confirm_order",
         ok: false,
         data: {
           code: "CONFIRMATION_REQUIRED",
-          error: "The caller must explicitly confirm the read-back before placing the order.",
+          message: msg,
+          error: msg,
         },
       };
     }
 
-    if (this.cart.items.length === 0 || !this.cart.customerFirstName) {
+    if (this.cart.items.length === 0) {
+      const msg = "I don't have any items on your order yet. What can I get started for you?";
       return {
         toolCallId,
         name: "confirm_order",
         ok: false,
         data: {
           code: "INCOMPLETE_ORDER",
-          error: "Items and customer first name are required before confirming.",
+          message: msg,
+          error: msg,
         },
       };
     }
 
+    if (!this.cart.customerFirstName) {
+      const msg = "What name should I put the order under?";
+      return {
+        toolCallId,
+        name: "confirm_order",
+        ok: false,
+        data: {
+          code: "NAME_REQUIRED",
+          message: msg,
+          error: msg,
+        },
+      };
+    }
+
+    if (!this.cart.pickupAt) {
+      const nowUtc = new Date(this.nowMs());
+      const hours = checkOpeningHours(
+        this.deps.restaurant.hours,
+        this.deps.restaurant.holidayHours,
+        this.deps.restaurant.timezone,
+        nowUtc
+      );
+      if (!hours.acceptsImmediatePickup) {
+        const msg = this.formatNextOpenPrompt(nowUtc);
+        return {
+          toolCallId,
+          name: "confirm_order",
+          ok: false,
+          data: {
+            code: "SCHEDULED_TIME_REQUIRED",
+            message: msg,
+            error: msg,
+          },
+        };
+      }
+    }
+
     // Must have read back the exact current cart state (Section 9). Check before pickupAt
-    // because read_back auto-resolves immediate ASAP pickup when the restaurant is open.
+    // when open because read_back auto-resolves immediate ASAP pickup.
     const currentFp = computeCartFingerprint(this.cart);
     if (this.lastReadbackFingerprint !== currentFp) {
+      const msg = "Let me read your order back first so we can make sure everything sounds right.";
       return {
         toolCallId,
         name: "confirm_order",
         ok: false,
         data: {
           code: "READBACK_REQUIRED",
-          error: "The cart changed or has not been read back yet. Call read_back and get caller confirmation first.",
+          message: msg,
+          error: msg,
         },
       };
     }
 
     if (!this.cart.pickupAt) {
+      const msg = "What time would you like to pick that up?";
       return {
         toolCallId,
         name: "confirm_order",
         ok: false,
         data: {
           code: "INCOMPLETE_ORDER",
-          error: "A valid pickup time is required before confirming.",
+          message: msg,
+          error: msg,
         },
       };
     }

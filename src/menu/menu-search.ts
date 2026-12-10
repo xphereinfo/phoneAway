@@ -144,9 +144,13 @@ export function extractFluxKeyterms(menu: MenuSnapshotV1, maxKeyterms = 50): str
 }
 
 /**
- * Formats a single menu item with deterministic spoken prices for compact LLM context.
+ * Formats a single menu item with deterministic spoken prices and required choices for compact LLM context.
  */
-export function formatMenuItemForPrompt(item: MenuItem, categoryName: string): string {
+export function formatMenuItemForPrompt(
+  item: MenuItem,
+  categoryName: string,
+  modifierGroupsById?: ReadonlyMap<string, MenuSnapshotV1["modifierGroups"][number]>
+): string {
   const statusTag = !item.available || item.is86 ? " [UNAVAILABLE / 86 TODAY]" : "";
   let priceDesc: string;
 
@@ -163,20 +167,45 @@ export function formatMenuItemForPrompt(item: MenuItem, categoryName: string): s
     priceDesc = "price unavailable";
   }
 
+  let requiredChoices = "";
+  if (modifierGroupsById && item.modifierGroupIds.length > 0) {
+    const reqParts: string[] = [];
+    for (const gid of item.modifierGroupIds) {
+      const grp = modifierGroupsById.get(gid);
+      if (!grp || grp.min <= 0) continue;
+      const optNames = grp.options
+        .filter((o) => o.available && !o.is86)
+        .map((o) => o.name)
+        .join(", ");
+      if (optNames) {
+        reqParts.push(`${grp.name}: ${optNames}`);
+      }
+    }
+    if (reqParts.length > 0) {
+      requiredChoices = ` | Required: ${reqParts.join("; ")}`;
+    }
+  }
+
   const tags = item.dietaryTags.length > 0 ? ` | Dietary: ${item.dietaryTags.join(", ")}` : "";
   const allergen = item.allergenText ? ` | Allergens: ${item.allergenText}` : "";
-  return `- ${item.name} (${categoryName})${statusTag} — ${priceDesc}. ${item.description}${tags}${allergen}`;
+  return `- ${item.name} (${categoryName})${statusTag} — ${priceDesc}. ${item.description}${requiredChoices}${tags}${allergen}`;
+}
+
+export interface BuildMenuQaPromptOptions {
+  /** Extra menu item IDs (cart items, pending item, recently discussed items) to keep in context. */
+  extraItemIds?: string[];
 }
 
 /**
- * Builds the compact Phase 1 system prompt for answering simple menu and hours questions
- * (Sections 8.2, 8.3, 9, D7).
+ * Builds the compact system prompt for answering menu/hours questions and guiding the full
+ * pickup ordering flow (Sections 8.2, 8.3, 9, D7).
  */
 export function buildMenuQaSystemPrompt(
   restaurant: Pick<Restaurant, "name" | "timezone" | "prepMinutes" | "hours" | "holidayHours">,
   menu: MenuSnapshotV1,
   callerUtterance: string,
-  nowUtc: Date = new Date()
+  nowUtc: Date = new Date(),
+  options: BuildMenuQaPromptOptions = {}
 ): { systemPrompt: string; matchedItems: MenuSearchMatch[] } {
   const hours = checkOpeningHours(
     restaurant.hours,
@@ -186,6 +215,33 @@ export function buildMenuQaSystemPrompt(
   );
 
   const matchedItems = searchMenu(menu, callerUtterance, 6);
+  const categoryById = new Map(menu.categories.map((c) => [c.id, c.name]));
+  const modifierGroupsById = new Map(menu.modifierGroups.map((g) => [g.id, g]));
+  const itemById = new Map(menu.items.map((i) => [i.id, i]));
+
+  const contextItems: MenuSearchMatch[] = [];
+  const seenIds = new Set<string>();
+  const addMatch = (m: MenuSearchMatch) => {
+    if (seenIds.has(m.item.id)) return;
+    seenIds.add(m.item.id);
+    contextItems.push(m);
+  };
+
+  // Keep in-cart, pending, and previously discussed items in context first so follow-up
+  // replies like "make it medium" stay anchored to the right dish.
+  for (const extraId of options.extraItemIds ?? []) {
+    const item = itemById.get(extraId);
+    if (!item) continue;
+    addMatch({
+      item,
+      categoryName: categoryById.get(item.categoryId) ?? "",
+      score: 100,
+    });
+  }
+  for (const m of matchedItems) {
+    addMatch(m);
+  }
+
   const categoryList = menu.categories
     .slice()
     .sort((a, b) => a.sortOrder - b.sortOrder)
@@ -193,27 +249,23 @@ export function buildMenuQaSystemPrompt(
     .join(", ");
 
   const matchedBlock =
-    matchedItems.length > 0
-      ? matchedItems.map((m) => formatMenuItemForPrompt(m.item, m.categoryName)).join("\n")
-      : "(No specific item matched this question; mention our categories and ask what they're in the mood for.)";
+    contextItems.length > 0
+      ? contextItems
+          .map((m) => formatMenuItemForPrompt(m.item, m.categoryName, modifierGroupsById))
+          .join("\n")
+      : "(No specific item matched; mention categories and ask what they'd like.)";
 
   const openLine = hours.acceptsImmediatePickup
-    ? `Open now for pickup (today's hours: ${hours.spokenTodayHours}, prep time about ${restaurant.prepMinutes} minutes).`
-    : `Currently closed for immediate pickup (today's hours: ${hours.spokenTodayHours}). Per restaurant policy, we can take a scheduled pickup order for the next opening window.`;
+    ? `Open now (${hours.spokenTodayHours}, prep ~${restaurant.prepMinutes} min).`
+    : `Closed now (today: ${hours.spokenTodayHours}); offer a scheduled pickup during open hours.`;
 
   const systemPrompt = [
     `You are the warm, concise phone assistant for ${restaurant.name}.`,
-    `Sound like a friendly, relaxed counter person on a real phone call — use natural contractions (I've, that's, you'll), commas before names, and short conversational sentences (1 to 2 sentences max). No bullet points, no markdown, no parentheses, no semicolons, no robotic phrasing.`,
-    `Hours status: ${openLine}`,
-    `Menu categories: ${categoryList}.`,
-    `Rules:`,
-    `1. Only quote items, descriptions, and spoken prices from the MENU CONTEXT below. Never invent items or prices, and never do arithmetic.`,
-    `2. Speak prices naturally as written (for example "twelve ninety-nine").`,
-    `3. If an item is marked [UNAVAILABLE / 86 TODAY], say it is unavailable today and suggest a close alternative.`,
-    `4. Never collect payment card numbers; all orders are pay at pickup.`,
-    `5. If asked about allergies, read only the listed allergen text and include: "${ALLERGY_POLICY_LINE}"`,
-    `6. Never output JSON, code blocks, or function syntax in your spoken reply.`,
-    `MENU CONTEXT (relevant slice of active snapshot v${menu.version}):`,
+    `Speak naturally in 1–2 short sentences with contractions; vary phrasing, never repeat lines back to back, and never output JSON, markdown, bullets, parentheses, or semicolons.`,
+    `Hours: ${openLine} Categories: ${categoryList}.`,
+    `Ordering steps: (1) Take items and ask for missing required choices (never guess defaults); (2) ask first name (set_name); (3) ask pickup time (set_pickup_time, scheduled during open hours when closed); (4) call read_back for items, total, and pickup time; (5) call confirm_order only after caller says yes, then confirm; (6) never call end_call with an unconfirmed draft unless caller asks to cancel or hang up.`,
+    `Rules: Quote only items/prices from MENU CONTEXT (no invented items or math). Speak prices as written. Offer alternatives for [UNAVAILABLE / 86 TODAY]. All orders are pay at pickup (never take card numbers). For allergies, read listed text and add: "${ALLERGY_POLICY_LINE}"`,
+    `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,
   ].join("\n");
 

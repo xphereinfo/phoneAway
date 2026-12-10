@@ -32,6 +32,231 @@ function approximateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
+const BOOLEAN_TOOL_ARG_KEYS = new Set([
+  "use_defaults",
+  "confirmed_large_qty",
+  "caller_confirmed",
+  "confirmed",
+]);
+
+const NUMERIC_TOOL_ARG_KEYS = new Set(["qty", "qty_to_remove"]);
+
+function canonicalizeForDedup(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForDedup);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeForDedup(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizeScalarArg(key: string, value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed || lower === "null" || lower === "undefined") {
+      return null;
+    }
+    if (BOOLEAN_TOOL_ARG_KEYS.has(key)) {
+      if (lower === "true" || lower === "yes" || lower === "1") return true;
+      if (lower === "false" || lower === "no" || lower === "0") return false;
+      return false;
+    }
+    if (NUMERIC_TOOL_ARG_KEYS.has(key)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    if (key === "modifiers") {
+      if (trimmed.startsWith("[")) {
+        try {
+          const arr = JSON.parse(trimmed) as unknown;
+          if (Array.isArray(arr)) {
+            return normalizeModifiersArg(arr);
+          }
+        } catch {
+          // fall through to single-item list
+        }
+      }
+      return lower === "none" ? [] : [trimmed];
+    }
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+    return trimmed;
+  }
+
+  if (key === "modifiers" && Array.isArray(value)) {
+    return normalizeModifiersArg(value);
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeScalarArg("", item))
+      .filter((item) => item !== null && item !== undefined);
+  }
+
+  if (typeof value === "object") {
+    return normalizeToolArguments(value);
+  }
+
+  return value;
+}
+
+function normalizeModifiersArg(items: unknown[]): unknown[] {
+  const result: unknown[] = [];
+  for (const item of items) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || lower === "null" || lower === "undefined" || lower === "none") continue;
+      result.push(trimmed);
+    } else if (typeof item === "object" && !Array.isArray(item)) {
+      const normalizedObj = normalizeToolArguments(item);
+      if (Object.keys(normalizedObj).length > 0) {
+        result.push(normalizedObj);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Parses and normalizes tool-call arguments from LLM outputs, converting stringified
+ * primitives ("null", "false", "true", "1") into real types or `null`.
+ */
+export function normalizeToolArguments(rawArgs: unknown): Record<string, unknown> {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    obj = rawArgs as Record<string, unknown>;
+  }
+
+  if (!obj) return {};
+
+  const out: Record<string, unknown> = {};
+  for (const [key, rawVal] of Object.entries(obj)) {
+    if (rawVal === undefined) continue;
+    out[key] = normalizeScalarArg(key, rawVal);
+  }
+  return out;
+}
+
+function deduplicateToolCalls(calls: LlmToolCall[]): LlmToolCall[] {
+  const seen = new Set<string>();
+  const deduped: LlmToolCall[] = [];
+  for (const tc of calls) {
+    if (!tc.name) continue;
+    const key = `${tc.name}:${JSON.stringify(canonicalizeForDedup(tc.arguments ?? {}))}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(tc);
+  }
+  return deduped;
+}
+
+function serializeMessagesForWorkersAi(messages: LlmMessage[]): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 1) {
+      // Some Workers AI models (e.g. Llama 3.3) reject assistant messages with >1 tool_calls
+      // ("This model only supports single tool-calls at once!"). Flatten multi-tool batches
+      // with their matching tool results into sequential single-tool-call pairs.
+      const toolResultsById = new Map<string, LlmMessage>();
+      let j = i + 1;
+      while (j < messages.length && messages[j]!.role === "tool") {
+        const tm = messages[j]!;
+        if (tm.toolCallId) {
+          toolResultsById.set(tm.toolCallId, tm);
+        }
+        j++;
+      }
+
+      for (let k = 0; k < m.toolCalls.length; k++) {
+        const tc = m.toolCalls[k]!;
+        out.push({
+          role: "assistant",
+          content: k === 0 ? m.content || "" : "",
+          tool_calls: [
+            {
+              id: tc.id,
+              type: "function",
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments ?? {}),
+              },
+            },
+          ],
+        });
+        const matchedTool = toolResultsById.get(tc.id);
+        if (matchedTool) {
+          out.push({
+            role: "tool",
+            content: matchedTool.content,
+            tool_call_id: tc.id,
+          });
+        }
+      }
+      i = j - 1;
+      continue;
+    }
+
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length === 1) {
+      const tc = m.toolCalls[0]!;
+      out.push({
+        role: "assistant",
+        content: m.content || "",
+        tool_calls: [
+          {
+            id: tc.id,
+            type: "function",
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments ?? {}),
+            },
+          },
+        ],
+      });
+      continue;
+    }
+
+    if (m.role === "tool") {
+      out.push({
+        role: "tool",
+        content: m.content,
+        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+      });
+      continue;
+    }
+
+    out.push({
+      role: m.role,
+      content: m.content,
+    });
+  }
+
+  return out;
+}
+
 /**
  * Config-driven Cloudflare Workers AI LLM adapter (Section 6.1, PA-004).
  * No model is locked in here — `options.model` is supplied from runtime configuration
@@ -57,33 +282,7 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
     const timeoutMs = options.timeoutMs ?? 4000;
 
     const input: Record<string, unknown> = {
-      messages: messages.map((m) => {
-        if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
-          return {
-            role: "assistant",
-            content: m.content || "",
-            tool_calls: m.toolCalls.map((tc) => ({
-              id: tc.id,
-              type: "function",
-              function: {
-                name: tc.name,
-                arguments: JSON.stringify(tc.arguments ?? {}),
-              },
-            })),
-          };
-        }
-        if (m.role === "tool") {
-          return {
-            role: "tool",
-            content: m.content,
-            ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
-          };
-        }
-        return {
-          role: m.role,
-          content: m.content,
-        };
-      }),
+      messages: serializeMessagesForWorkersAi(messages),
       temperature: options.temperature ?? 0.3,
       max_tokens: options.maxTokens ?? 180,
     };
@@ -116,27 +315,12 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
 
       const ttftMs = Math.max(0, Date.now() - startedAt);
 
-      // Handle Cloudflare native `{ response, tool_calls, usage }`,
-      // OpenAI Chat Completions `{ choices }`, and OpenAI Responses API `{ output }`.
+      // Handle OpenAI Chat Completions `{ choices }`, OpenAI Responses API `{ output }`,
+      // and Cloudflare native `{ response, tool_calls, usage }`.
+      // Read tool_calls from ONLY ONE response shape (Workers AI can populate both
+      // `choices[0].message.tool_calls` AND top-level `raw.tool_calls` for the same call).
       let text = "";
-      const toolCalls: LlmToolCall[] = [];
-
-      const parseArgs = (rawArgs: unknown): Record<string, unknown> => {
-        if (typeof rawArgs === "string") {
-          try {
-            const parsed = JSON.parse(rawArgs) as unknown;
-            return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-              ? (parsed as Record<string, unknown>)
-              : {};
-          } catch {
-            return {};
-          }
-        }
-        if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-          return rawArgs as Record<string, unknown>;
-        }
-        return {};
-      };
+      let parsedToolCalls: LlmToolCall[] = [];
 
       if (typeof raw["response"] === "string") {
         text = raw["response"].trim();
@@ -149,10 +333,10 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
         if (Array.isArray(msgObj["tool_calls"])) {
           for (const tc of msgObj["tool_calls"] as Array<Record<string, unknown>>) {
             const fn = (tc["function"] ?? tc) as Record<string, unknown>;
-            toolCalls.push({
+            parsedToolCalls.push({
               id: String(tc["id"] ?? crypto.randomUUID()),
               name: String(fn["name"] ?? ""),
-              arguments: parseArgs(fn["arguments"] ?? fn["parameters"]),
+              arguments: normalizeToolArguments(fn["arguments"] ?? fn["parameters"]),
             });
           }
         }
@@ -166,35 +350,44 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
               }
             }
           } else if (item["type"] === "function_call") {
-            toolCalls.push({
+            parsedToolCalls.push({
               id: String(item["call_id"] ?? item["id"] ?? crypto.randomUUID()),
               name: String(item["name"] ?? ""),
-              arguments: parseArgs(item["arguments"] ?? item["parameters"]),
+              arguments: normalizeToolArguments(item["arguments"] ?? item["parameters"]),
             });
           }
         }
         text = textParts.join(" ").trim();
       }
 
-      if (Array.isArray(raw["tool_calls"])) {
+      // Fallback to top-level Cloudflare native `tool_calls` ONLY when choices/output did not supply tool calls
+      if (parsedToolCalls.length === 0 && Array.isArray(raw["tool_calls"])) {
         for (const tc of raw["tool_calls"] as Array<Record<string, unknown>>) {
           const fn = (
             tc["function"] && typeof tc["function"] === "object" ? tc["function"] : tc
           ) as Record<string, unknown>;
-          toolCalls.push({
+          parsedToolCalls.push({
             id: String(tc["id"] ?? crypto.randomUUID()),
             name: String(fn["name"] ?? ""),
-            arguments: parseArgs(fn["arguments"] ?? fn["parameters"]),
+            arguments: normalizeToolArguments(fn["arguments"] ?? fn["parameters"]),
           });
         }
       }
+
+      // Deduplicate identical (name, arguments) tool calls keeping the first provider ID
+      let toolCalls = deduplicateToolCalls(parsedToolCalls);
 
       // Recover tool calls written as message text JSON (e.g. Llama 3.3 emitting {"type":"function",...})
       if (toolCalls.length === 0 && text.length > 0 && tools.length > 0) {
         const allowedNames = new Set(tools.map((t) => t.name));
         const extracted = extractToolCallsFromText(text, allowedNames);
         if (extracted.toolCalls.length > 0) {
-          toolCalls.push(...extracted.toolCalls);
+          toolCalls = deduplicateToolCalls(
+            extracted.toolCalls.map((tc) => ({
+              ...tc,
+              arguments: normalizeToolArguments(tc.arguments),
+            }))
+          );
           text = extracted.remainingText;
         }
       }
