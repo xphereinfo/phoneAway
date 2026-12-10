@@ -203,7 +203,7 @@ export function buildMenuQaSystemPrompt(
 
   const systemPrompt = [
     `You are the warm, concise phone assistant for ${restaurant.name}.`,
-    `Sound like a friendly counter person on a real phone call — short natural sentences (1 to 3 sentences), no bullet points, no markdown, no robotic phrasing.`,
+    `Sound like a friendly counter person on a real phone call — keep every reply brief (1 to 2 short sentences), no bullet points, no markdown, no robotic phrasing.`,
     `Hours status: ${openLine}`,
     `Menu categories: ${categoryList}.`,
     `Rules:`,
@@ -212,6 +212,7 @@ export function buildMenuQaSystemPrompt(
     `3. If an item is marked [UNAVAILABLE / 86 TODAY], say it is unavailable today and suggest a close alternative.`,
     `4. Never collect payment card numbers; all orders are pay at pickup.`,
     `5. If asked about allergies, read only the listed allergen text and include: "${ALLERGY_POLICY_LINE}"`,
+    `6. Never output JSON, code blocks, or function syntax in your spoken reply.`,
     `MENU CONTEXT (relevant slice of active snapshot v${menu.version}):`,
     matchedBlock,
   ].join("\n");

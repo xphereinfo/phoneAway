@@ -7,6 +7,7 @@ import type {
   LlmToolCall,
   LlmToolDefinition,
 } from "./llm.js";
+import { extractToolCallsFromText } from "./tool-call-parser.js";
 
 export class WorkersAiQuotaError extends Error {
   constructor(message: string) {
@@ -56,11 +57,33 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
     const timeoutMs = options.timeoutMs ?? 4000;
 
     const input: Record<string, unknown> = {
-      messages: messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
-      })),
+      messages: messages.map((m) => {
+        if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+          return {
+            role: "assistant",
+            content: m.content || "",
+            tool_calls: m.toolCalls.map((tc) => ({
+              id: tc.id,
+              type: "function",
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments ?? {}),
+              },
+            })),
+          };
+        }
+        if (m.role === "tool") {
+          return {
+            role: "tool",
+            content: m.content,
+            ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+          };
+        }
+        return {
+          role: m.role,
+          content: m.content,
+        };
+      }),
       temperature: options.temperature ?? 0.3,
       max_tokens: options.maxTokens ?? 180,
     };
@@ -129,7 +152,7 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
             toolCalls.push({
               id: String(tc["id"] ?? crypto.randomUUID()),
               name: String(fn["name"] ?? ""),
-              arguments: parseArgs(fn["arguments"]),
+              arguments: parseArgs(fn["arguments"] ?? fn["parameters"]),
             });
           }
         }
@@ -146,7 +169,7 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
             toolCalls.push({
               id: String(item["call_id"] ?? item["id"] ?? crypto.randomUUID()),
               name: String(item["name"] ?? ""),
-              arguments: parseArgs(item["arguments"]),
+              arguments: parseArgs(item["arguments"] ?? item["parameters"]),
             });
           }
         }
@@ -161,8 +184,18 @@ export class WorkersAiLlmAdapter implements LlmAdapter {
           toolCalls.push({
             id: String(tc["id"] ?? crypto.randomUUID()),
             name: String(fn["name"] ?? ""),
-            arguments: parseArgs(fn["arguments"]),
+            arguments: parseArgs(fn["arguments"] ?? fn["parameters"]),
           });
+        }
+      }
+
+      // Recover tool calls written as message text JSON (e.g. Llama 3.3 emitting {"type":"function",...})
+      if (toolCalls.length === 0 && text.length > 0 && tools.length > 0) {
+        const allowedNames = new Set(tools.map((t) => t.name));
+        const extracted = extractToolCallsFromText(text, allowedNames);
+        if (extracted.toolCalls.length > 0) {
+          toolCalls.push(...extracted.toolCalls);
+          text = extracted.remainingText;
         }
       }
 

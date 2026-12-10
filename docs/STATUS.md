@@ -41,10 +41,17 @@ Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Arc
   - `GET /call/:callSid` accepts the WebSocket upgrade without a query token (still rejecting unknown CallSids with `404`), and `CallSessionCore` verifies `start.customParameters.t` (signature, CallSid, expiry, restaurant, single-use nonce, one-stream-per-call) plus a 5 s `start` timeout before opening Flux or playing the greeting.
   - Rejected, timed-out, or pre-stream dropped calls always finalize the D1 `call` row (`ended_at` set, `outcome="error"`), with terminal `/webhooks/twilio/status` fallback finalization.
   - Covered by `tests/stream-auth.test.ts` and updated `tests/twilio-webhook.test.ts`.
+- [x] **Post-stream live-call fixes (`src/adapters/tool-call-parser.ts`, `src/adapters/workers-ai-llm.ts`, `src/ordering/tools.ts`, `src/durable-objects/call-session-core.ts`):**
+  - **Never speak tool-call JSON:** Fixed `WorkersAiLlmAdapter` to serialize assistant `tool_calls` in conversation history and added `extractToolCallsFromText` + `sanitizeSpokenReply` to detect, execute, or safely fall back from JSON tool calls emitted as text (including code fences and truncated JSON).
+  - **Silence watchdog:** Pauses during greeting synthesis/playback and active caller turns (`isGreetingInProgress`, `activeTurnCount > 0`, `isSpeaking`); silence timer starts only after the assistant finishes speaking.
+  - **Latency & ~2 s filler:** Parallelized greeting TTS with menu load + Flux open, added proactive ~2 s filler (`"One moment."`, cached per call, non-blocking on retries), pipelined multi-sentence TTS, compacted cart prompt, lowered `maxTokens` to `150`, forced spoken final round, and added per-turn latency breakdown logs (`llm_rounds`, `llm_attempts`, `llm_total_ms`, `tool_total_ms`, `tts_first_audio_ms`, `filler_played`).
+  - **All-tool duplicate guard:** Extended per-turn deduplication in `OrderToolExecutor` to every tool (`search_menu`, `set_pickup_time`, `get_cart`, `remove_item`, etc.), reusing the first result within a turn and resetting on the next caller turn.
+  - **`llm_failure` resilience:** Rich structured error logging (`error_name`, `is_timeout`, `round`, `consecutive_llm_failures`); single failed turn recovers with a short spoken fallback (or tool summary) instead of immediately transferring/dropping the call; transfers only after 2 consecutive failed turns.
+  - Covered by `tests/tool-call-parser.test.ts`, `tests/live-call-fixes.test.ts`, and expanded `tests/add-item-dedup.test.ts`.
 - [x] **Staging seed & deployment guide (`seeds/staging-seed.sql`, `scripts/seed-staging.ts`, [`docs/DEPLOY.md`](./DEPLOY.md)):**
   - Seeds test restaurant `Cedar & Spice Kitchen` and 70-item `menu.v1` v1 snapshot; leaves `transfer_e164` `NULL` and omits any `phone_number` row (no secrets or phone numbers in repo).
 - [x] **Verification passing:**
-  - `npm run check`: strict TypeScript clean, 70-item menu valid, **19 test files, 74 tests passed**.
+  - `npm run check`: strict TypeScript clean, 70-item menu valid, **21 test files, 83 tests passed**.
   - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run`: bundles cleanly with real `DB`/`KV`/`AI`/`CALL_SESSION` bindings, no `R2`, `LLM_MODEL="@cf/meta/llama-3.3-70b-instruct-fp8-fast"`, and `LLM_TIMEOUT_MS="4000"`.
 
 ## Remaining External Steps / Blockers (Not Done Here)

@@ -397,4 +397,124 @@ describe("Duplicate add_item guard (turn-scoped and idempotency_key)", () => {
     expect(core.getOrderTools()!.getCart().items.length).toBe(2);
     store.close();
   });
+
+  it("deduplicates repeated search_menu, set_pickup_time, get_cart, and remove_item calls in the same turn and resets on a new turn", async () => {
+    const { menu, checksum } = await loadTestMenu();
+    const snapshotId = "33333333-3333-4333-8333-333333333333";
+    const callId = "44444444-4444-4444-8444-444444444455";
+    const nowIso = "2026-12-09T18:00:00.000Z"; // Wed 1:00 PM EST
+
+    const store = await SqliteCallStore.create();
+    store.seedRestaurant(TEST_RESTAURANT, {
+      id: "22222222-2222-4222-8222-222222222222",
+      restaurantId: TEST_RESTAURANT.id,
+      e164: "+14105550100",
+      provider: "twilio",
+      providerSid: "PN_DEDUP_ALL",
+      mode: "test",
+      publishedE164: null,
+      activeFrom: nowIso,
+      activeTo: null,
+    });
+    store.seedMenuSnapshot(snapshotId, TEST_RESTAURANT.id, 1, checksum, menu.items.length, menu.publishedAt);
+
+    const executor = new OrderToolExecutor({
+      callId,
+      restaurant: TEST_RESTAURANT,
+      menuSnapshotId: snapshotId,
+      menu,
+      engine: new DeterministicOrderEngine(),
+      store,
+      orderSink: new TicketOrderSinkAdapter(store),
+      callbackHash: "hash_dedup_all",
+      nowMs: () => Date.parse(nowIso),
+    });
+
+    // 1. Duplicate search_menu in Turn 1 reuses first result
+    const s1 = await executor.execute(
+      { id: "sm1", name: "search_menu", arguments: { query: "Sandwiches & Wraps" } },
+      { turnId: 1 }
+    );
+    expect(s1.ok).toBe(true);
+    expect(s1.data["deduplicated"]).toBeUndefined();
+
+    const s2 = await executor.execute(
+      { id: "sm2", name: "search_menu", arguments: { query: "  sandwiches & wraps " } },
+      { turnId: 1 }
+    );
+    expect(s2.ok).toBe(true);
+    expect(s2.toolCallId).toBe("sm2");
+    expect(s2.data["deduplicated"]).toBe(true);
+    expect(s2.data["matches"]).toEqual(s1.data["matches"]);
+
+    // 2. Duplicate set_pickup_time in Turn 1 (even with reordered keys) reuses first result
+    const p1 = await executor.execute(
+      {
+        id: "pt1",
+        name: "set_pickup_time",
+        arguments: { mode: "scheduled", local_date: "2026-12-10", local_time: "12:00" },
+      },
+      { turnId: 1 }
+    );
+    expect(p1.ok).toBe(true);
+    expect(p1.data["deduplicated"]).toBeUndefined();
+
+    const p2 = await executor.execute(
+      {
+        id: "pt2",
+        name: "set_pickup_time",
+        arguments: { local_time: "12:00", local_date: "2026-12-10", mode: "scheduled" },
+      },
+      { turnId: 1 }
+    );
+    expect(p2.ok).toBe(true);
+    expect(p2.toolCallId).toBe("pt2");
+    expect(p2.data["deduplicated"]).toBe(true);
+    expect(p2.data["pickupAtUtc"]).toBe(p1.data["pickupAtUtc"]);
+
+    // 3. Duplicate remove_item in same turn does NOT double-remove quantity
+    await executor.execute(
+      { id: "a1", name: "add_item", arguments: { item: "Cane Sugar Cola", qty: 2 } },
+      { turnId: 1 }
+    );
+    const r1 = await executor.execute(
+      { id: "rm1", name: "remove_item", arguments: { match_item: "Cane Sugar Cola", qty_to_remove: 1 } },
+      { turnId: 1 }
+    );
+    expect(r1.ok).toBe(true);
+    expect(executor.getCart().items[0]!.qty).toBe(1);
+
+    const r2 = await executor.execute(
+      { id: "rm2", name: "remove_item", arguments: { match_item: "Cane Sugar Cola", qty_to_remove: 1 } },
+      { turnId: 1 }
+    );
+    expect(r2.ok).toBe(true);
+    expect(r2.data["deduplicated"]).toBe(true);
+    expect(executor.getCart().items.length).toBe(1);
+    expect(executor.getCart().items[0]!.qty).toBe(1);
+
+    // 4. get_cart caches within same turn, then invalidates after cart mutation
+    const g1 = await executor.execute({ id: "gc1", name: "get_cart", arguments: {} }, { turnId: 1 });
+    const g2 = await executor.execute({ id: "gc2", name: "get_cart", arguments: {} }, { turnId: 1 });
+    expect(g2.data["deduplicated"]).toBe(true);
+    expect((g1.data["items"] as unknown[]).length).toBe(1);
+
+    await executor.execute(
+      { id: "a2", name: "add_item", arguments: { item: "Margherita Pizza", size: "small" } },
+      { turnId: 1 }
+    );
+    const g3 = await executor.execute({ id: "gc3", name: "get_cart", arguments: {} }, { turnId: 1 });
+    expect(g3.data["deduplicated"]).toBeUndefined();
+    expect((g3.data["items"] as unknown[]).length).toBe(2);
+
+    // 5. Next caller turn (Turn 2) clears per-turn tool cache so search_menu runs fresh
+    const s3 = await executor.execute(
+      { id: "sm3", name: "search_menu", arguments: { query: "Sandwiches & Wraps" } },
+      { turnId: 2 }
+    );
+    expect(s3.ok).toBe(true);
+    expect(s3.data["deduplicated"]).toBeUndefined();
+
+    store.close();
+  });
 });

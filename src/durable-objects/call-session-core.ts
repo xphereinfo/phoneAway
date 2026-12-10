@@ -4,8 +4,13 @@ import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import type { SttAdapter, SttEvent, SttSession } from "../adapters/stt.js";
 import type { StreamSocketWriter, TelephonyAdapter, TelephonyStreamEvent } from "../adapters/telephony.js";
 import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
-import type { TtsAdapter } from "../adapters/tts.js";
-import { WorkersAiQuotaError } from "../adapters/workers-ai-llm.js";
+import {
+  extractToolCallsFromText,
+  sanitizeSpokenReply,
+  UNPARSEABLE_TOOL_FALLBACK_SPEECH,
+} from "../adapters/tool-call-parser.js";
+import type { TtsAdapter, TtsResult } from "../adapters/tts.js";
+import { LlmTimeoutError, WorkersAiQuotaError } from "../adapters/workers-ai-llm.js";
 import {
   chunkMulawFrames,
   mulawDurationSeconds,
@@ -28,7 +33,7 @@ import {
   logStructured,
   type CallMetricsSummary,
 } from "../telemetry/metrics.js";
-import type { CallOutcome, ConfirmedOrder, Restaurant } from "../types/domain.js";
+import type { CallOutcome, Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
 import { splitIntoSentences } from "../voice/sentence-splitter.js";
 
@@ -48,6 +53,8 @@ export interface CallSessionDeps {
   claimStreamForCall?: () => boolean;
   /** Deadline in ms for an authenticated Twilio `start` message after WebSocket attach (default 5000). */
   startTimeoutMs?: number;
+  /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 2000). */
+  fillerDelayMs?: number;
   /** Optional hook invoked once finalize completes so the DO can clear timers and release activeCore. */
   onFinalized?: () => void;
   orderEngine?: DeterministicOrderEngine;
@@ -77,6 +84,17 @@ const ABUSE_REGEX =
 const MAX_TOOL_ROUNDS_PER_TURN = 4;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
+const DEFAULT_FILLER_DELAY_MS = 2000;
+const LLM_SINGLE_TURN_FALLBACK_SPEECH =
+  "Sorry, I had a quick hiccup there. Could you say that one more time?";
+
+interface TurnLatencyBreakdown {
+  llmRounds: number;
+  llmAttempts: number;
+  llmTotalMs: number;
+  toolTotalMs: number;
+  fillerPlayed: boolean;
+}
 
 /**
  * Pure, testable core for the per-call `CallSession` Durable Object (Phase 1 + Phase 2).
@@ -104,12 +122,15 @@ export class CallSessionCore {
   private readonly recordedInboundMulaw: Uint8Array[] = [];
   private readonly usedTokenNonces: Set<string>;
   private readonly startTimeoutMs: number;
+  private readonly fillerDelayMs: number;
 
   private startedAtMs = 0;
   private lastActivityMs = 0;
   private silencePromptCount = 0;
   private turnSeq = 0;
   private isSpeaking = false;
+  private isGreetingInProgress = false;
+  private activeTurnCount = 0;
   private streamAuthenticated = false;
   private startHandling = false;
   private currentTurnAbort: AbortController | null = null;
@@ -118,8 +139,10 @@ export class CallSessionCore {
   private transferReason: string | null = null;
   private finalized = false;
   private lastMarkName: string | null = null;
+  private cachedFillerAudio: Uint8Array | null = null;
 
   private consecutiveLowConfidence = 0;
+  private consecutiveLlmFailureTurns = 0;
   private abuseWarnings = 0;
   private fluxReconnectAttempts = 0;
   private fluxKeyterms: string[] = [];
@@ -132,6 +155,7 @@ export class CallSessionCore {
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.usedTokenNonces = deps.usedTokenNonces ?? new Set<string>();
     this.startTimeoutMs = Math.max(100, deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
+    this.fillerDelayMs = Math.max(0, deps.fillerDelayMs ?? DEFAULT_FILLER_DELAY_MS);
     // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
     this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
   }
@@ -321,31 +345,40 @@ export class CallSessionCore {
 
   /**
    * Step 5: Load active menu snapshot, initialize deterministic OrderToolExecutor,
-   * open Flux STT session with menu keyterms, and play greeting (D8).
+   * open Flux STT session with menu keyterms, and play greeting (D8) concurrently
+   * so cold-start greeting audio is not blocked behind menu load + Flux WebSocket open.
    */
   private async onStreamStart(): Promise<void> {
     const { restaurant, callId } = this.ctx;
+    this.isGreetingInProgress = true;
+    try {
+      const greetingPromise = this.playGreeting();
+      const menuAndFluxPromise = (async () => {
+        this.activeMenu = await this.deps.menuSource.activeSnapshot(restaurant.id);
+        this.fluxKeyterms = this.activeMenu ? extractFluxKeyterms(this.activeMenu.menu, 50) : [];
 
-    this.activeMenu = await this.deps.menuSource.activeSnapshot(restaurant.id);
-    this.fluxKeyterms = this.activeMenu ? extractFluxKeyterms(this.activeMenu.menu, 50) : [];
+        if (this.activeMenu) {
+          this.orderTools = new OrderToolExecutor({
+            callId,
+            restaurant,
+            menuSnapshotId: this.activeMenu.snapshotId,
+            menu: this.activeMenu.menu,
+            engine: this.deps.orderEngine ?? new DeterministicOrderEngine(),
+            store: this.deps.store,
+            orderSink: this.deps.orderSink ?? new TicketOrderSinkAdapter(this.deps.store),
+            callbackHash: this.ctx.callbackHash ?? null,
+            nowMs: this.nowMs,
+          });
+        }
 
-    if (this.activeMenu) {
-      this.orderTools = new OrderToolExecutor({
-        callId,
-        restaurant,
-        menuSnapshotId: this.activeMenu.snapshotId,
-        menu: this.activeMenu.menu,
-        engine: this.deps.orderEngine ?? new DeterministicOrderEngine(),
-        store: this.deps.store,
-        orderSink: this.deps.orderSink ?? new TicketOrderSinkAdapter(this.deps.store),
-        callbackHash: this.ctx.callbackHash ?? null,
-        nowMs: this.nowMs,
-      });
+        await this.openFluxSession();
+      })();
+
+      await Promise.all([greetingPromise, menuAndFluxPromise]);
+    } finally {
+      this.isGreetingInProgress = false;
+      this.lastActivityMs = this.nowMs();
     }
-
-    await this.openFluxSession();
-    await this.playGreeting();
-    this.lastActivityMs = this.nowMs();
   }
 
   private async openFluxSession(replayBuffer = false): Promise<boolean> {
@@ -481,9 +514,13 @@ export class CallSessionCore {
       const text = event.text.trim();
       if (!text) return;
 
-      this.pendingTurnPromise = this.pendingTurnPromise.then(() =>
-        this.handleCallerTurn(text, event.confidence, event.timestampMs)
-      );
+      this.activeTurnCount++;
+      this.pendingTurnPromise = this.pendingTurnPromise
+        .then(() => this.handleCallerTurn(text, event.confidence, event.timestampMs))
+        .finally(() => {
+          this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+          this.lastActivityMs = this.nowMs();
+        });
       return;
     }
 
@@ -537,12 +574,22 @@ export class CallSessionCore {
   }
 
   /**
-   * Section 10: Silence watchdog. Callers invoke this from a periodic check or tests advance time:
+   * Section 10: Silence watchdog. Never fires while greeting, processing a caller turn
+   * (LLM/tools/TTS), or while assistant audio is playing. Silence clock starts only after
+   * the assistant finishes speaking its reply:
    * - After `silencePromptMs` (default 6 s): "Are you still there?" once
    * - After another `silenceHangupMs` (default 8 s): "I'll let you go. Call back any time." and hang up
    */
   async checkSilenceTimeout(): Promise<"none" | "prompted" | "hung_up"> {
-    if (this.finalized || !this.streamAuthenticated || this.isSpeaking) return "none";
+    if (
+      this.finalized ||
+      !this.streamAuthenticated ||
+      this.isGreetingInProgress ||
+      this.activeTurnCount > 0 ||
+      this.isSpeaking
+    ) {
+      return "none";
+    }
 
     const elapsedMs = this.nowMs() - this.lastActivityMs;
     if (this.silencePromptCount === 0 && elapsedMs >= this.deps.config.silencePromptMs) {
@@ -737,18 +784,59 @@ export class CallSessionCore {
     const executedToolLog: Array<Record<string, unknown>> = [];
     let finalReplyText = "";
     let controlAction: { type: "transfer" | "end_call"; reason: string } | undefined;
+    const fillerState: { played: boolean; pending: Promise<void> | null } = {
+      played: false,
+      pending: null,
+    };
+    const breakdown: TurnLatencyBreakdown = {
+      llmRounds: 0,
+      llmAttempts: 0,
+      llmTotalMs: 0,
+      toolTotalMs: 0,
+      fillerPlayed: false,
+    };
+    let turnResolved = false;
+
+    const triggerFillerOnce = () => {
+      if (fillerState.played || turnResolved || abortController.signal.aborted) return;
+      fillerState.played = true;
+      breakdown.fillerPlayed = true;
+      fillerState.pending = this.playFillerPhrase(abortController.signal);
+    };
+
+    const fillerTimer =
+      this.fillerDelayMs > 0
+        ? setTimeout(() => {
+            triggerFillerOnce();
+          }, this.fillerDelayMs)
+        : null;
+
+    let lastRoundIndex = 0;
 
     try {
       this.orderTools?.beginCallerTurn(callerSeq);
       const messages = this.buildTurnMessages(redactedText, llmStartMs);
       const tools = this.orderTools ? ORDER_TOOL_DEFINITIONS : [];
+      const allowedToolNames = new Set(tools.map((t) => t.name));
 
       for (let round = 0; round < MAX_TOOL_ROUNDS_PER_TURN; round++) {
+        lastRoundIndex = round;
+        // On the final round after tools already executed, omit tools so the model must speak a concise reply.
+        const roundTools =
+          round === MAX_TOOL_ROUNDS_PER_TURN - 1 && executedToolLog.length > 0 ? [] : tools;
+
+        const roundStartMs = this.nowMs();
         const llmRes = await this.callLlmWithRetryAndFallback(
           messages,
-          tools,
-          abortController.signal
+          roundTools,
+          abortController.signal,
+          round,
+          triggerFillerOnce,
+          breakdown
         );
+        breakdown.llmRounds++;
+        breakdown.llmTotalMs += Math.max(0, this.nowMs() - roundStartMs);
+        this.consecutiveLlmFailureTurns = 0;
 
         this.metrics.addLlmUsage(
           llmRes.usage.inputTokens,
@@ -756,22 +844,54 @@ export class CallSessionCore {
           llmRes.usage.estimatedNeurons
         );
 
-        if (llmRes.toolCalls.length === 0 || !this.orderTools) {
-          finalReplyText = llmRes.text;
+        // Belt-and-suspenders: if the model wrote a tool call as JSON text instead of a
+        // structured tool call, parse it into real tool calls and execute them.
+        let effectiveToolCalls = llmRes.toolCalls;
+        let effectiveText = llmRes.text;
+
+        if (effectiveToolCalls.length === 0 && effectiveText.trim().length > 0 && tools.length > 0) {
+          const extracted = extractToolCallsFromText(effectiveText, allowedToolNames);
+          if (extracted.toolCalls.length > 0) {
+            effectiveToolCalls = extracted.toolCalls;
+            effectiveText = extracted.remainingText;
+            logStructured("info", "llm.recovered_text_tool_calls", {
+              restaurantId: this.ctx.restaurant.id,
+              callId: this.ctx.callId,
+              round,
+              tool_names: effectiveToolCalls.map((t) => t.name),
+            });
+          } else if (extracted.hadUnparseableToolJson) {
+            logStructured("warn", "llm.unparseable_tool_json", {
+              restaurantId: this.ctx.restaurant.id,
+              callId: this.ctx.callId,
+              round,
+            });
+            finalReplyText = UNPARSEABLE_TOOL_FALLBACK_SPEECH;
+            break;
+          }
+        }
+
+        if (effectiveToolCalls.length === 0 || !this.orderTools) {
+          finalReplyText = effectiveText;
           break;
         }
 
         // Execute every tool call deterministically through OrderToolExecutor
         messages.push({
           role: "assistant",
-          content: llmRes.text,
-          toolCalls: llmRes.toolCalls,
+          content: effectiveText,
+          toolCalls: effectiveToolCalls,
         });
 
         let mandatorySpeech: string | undefined;
+        let allCallsDeduplicated = true;
 
-        for (const tc of llmRes.toolCalls) {
+        const toolStartMs = this.nowMs();
+        for (const tc of effectiveToolCalls) {
           const result = await this.orderTools.execute(tc, { turnId: callerSeq });
+          if (!result.data["deduplicated"]) {
+            allCallsDeduplicated = false;
+          }
           executedToolLog.push({
             id: tc.id,
             name: tc.name,
@@ -796,6 +916,7 @@ export class CallSessionCore {
             content: JSON.stringify({ ok: result.ok, ...result.data }),
           });
         }
+        breakdown.toolTotalMs += Math.max(0, this.nowMs() - toolStartMs);
 
         // If code produced an authoritative spoken script (read-back or confirmation), speak it verbatim
         if (mandatorySpeech) {
@@ -813,9 +934,26 @@ export class CallSessionCore {
               : CACHED_LINES.transferring;
           break;
         }
+
+        // If the model repeated only already-executed tools in this round, nudge it to speak now.
+        if (allCallsDeduplicated) {
+          messages.push({
+            role: "system",
+            content:
+              "All requested tools already ran in this turn. Reply directly to the caller in 1 to 2 short spoken sentences without calling any tools.",
+          });
+        }
+      }
+
+      if (!finalReplyText.trim() && executedToolLog.length > 0) {
+        finalReplyText = this.buildToolFallbackSpeech(executedToolLog);
       }
     } catch (err) {
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted) {
+        turnResolved = true;
+        if (fillerTimer !== null) clearTimeout(fillerTimer);
+        return;
+      }
 
       if (err instanceof WorkersAiQuotaError) {
         this.outcome = this.ctx.restaurant.transferE164 ? "transfer" : "error";
@@ -827,21 +965,64 @@ export class CallSessionCore {
           ? { type: "transfer", reason: "workers_ai_quota_exhausted" }
           : { type: "end_call", reason: "workers_ai_quota_exhausted" };
       } else {
+        this.consecutiveLlmFailureTurns++;
+        const errName = err instanceof Error ? err.name : typeof err;
+        const errMsg = err instanceof Error ? err.message : String(err);
         logStructured("error", "llm.all_retries_failed", {
           restaurantId: this.ctx.restaurant.id,
           callId: this.ctx.callId,
-          error: err instanceof Error ? err.message : String(err),
+          model: this.deps.config.llmModel,
+          round: lastRoundIndex,
+          timeout_ms: this.deps.config.llmTimeoutMs,
+          is_timeout: err instanceof LlmTimeoutError,
+          error_name: errName,
+          error: errMsg,
+          consecutive_llm_failures: this.consecutiveLlmFailureTurns,
+          tools_executed_this_turn: executedToolLog.length,
         });
-        await this.initiateTransfer(
-          "llm_failure",
-          "Sorry, I'm having trouble on my side right now. Let me transfer you to someone at the restaurant.",
-          callerEotMs
-        );
-        return;
+
+        // If tools already succeeded earlier in this turn before a follow-up LLM round failed,
+        // speak a concise confirmation from the tool result instead of dropping the call.
+        if (executedToolLog.length > 0) {
+          finalReplyText = this.buildToolFallbackSpeech(executedToolLog);
+        } else if (this.consecutiveLlmFailureTurns < 2) {
+          // Do not terminate/transfer on a single failed LLM turn — recover with a short spoken prompt.
+          finalReplyText = LLM_SINGLE_TURN_FALLBACK_SPEECH;
+        } else {
+          turnResolved = true;
+          if (fillerTimer !== null) clearTimeout(fillerTimer);
+          await fillerState.pending?.catch(() => {});
+          await this.initiateTransfer(
+            "llm_failure",
+            "Sorry, I'm having trouble on my side right now. Let me transfer you to someone at the restaurant.",
+            callerEotMs
+          );
+          return;
+        }
+      }
+    } finally {
+      turnResolved = true;
+      if (fillerTimer !== null) {
+        clearTimeout(fillerTimer);
       }
     }
 
-    if (!finalReplyText || abortController.signal.aborted) return;
+    if (abortController.signal.aborted) return;
+
+    // Final hard guard: never allow raw tool-call JSON to be spoken or stored as agent speech
+    const sanitized = sanitizeSpokenReply(finalReplyText);
+    if (sanitized.wasFallback) {
+      logStructured("warn", "llm.blocked_json_speech_at_guard", {
+        restaurantId: this.ctx.restaurant.id,
+        callId: this.ctx.callId,
+      });
+    }
+    finalReplyText = sanitized.text;
+    if (!finalReplyText) return;
+
+    // Wait for any in-flight filler to finish sending before real reply audio so frames never interleave
+    await fillerState.pending?.catch(() => {});
+    if (abortController.signal.aborted) return;
 
     this.history.push({ role: "user", content: redactedText });
     this.history.push({ role: "assistant", content: finalReplyText });
@@ -856,7 +1037,8 @@ export class CallSessionCore {
       callerEotMs,
       llmStartMs,
       abortController.signal,
-      executedToolLog.length > 0 ? executedToolLog : undefined
+      executedToolLog.length > 0 ? executedToolLog : undefined,
+      breakdown
     );
 
     if (controlAction?.type === "transfer") {
@@ -866,14 +1048,38 @@ export class CallSessionCore {
     }
   }
 
+  private buildToolFallbackSpeech(executedToolLog: Array<Record<string, unknown>>): string {
+    const last = executedToolLog[executedToolLog.length - 1];
+    const data = (last?.["data"] ?? {}) as Record<string, unknown>;
+    if (typeof data["message"] === "string" && data["message"].trim()) {
+      return data["message"].trim();
+    }
+    if (last?.["name"] === "set_pickup_time" && typeof data["spokenPickupTime"] === "string") {
+      return `Got it, pickup is set for ${data["spokenPickupTime"]}. What can I get started for you?`;
+    }
+    if (last?.["name"] === "search_menu" && Array.isArray(data["matches"])) {
+      const names = (data["matches"] as Array<Record<string, unknown>>)
+        .slice(0, 3)
+        .map((m) => String(m["name"] ?? ""))
+        .filter(Boolean);
+      if (names.length > 0) {
+        return `We have ${names.join(", ")}. Would you like to hear more or add one to your order?`;
+      }
+    }
+    return "Got it. What else can I help you with?";
+  }
+
   /**
-   * Section 10: Model timeout or error -> play cached filler ("One moment."),
-   * retry once on the same model, then on fallback model if configured; else throw.
+   * Section 10: Model timeout or error -> fire cached filler ("One moment.") without blocking
+   * the retry, retry once on the same model, then on fallback model if configured; else throw.
    */
   private async callLlmWithRetryAndFallback(
     messages: LlmMessage[],
     tools: typeof ORDER_TOOL_DEFINITIONS,
-    signal: AbortSignal
+    signal: AbortSignal,
+    round: number,
+    onTriggerFiller: () => void,
+    breakdown: TurnLatencyBreakdown
   ): Promise<LlmResponse> {
     const modelsToTry = [this.deps.config.llmModel, this.deps.config.llmModel];
     if (this.deps.config.llmFallbackModel) {
@@ -881,15 +1087,15 @@ export class CallSessionCore {
     }
 
     let lastError: unknown;
-    let fillerPlayed = false;
 
     for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
       const model = modelsToTry[attempt]!;
+      breakdown.llmAttempts++;
       try {
         return await this.deps.llm.respond(messages, tools, {
           model,
           temperature: 0.2,
-          maxTokens: 220,
+          maxTokens: 150,
           timeoutMs: this.deps.config.llmTimeoutMs,
           signal,
         });
@@ -901,15 +1107,18 @@ export class CallSessionCore {
         logStructured("warn", "llm.attempt_failed", {
           restaurantId: this.ctx.restaurant.id,
           callId: this.ctx.callId,
+          round,
           attempt: attempt + 1,
           model,
+          timeout_ms: this.deps.config.llmTimeoutMs,
+          is_timeout: err instanceof LlmTimeoutError,
+          error_name: err instanceof Error ? err.name : typeof err,
           error: err instanceof Error ? err.message : String(err),
         });
 
-        // Play cached filler once before retrying so caller never hears awkward dead air
-        if (!fillerPlayed && attempt < modelsToTry.length - 1) {
-          fillerPlayed = true;
-          await this.playFillerPhrase(signal);
+        // Fire filler non-blocking so retry starts immediately instead of waiting on TTS
+        if (attempt < modelsToTry.length - 1) {
+          onTriggerFiller();
         }
       }
     }
@@ -920,18 +1129,51 @@ export class CallSessionCore {
   private async playFillerPhrase(signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     try {
-      const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
-        model: this.deps.config.ttsModel,
-        voice: this.deps.config.ttsVoice,
-        format: "mulaw",
-        rate: 8000,
-        signal,
-      });
-      this.metrics.addTtsChars(ttsRes.characters);
-      this.sendMulawAudio(ttsRes.audio, `filler:${this.turnSeq}:end`);
+      let audio = this.cachedFillerAudio;
+      if (!audio) {
+        const ttsRes = await this.deps.tts.speak(CACHED_LINES.filler, {
+          model: this.deps.config.ttsModel,
+          voice: this.deps.config.ttsVoice,
+          format: "mulaw",
+          rate: 8000,
+          signal,
+        });
+        this.metrics.addTtsChars(ttsRes.characters);
+        audio = ttsRes.audio;
+        if (audio.byteLength > 0) {
+          this.cachedFillerAudio = audio;
+        }
+      }
+      if (signal.aborted || !audio || audio.byteLength === 0) return;
+      this.sendMulawAudio(audio, `filler:${this.turnSeq}:end`);
     } catch {
       // Best-effort filler
     }
+  }
+
+  private formatCompactCartSummary(cart: Cart): string {
+    const parts: string[] = [];
+    if (cart.items.length === 0) {
+      parts.push("items=none");
+    } else {
+      const itemsDesc = cart.items
+        .map((it) => {
+          const size = it.sizeCopy ? ` (${it.sizeCopy})` : "";
+          const mods =
+            it.modifiers.length > 0
+              ? ` [${it.modifiers.map((m) => m.nameCopy).join(", ")}]`
+              : "";
+          const note = it.note ? ` note="${it.note}"` : "";
+          return `${it.qty}x ${it.nameCopy}${size}${mods}${note}`;
+        })
+        .join("; ");
+      parts.push(`items=${itemsDesc}`);
+    }
+    if (cart.customerFirstName) parts.push(`name=${cart.customerFirstName}`);
+    if (cart.pickupAt) {
+      parts.push(`pickup=${cart.isScheduled ? "scheduled" : "asap"}@${cart.pickupAt}`);
+    }
+    return parts.join(" | ");
   }
 
   private buildTurnMessages(redactedText: string, nowMs: number): LlmMessage[] {
@@ -946,13 +1188,13 @@ export class CallSessionCore {
         new Date(nowMs)
       );
       const cartSummary = this.orderTools
-        ? `\nCURRENT CART: ${JSON.stringify(this.orderTools.getCart())}\nUse the provided tools for all cart changes, pickup times, read-backs, and order confirmation. Never compute totals or tax yourself.`
+        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, and never output raw JSON as text.`
         : "";
       messages.push({ role: "system", content: systemPrompt + cartSummary });
     } else {
       messages.push({
         role: "system",
-        content: `You are the phone assistant for ${this.ctx.restaurant.name}. The menu is temporarily unavailable; apologize briefly and offer to transfer to staff.`,
+        content: `You are the phone assistant for ${this.ctx.restaurant.name}. The menu is temporarily unavailable; apologize briefly in one sentence and offer to transfer to staff.`,
       });
     }
 
@@ -960,8 +1202,41 @@ export class CallSessionCore {
     return messages;
   }
 
+  private async synthesizeSentenceWithRetry(
+    sentence: string,
+    signal: AbortSignal
+  ): Promise<{ result: TtsResult | null; interrupted: boolean }> {
+    for (let ttsAttempt = 0; ttsAttempt < 2; ttsAttempt++) {
+      if (signal.aborted) {
+        return { result: null, interrupted: true };
+      }
+      try {
+        const synthesized = await this.deps.tts.speak(sentence, {
+          model: this.deps.config.ttsModel,
+          voice: this.deps.config.ttsVoice,
+          format: "mulaw",
+          rate: 8000,
+          signal,
+        });
+        return { result: synthesized, interrupted: false };
+      } catch (err) {
+        if (signal.aborted) {
+          return { result: null, interrupted: true };
+        }
+        logStructured("warn", "tts.attempt_failed", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          attempt: ttsAttempt + 1,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return { result: null, interrupted: false };
+  }
+
   /**
-   * Splits reply at sentence boundaries and streams each sentence via Aura-2 8 kHz mu-law.
+   * Splits reply at sentence boundaries and pipelines TTS synthesis across sentences
+   * so sentence N+1 synthesizes while sentence N streams to Twilio.
    * Section 10 TTS failure: retries once per sentence; if still failing, sets transfer outcome.
    */
   private async speakAgentReply(
@@ -969,7 +1244,8 @@ export class CallSessionCore {
     callerEotMs: number,
     llmStartMs: number,
     signal: AbortSignal,
-    toolCalls?: Array<Record<string, unknown>>
+    toolCalls?: Array<Record<string, unknown>>,
+    breakdown?: TurnLatencyBreakdown
   ): Promise<void> {
     const sentences = splitIntoSentences(replyText);
     if (sentences.length === 0) return;
@@ -977,7 +1253,14 @@ export class CallSessionCore {
     const agentSeq = this.turnSeq++;
     const turnStartedMs = Math.max(0, this.nowMs() - this.startedAtMs);
     let firstAudioSentMs: number | null = null;
+    let firstTtsMs: number | null = null;
     let interrupted = false;
+
+    // Kick off TTS synthesis concurrently across short sentences to avoid sequential inter-sentence gaps
+    const ttsStartMs = this.nowMs();
+    const synthesisPromises = sentences.map((sentence) =>
+      this.synthesizeSentenceWithRetry(sentence, signal)
+    );
 
     for (let i = 0; i < sentences.length; i++) {
       if (signal.aborted) {
@@ -985,48 +1268,27 @@ export class CallSessionCore {
         break;
       }
 
-      const sentence = sentences[i]!;
       const isLast = i === sentences.length - 1;
       const markName = `turn:${agentSeq}:s${i}${isLast ? ":end" : ""}`;
+      const outcome = await synthesisPromises[i]!;
 
-      let synthesized = null;
-      for (let ttsAttempt = 0; ttsAttempt < 2; ttsAttempt++) {
-        try {
-          synthesized = await this.deps.tts.speak(sentence, {
-            model: this.deps.config.ttsModel,
-            voice: this.deps.config.ttsVoice,
-            format: "mulaw",
-            rate: 8000,
-            signal,
-          });
-          break;
-        } catch (err) {
-          if (signal.aborted) {
-            interrupted = true;
-            break;
-          }
-          logStructured("warn", "tts.attempt_failed", {
-            restaurantId: this.ctx.restaurant.id,
-            callId: this.ctx.callId,
-            attempt: ttsAttempt + 1,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+      if (outcome.interrupted || signal.aborted) {
+        interrupted = true;
+        break;
       }
-
-      if (interrupted) break;
-      if (!synthesized) {
+      if (!outcome.result) {
         this.outcome = "transfer";
         this.transferReason = "tts_failure";
         this.socket?.close(1000, "tts_failure");
         break;
       }
 
-      this.metrics.addTtsChars(synthesized.characters);
+      this.metrics.addTtsChars(outcome.result.characters);
       if (firstAudioSentMs === null) {
         firstAudioSentMs = this.nowMs();
+        firstTtsMs = Math.max(0, firstAudioSentMs - ttsStartMs);
       }
-      this.sendMulawAudio(synthesized.audio, markName);
+      this.sendMulawAudio(outcome.result.audio, markName);
     }
 
     const responseLatencyMs =
@@ -1046,6 +1308,12 @@ export class CallSessionCore {
         callId: this.ctx.callId,
         turn_seq: agentSeq,
         response_latency_ms: responseLatencyMs,
+        llm_rounds: breakdown?.llmRounds ?? 0,
+        llm_attempts: breakdown?.llmAttempts ?? 0,
+        llm_total_ms: breakdown?.llmTotalMs ?? 0,
+        tool_total_ms: breakdown?.toolTotalMs ?? 0,
+        tts_first_audio_ms: firstTtsMs,
+        filler_played: breakdown?.fillerPlayed ?? false,
         interrupted,
       });
     }

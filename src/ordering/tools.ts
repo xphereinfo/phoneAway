@@ -23,6 +23,30 @@ function computeAddItemSignature(item: CartItem): string {
   return `${item.itemRef}|${item.sizeId ?? ""}|${item.qty}|${sortedMods}|${normNote}`;
 }
 
+function canonicalizeArgValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.trim().toLowerCase();
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeArgValue);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeArgValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function computeToolCallCacheKey(name: string, args: Record<string, unknown>): string {
+  return `${name}:${JSON.stringify(canonicalizeArgValue(args))}`;
+}
+
 /**
  * The 11 order-capture tools specified in Section 7, Table 12, Step 7:
  * search_menu, add_item, change_item, remove_item, get_cart, set_name,
@@ -216,6 +240,7 @@ export class OrderToolExecutor {
   private confirmedOrderSequence = 1;
   private currentTurnId: string | number = 0;
   private readonly turnAddedSignatures = new Map<string, string>();
+  private readonly turnToolResults = new Map<string, ToolExecutionResult>();
   private readonly seenAddIdempotencyKeys = new Map<string, string>();
 
   constructor(private readonly deps: OrderToolExecutorDeps) {
@@ -231,13 +256,22 @@ export class OrderToolExecutor {
   }
 
   /**
-   * Advances the active caller turn for same-turn duplicate `add_item` protection.
-   * Callers genuinely asking for the same item again in a later turn are never blocked.
+   * Advances the active caller turn for same-turn duplicate tool-call protection.
+   * Callers genuinely repeating a request in a later turn are never blocked.
    */
   beginCallerTurn(turnId: string | number): void {
     if (this.currentTurnId !== turnId) {
       this.currentTurnId = turnId;
       this.turnAddedSignatures.clear();
+      this.turnToolResults.clear();
+    }
+  }
+
+  private invalidateCartReadCaches(): void {
+    for (const key of this.turnToolResults.keys()) {
+      if (key.startsWith("get_cart:") || key.startsWith("read_back:")) {
+        this.turnToolResults.delete(key);
+      }
     }
   }
 
@@ -288,41 +322,70 @@ export class OrderToolExecutor {
 
     const args = call.arguments ?? {};
 
+    // Per-turn duplicate guard for every tool (add_item has its own canonical-item &
+    // idempotency_key guard; confirm_order has its own DB-backed idempotency guard).
+    const useGeneralTurnCache = call.name !== "add_item" && call.name !== "confirm_order";
+    const cacheKey = useGeneralTurnCache ? computeToolCallCacheKey(call.name, args) : null;
+    if (cacheKey && this.turnToolResults.has(cacheKey)) {
+      const cached = this.turnToolResults.get(cacheKey)!;
+      return {
+        ...cached,
+        toolCallId: call.id,
+        data: {
+          ...cached.data,
+          deduplicated: true,
+          duplicateReason: "duplicate_tool_in_turn",
+        },
+      };
+    }
+
+    let result: ToolExecutionResult;
     switch (call.name) {
       case "search_menu":
-        return this.handleSearchMenu(call.id, String(args["query"] ?? ""));
+        result = this.handleSearchMenu(call.id, String(args["query"] ?? ""));
+        break;
       case "add_item":
-        return this.handleAddItem(call.id, args);
+        result = this.handleAddItem(call.id, args);
+        break;
       case "change_item":
-        return this.handleChangeItem(call.id, args);
+        result = this.handleChangeItem(call.id, args);
+        break;
       case "remove_item":
-        return this.handleRemoveItem(call.id, args);
+        result = this.handleRemoveItem(call.id, args);
+        break;
       case "get_cart":
-        return this.handleGetCart(call.id);
+        result = this.handleGetCart(call.id);
+        break;
       case "set_name":
-        return this.handleSetName(call.id, String(args["first_name"] ?? ""));
+        result = this.handleSetName(call.id, String(args["first_name"] ?? ""));
+        break;
       case "set_pickup_time":
-        return this.handleSetPickupTime(call.id, args);
+        result = this.handleSetPickupTime(call.id, args);
+        break;
       case "read_back":
-        return this.handleReadBack(call.id);
+        result = this.handleReadBack(call.id);
+        break;
       case "confirm_order":
-        return this.handleConfirmOrder(call.id, Boolean(args["caller_confirmed"]));
+        result = await this.handleConfirmOrder(call.id, Boolean(args["caller_confirmed"]));
+        break;
       case "transfer":
-        return {
+        result = {
           toolCallId: call.id,
           name: "transfer",
           ok: true,
           data: { transferring: true, reason: String(args["reason"] ?? "requested") },
           controlAction: { type: "transfer", reason: String(args["reason"] ?? "requested") },
         };
+        break;
       case "end_call":
-        return {
+        result = {
           toolCallId: call.id,
           name: "end_call",
           ok: true,
           data: { ending: true, reason: String(args["reason"] ?? "completed") },
           controlAction: { type: "end_call", reason: String(args["reason"] ?? "completed") },
         };
+        break;
       default:
         return {
           toolCallId: call.id,
@@ -331,6 +394,25 @@ export class OrderToolExecutor {
           data: { error: `Unknown tool "${call.name}".` },
         };
     }
+
+    const mutatedCart =
+      result.ok &&
+      !result.data["deduplicated"] &&
+      (call.name === "add_item" ||
+        call.name === "change_item" ||
+        call.name === "remove_item" ||
+        call.name === "set_name" ||
+        call.name === "set_pickup_time");
+
+    if (mutatedCart) {
+      this.invalidateCartReadCaches();
+    }
+
+    if (cacheKey) {
+      this.turnToolResults.set(cacheKey, result);
+    }
+
+    return result;
   }
 
   private handleSearchMenu(toolCallId: string, query: string): ToolExecutionResult {
