@@ -9,10 +9,19 @@ import {
 import { searchMenu } from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type { CallStore } from "../storage/call-store.js";
-import type { Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
+import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { MenuSnapshotV1 } from "../types/menu.js";
 import { DeterministicOrderEngine } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
+
+function computeAddItemSignature(item: CartItem): string {
+  const sortedMods = [...item.modifiers]
+    .map((m) => `${m.modifierGroupId}:${m.modifierOptionId}`)
+    .sort()
+    .join(",");
+  const normNote = (item.note ?? "").trim().toLowerCase();
+  return `${item.itemRef}|${item.sizeId ?? ""}|${item.qty}|${sortedMods}|${normNote}`;
+}
 
 /**
  * The 11 order-capture tools specified in Section 7, Table 12, Step 7:
@@ -54,6 +63,10 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
           description: "Fill unspecified required modifier groups with menu defaults if caller accepted.",
         },
         note: { type: "string", description: "Short kitchen or allergy note if allowed by menu." },
+        idempotency_key: {
+          type: "string",
+          description: "Optional idempotency key to prevent duplicate additions of the same request.",
+        },
       },
       required: ["item"],
     },
@@ -201,6 +214,9 @@ export class OrderToolExecutor {
   private lastReadbackFingerprint: string | null = null;
   private confirmedOrder: ConfirmedOrder | null = null;
   private confirmedOrderSequence = 1;
+  private currentTurnId: string | number = 0;
+  private readonly turnAddedSignatures = new Map<string, string>();
+  private readonly seenAddIdempotencyKeys = new Map<string, string>();
 
   constructor(private readonly deps: OrderToolExecutorDeps) {
     this.nowMs = deps.nowMs ?? (() => Date.now());
@@ -212,6 +228,17 @@ export class OrderToolExecutor {
       pickupAt: null,
       isScheduled: false,
     };
+  }
+
+  /**
+   * Advances the active caller turn for same-turn duplicate `add_item` protection.
+   * Callers genuinely asking for the same item again in a later turn are never blocked.
+   */
+  beginCallerTurn(turnId: string | number): void {
+    if (this.currentTurnId !== turnId) {
+      this.currentTurnId = turnId;
+      this.turnAddedSignatures.clear();
+    }
   }
 
   getCart(): Cart {
@@ -251,7 +278,14 @@ export class OrderToolExecutor {
     return -1;
   }
 
-  async execute(call: LlmToolCall): Promise<ToolExecutionResult> {
+  async execute(
+    call: LlmToolCall,
+    context?: { turnId?: string | number }
+  ): Promise<ToolExecutionResult> {
+    if (context?.turnId !== undefined) {
+      this.beginCallerTurn(context.turnId);
+    }
+
     const args = call.arguments ?? {};
 
     switch (call.name) {
@@ -330,10 +364,62 @@ export class OrderToolExecutor {
     };
   }
 
+  private buildDeduplicatedAddResponse(
+    toolCallId: string,
+    reason: "duplicate_in_turn" | "duplicate_idempotency_key",
+    existingLine?: CartItem
+  ): ToolExecutionResult {
+    const quote = this.deps.engine.quote(
+      this.cart,
+      this.deps.menu,
+      this.deps.restaurant.taxRateBps
+    );
+    return {
+      toolCallId,
+      name: "add_item",
+      ok: true,
+      data: {
+        deduplicated: true,
+        duplicateReason: reason,
+        message: `${existingLine?.nameCopy ?? "That item"} is already in the cart; returning the current cart without adding a duplicate.`,
+        existingLine: existingLine ?? null,
+        cart: {
+          items: this.cart.items,
+          customerFirstName: this.cart.customerFirstName,
+          pickupAt: this.cart.pickupAt,
+          isScheduled: this.cart.isScheduled,
+          spokenPickupTime: this.spokenPickupTime,
+        },
+        items: this.cart.items,
+        quote,
+        spokenSubtotal: formatPriceSpoken(quote.subtotalCents),
+        spokenTax: formatPriceSpoken(quote.taxCents),
+        spokenTotal: formatPriceSpoken(quote.totalCents),
+      },
+    };
+  }
+
   private handleAddItem(
     toolCallId: string,
     args: Record<string, unknown>
   ): ToolExecutionResult {
+    const idempotencyKey =
+      typeof args["idempotency_key"] === "string" && args["idempotency_key"].trim().length > 0
+        ? args["idempotency_key"].trim()
+        : null;
+
+    if (idempotencyKey && this.seenAddIdempotencyKeys.has(idempotencyKey)) {
+      const priorLineId = this.seenAddIdempotencyKeys.get(idempotencyKey);
+      const existingLine = priorLineId
+        ? this.cart.items.find((l) => l.lineId === priorLineId)
+        : undefined;
+      return this.buildDeduplicatedAddResponse(
+        toolCallId,
+        "duplicate_idempotency_key",
+        existingLine
+      );
+    }
+
     const rawMods = Array.isArray(args["modifiers"])
       ? (args["modifiers"] as unknown[]).map((m) =>
           typeof m === "string"
@@ -381,6 +467,21 @@ export class OrderToolExecutor {
       };
     }
 
+    // Same-turn duplicate add_item guard: if an earlier tool call in this caller turn
+    // already added the exact same item/size/modifiers/quantity/note (and it is still in
+    // the cart), return the current cart without adding a duplicate.
+    const signature = computeAddItemSignature(outcome.item);
+    const priorLineId = this.turnAddedSignatures.get(signature);
+    if (priorLineId) {
+      const existingLine = this.cart.items.find((l) => l.lineId === priorLineId);
+      if (existingLine) {
+        if (idempotencyKey) {
+          this.seenAddIdempotencyKeys.set(idempotencyKey, existingLine.lineId);
+        }
+        return this.buildDeduplicatedAddResponse(toolCallId, "duplicate_in_turn", existingLine);
+      }
+    }
+
     // Tentatively push and enforce per-restaurant order size limits (Section 9)
     this.cart.items.push(outcome.item);
     const limitCheck = this.deps.engine.checkOrderLimits(
@@ -403,6 +504,11 @@ export class OrderToolExecutor {
         },
         controlAction: { type: "transfer", reason: "order_limit_exceeded" },
       };
+    }
+
+    this.turnAddedSignatures.set(signature, outcome.item.lineId);
+    if (idempotencyKey) {
+      this.seenAddIdempotencyKeys.set(idempotencyKey, outcome.item.lineId);
     }
 
     this.invalidateReadback();

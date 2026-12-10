@@ -614,6 +614,7 @@ export class CallSessionCore {
     let controlAction: { type: "transfer" | "end_call"; reason: string } | undefined;
 
     try {
+      this.orderTools?.beginCallerTurn(callerSeq);
       const messages = this.buildTurnMessages(redactedText, llmStartMs);
       const tools = this.orderTools ? ORDER_TOOL_DEFINITIONS : [];
 
@@ -645,7 +646,7 @@ export class CallSessionCore {
         let mandatorySpeech: string | undefined;
 
         for (const tc of llmRes.toolCalls) {
-          const result = await this.orderTools.execute(tc);
+          const result = await this.orderTools.execute(tc, { turnId: callerSeq });
           executedToolLog.push({
             id: tc.id,
             name: tc.name,
