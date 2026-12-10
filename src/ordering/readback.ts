@@ -36,7 +36,7 @@ function formatLineForReadback(item: CartItem): string {
   const sizePart = item.sizeCopy ? `${item.sizeCopy} ` : "";
   const modNames = item.modifiers.map((m) => m.nameCopy);
   const modPart = modNames.length > 0 ? ` with ${modNames.join(", ")}` : "";
-  const notePart = item.note ? ` (note: ${item.note})` : "";
+  const notePart = item.note ? `, with note ${item.note}` : "";
 
   const unitWithMods =
     item.unitPriceCents + item.modifiers.reduce((sum, m) => sum + m.priceCents, 0);
@@ -59,17 +59,18 @@ export function buildReadbackScript(
   const itemsText =
     lines.length === 1
       ? lines[0]!
-      : `${lines.slice(0, -1).join("; ")}; and ${lines[lines.length - 1]!}`;
+      : `${lines.slice(0, -1).join(", ")}, and ${lines[lines.length - 1]!}`;
 
   const namePart = cart.customerFirstName ? ` for ${cart.customerFirstName}` : "";
   const pickupPart = spokenPickupTime
     ? cart.isScheduled
       ? `, scheduled for pickup ${spokenPickupTime}`
-      : `, for pickup in ${spokenPickupTime}`
+      : `, ready in ${spokenPickupTime}`
     : "";
 
   const script = [
-    `Let me read that back${namePart}: ${itemsText}.`,
+    `Okay, let me read that back${namePart}.`,
+    `That's ${itemsText}.`,
     `Your subtotal is ${formatPriceSpoken(quote.subtotalCents)}, tax is ${formatPriceSpoken(quote.taxCents)}, for a total of ${formatPriceSpoken(quote.totalCents)}, pay at pickup${pickupPart}.`,
     `Does everything sound right?`,
   ].join(" ");

@@ -50,7 +50,8 @@
     "CONFIG_VERSION": "v0.1-phase2",
     "STT_MODEL": "@cf/deepgram/flux",
     "TTS_MODEL": "@cf/deepgram/aura-2-en",
-    "TTS_VOICE": "asteria",
+    // Warm, conversational Aura-2 speaker ("Caring, Natural, Positive, Friendly") vs legacy advertising "asteria".
+    "TTS_VOICE": "helena",
     // Benchmark winner from staging Week 1 benchmark (PA-004: 5/5 menu Q&A, tool call passed twice).
     "LLM_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     // Raised from 1500 ms after staging benchmark measured ~2.2 s tool-call and menu Q&A replies.

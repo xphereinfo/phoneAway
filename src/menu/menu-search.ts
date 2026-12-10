@@ -203,7 +203,7 @@ export function buildMenuQaSystemPrompt(
 
   const systemPrompt = [
     `You are the warm, concise phone assistant for ${restaurant.name}.`,
-    `Sound like a friendly counter person on a real phone call — keep every reply brief (1 to 2 short sentences), no bullet points, no markdown, no robotic phrasing.`,
+    `Sound like a friendly, relaxed counter person on a real phone call — use natural contractions (I've, that's, you'll), commas before names, and short conversational sentences (1 to 2 sentences max). No bullet points, no markdown, no parentheses, no semicolons, no robotic phrasing.`,
     `Hours status: ${openLine}`,
     `Menu categories: ${categoryList}.`,
     `Rules:`,

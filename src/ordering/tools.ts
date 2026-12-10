@@ -168,7 +168,7 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   {
     name: "confirm_order",
     description:
-      "Idempotently confirm and submit the order after read_back has been delivered and the caller said yes.",
+      "Idempotently confirm and submit the order after read_back has been delivered and the caller said yes. Do not call end_call in the same turn.",
     parameters: {
       type: "object",
       properties: {
@@ -193,7 +193,8 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   },
   {
     name: "end_call",
-    description: "Politely end the call once the caller is finished.",
+    description:
+      "Politely end the call ONLY after the caller says goodbye or confirms they need nothing else. Never call end_call in the same turn as confirm_order.",
     parameters: {
       type: "object",
       properties: {
@@ -290,6 +291,47 @@ export class OrderToolExecutor {
     return this.lastReadbackFingerprint === computeCartFingerprint(this.cart);
   }
 
+  getCheckoutState(nowMs?: number):
+    | "empty"
+    | "needs_name"
+    | "needs_pickup_time"
+    | "needs_readback"
+    | "awaiting_confirmation"
+    | "confirmed" {
+    if (this.confirmedOrder) return "confirmed";
+    if (this.cart.items.length === 0) return "empty";
+    if (this.isAwaitingReadbackConfirmation()) return "awaiting_confirmation";
+    if (!this.cart.customerFirstName) return "needs_name";
+    if (!this.cart.pickupAt) {
+      const hours = checkOpeningHours(
+        this.deps.restaurant.hours,
+        this.deps.restaurant.holidayHours,
+        this.deps.restaurant.timezone,
+        new Date(nowMs ?? this.nowMs())
+      );
+      if (!hours.acceptsImmediatePickup) return "needs_pickup_time";
+    }
+    return "needs_readback";
+  }
+
+  private parseCallerConfirmed(args: Record<string, unknown>): boolean {
+    const raw =
+      args["caller_confirmed"] !== undefined ? args["caller_confirmed"] : args["confirmed"];
+    if (raw === false) return false;
+    if (raw === true) return true;
+    if (typeof raw === "string") {
+      const norm = raw.trim().toLowerCase();
+      if (norm === "false" || norm === "no" || norm === "0") return false;
+      if (norm === "true" || norm === "yes" || norm === "1") return true;
+    }
+    // If the model called confirm_order({}) with omitted argument right after read_back,
+    // treat as confirmed rather than looping on CONFIRMATION_REQUIRED.
+    if (raw === undefined && this.isAwaitingReadbackConfirmation()) {
+      return true;
+    }
+    return false;
+  }
+
   private invalidateReadback(): void {
     this.lastReadbackFingerprint = null;
   }
@@ -366,7 +408,7 @@ export class OrderToolExecutor {
         result = this.handleReadBack(call.id);
         break;
       case "confirm_order":
-        result = await this.handleConfirmOrder(call.id, Boolean(args["caller_confirmed"]));
+        result = await this.handleConfirmOrder(call.id, this.parseCallerConfirmed(args));
         break;
       case "transfer":
         result = {
@@ -1015,19 +1057,20 @@ export class OrderToolExecutor {
       };
     }
 
-    if (this.cart.items.length === 0 || !this.cart.customerFirstName || !this.cart.pickupAt) {
+    if (this.cart.items.length === 0 || !this.cart.customerFirstName) {
       return {
         toolCallId,
         name: "confirm_order",
         ok: false,
         data: {
           code: "INCOMPLETE_ORDER",
-          error: "Items, customer first name, and pickup time are all required before confirming.",
+          error: "Items and customer first name are required before confirming.",
         },
       };
     }
 
-    // Must have read back the exact current cart state (Section 9)
+    // Must have read back the exact current cart state (Section 9). Check before pickupAt
+    // because read_back auto-resolves immediate ASAP pickup when the restaurant is open.
     const currentFp = computeCartFingerprint(this.cart);
     if (this.lastReadbackFingerprint !== currentFp) {
       return {
@@ -1036,7 +1079,19 @@ export class OrderToolExecutor {
         ok: false,
         data: {
           code: "READBACK_REQUIRED",
-          error: "The cart changed since the last read-back. Call read_back and get caller confirmation first.",
+          error: "The cart changed or has not been read back yet. Call read_back and get caller confirmation first.",
+        },
+      };
+    }
+
+    if (!this.cart.pickupAt) {
+      return {
+        toolCallId,
+        name: "confirm_order",
+        ok: false,
+        data: {
+          code: "INCOMPLETE_ORDER",
+          error: "A valid pickup time is required before confirming.",
         },
       };
     }
@@ -1113,7 +1168,7 @@ export class OrderToolExecutor {
     };
 
     const { order: saved, created } = await this.deps.store.saveOrderIdempotent(candidate);
-    if (created) {
+    if (created || saved.status !== "submitted") {
       const submission = await this.deps.orderSink.submit(saved);
       saved.status = "submitted";
       saved.externalRef = submission.externalRef;
@@ -1136,7 +1191,7 @@ export class OrderToolExecutor {
         externalRef: saved.externalRef,
         message: `You're all set, ${saved.customerFirstName}! Order number ${saved.orderNumber} is confirmed, ${pickupPhrase}, and you'll pay at pickup.`,
       },
-      mandatorySpokenText: `You're all set, ${saved.customerFirstName}. Your order number is ${saved.orderNumber}, ${pickupPhrase}, and you'll pay ${formatPriceSpoken(saved.totalCents)} at pickup. Thanks for calling ${this.deps.restaurant.name}!`,
+      mandatorySpokenText: `You're all set, ${saved.customerFirstName}. Your order number is ${saved.orderNumber}, ${pickupPhrase}, and you'll pay ${formatPriceSpoken(saved.totalCents)} at pickup. Is there anything else I can help you with?`,
     };
   }
 

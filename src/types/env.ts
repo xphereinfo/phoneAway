@@ -83,7 +83,7 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
     configVersion: env.CONFIG_VERSION ?? "v0.1-phase2",
     sttModel: env.STT_MODEL ?? "@cf/deepgram/flux",
     ttsModel: env.TTS_MODEL ?? "@cf/deepgram/aura-2-en",
-    ttsVoice: env.TTS_VOICE ?? "asteria",
+    ttsVoice: env.TTS_VOICE ?? "helena",
     llmModel: env.LLM_MODEL ?? "benchmark-pending",
     llmFallbackModel: env.LLM_FALLBACK_MODEL || undefined,
     llmTimeoutMs,

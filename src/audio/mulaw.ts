@@ -108,13 +108,74 @@ export function mulawToFluxPcmBytes(mulaw: Uint8Array, targetRate: 8000 | 16000)
   return pcm16ToLittleEndianBytes(pcm);
 }
 
+const MULAW_SILENCE_BYTE = 0xff;
+
+/**
+ * Strips a RIFF/WAVE header if a TTS provider ever prefixes one before raw audio payload,
+ * preventing click/pop artifacts when streaming raw 8 kHz mu-law to Twilio Media Streams.
+ */
+export function stripWavHeader(audio: Uint8Array): Uint8Array {
+  if (
+    audio.byteLength < 12 ||
+    audio[0] !== 0x52 || // 'R'
+    audio[1] !== 0x49 || // 'I'
+    audio[2] !== 0x46 || // 'F'
+    audio[3] !== 0x46 || // 'F'
+    audio[8] !== 0x57 || // 'W'
+    audio[9] !== 0x41 || // 'A'
+    audio[10] !== 0x56 || // 'V'
+    audio[11] !== 0x45 // 'E'
+  ) {
+    return audio;
+  }
+
+  // Walk RIFF chunks to locate the `data` chunk payload cleanly (handles 44-byte or extended WAV headers).
+  const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
+  let offset = 12;
+  while (offset + 8 <= audio.byteLength) {
+    const isData =
+      audio[offset] === 0x64 && // 'd'
+      audio[offset + 1] === 0x61 && // 'a'
+      audio[offset + 2] === 0x74 && // 't'
+      audio[offset + 3] === 0x61; // 'a'
+    const chunkSize = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (isData) {
+      const dataEnd =
+        chunkSize > 0 && dataStart + chunkSize <= audio.byteLength
+          ? dataStart + chunkSize
+          : audio.byteLength;
+      return audio.subarray(dataStart, dataEnd);
+    }
+    const nextOffset = dataStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  return audio.byteLength > 44 ? audio.subarray(44) : audio;
+}
+
 /**
  * Splits raw 8 kHz mu-law audio into fixed-size frames (default 160 bytes = 20 ms at 8 kHz).
+ * When `padFinalFrame` is true, pads a partial final frame with mu-law silence (0xff)
+ * so Twilio Media Streams always receives exact 20 ms frames without trailing clicks.
  */
-export function chunkMulawFrames(mulaw: Uint8Array, frameSizeBytes = 160): Uint8Array[] {
+export function chunkMulawFrames(
+  mulaw: Uint8Array,
+  frameSizeBytes = 160,
+  padFinalFrame = false
+): Uint8Array[] {
   const frames: Uint8Array[] = [];
   for (let offset = 0; offset < mulaw.length; offset += frameSizeBytes) {
-    frames.push(mulaw.subarray(offset, Math.min(offset + frameSizeBytes, mulaw.length)));
+    const slice = mulaw.subarray(offset, Math.min(offset + frameSizeBytes, mulaw.length));
+    if (padFinalFrame && slice.length < frameSizeBytes) {
+      const padded = new Uint8Array(frameSizeBytes);
+      padded.fill(MULAW_SILENCE_BYTE);
+      padded.set(slice, 0);
+      frames.push(padded);
+    } else {
+      frames.push(slice);
+    }
   }
   return frames;
 }

@@ -114,3 +114,44 @@ export const CACHED_LINES = {
   unknownNumber: "Sorry, this number is not currently configured for a restaurant. Goodbye.",
   transferring: "Let me get someone from the restaurant for you right now.",
 } as const;
+
+/**
+ * Normalizes reply text before sending to Deepgram Aura-2 TTS so it sounds natural
+ * rather than robotic/literal (strips markdown/bullets, expands `$12.99` to spoken prices,
+ * turns `&` into `and`, replaces stiff semicolons/parentheses with natural commas).
+ */
+export function prepareTextForTts(text: string): string {
+  let out = text.trim();
+  if (!out) return "";
+
+  // Strip stray markdown formatting and list bullets if emitted by the LLM
+  out = out
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[*_`#]+/g, "")
+    .replace(/^\s*[-•]\s+/gm, "");
+
+  // Convert any literal dollar amounts ($12.99 or $12) to natural spoken words
+  out = out.replace(/\$(\d+)(?:\.(\d{1,2}))?/g, (_match, dollarsStr: string, centsStr?: string) => {
+    const dollars = Number(dollarsStr);
+    const cents = centsStr ? Number(centsStr.padEnd(2, "0")) : 0;
+    const totalCents = dollars * 100 + cents;
+    if (!Number.isSafeInteger(totalCents) || totalCents < 0 || totalCents > 100_000_00) {
+      return _match;
+    }
+    return formatPriceSpoken(totalCents);
+  });
+
+  // Replace awkward symbols with natural spoken punctuation/words for Aura-2 prosody
+  out = out
+    .replace(/\s*&\s*/g, " and ")
+    .replace(/(\d+)\s*"/g, "$1 inch")
+    .replace(/;\s*/g, ", ")
+    .replace(/\(\s*note:\s*([^)]+)\)/gi, ", with note: $1")
+    .replace(/\s*\(([^)]+)\)/g, ", $1")
+    .replace(/\s*—\s*/g, ", ")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,?!.])/g, "$1")
+    .trim();
+
+  return out;
+}

@@ -1,3 +1,5 @@
+import { stripWavHeader } from "../audio/mulaw.js";
+import { prepareTextForTts } from "../menu/spoken-format.js";
 import type { WorkersAiRunner } from "./flux-stt.js";
 import type { TtsAdapter, TtsResult, TtsSpeakOptions } from "./tts.js";
 
@@ -32,8 +34,8 @@ async function toUint8Array(raw: unknown): Promise<Uint8Array> {
 
 /**
  * Deepgram Aura-2 (and Aura-1) TTS adapter on Cloudflare Workers AI (Section 5.3, 6.1, PA-004).
- * Requests raw 8 kHz mu-law directly (`encoding: "mulaw"`, `container: "none"`) so no
- * re-encoding is required before streaming to Twilio Media Streams.
+ * Requests raw 8 kHz mu-law directly (`encoding: "mulaw"`, `container: "none"`), formats text
+ * for natural Aura-2 prosody, and strips any unexpected RIFF/WAV header before streaming to Twilio.
  */
 export class AuraTtsAdapter implements TtsAdapter {
   readonly name = "workers-ai-aura";
@@ -41,7 +43,7 @@ export class AuraTtsAdapter implements TtsAdapter {
   constructor(private readonly ai: WorkersAiRunner) {}
 
   async speak(text: string, options: TtsSpeakOptions): Promise<TtsResult> {
-    const cleanText = text.trim();
+    const cleanText = prepareTextForTts(text);
     if (!cleanText) {
       return {
         audio: new Uint8Array(0),
@@ -65,7 +67,8 @@ export class AuraTtsAdapter implements TtsAdapter {
       throw new DOMException("TTS synthesis aborted due to barge-in", "AbortError");
     }
 
-    const audio = await toUint8Array(raw);
+    const rawBytes = await toUint8Array(raw);
+    const audio = options.format === "mulaw" ? stripWavHeader(rawBytes) : rawBytes;
     const firstAudioMs = Math.max(0, Date.now() - startedAt);
 
     return {

@@ -35,7 +35,7 @@ import {
 } from "../telemetry/metrics.js";
 import type { CallOutcome, Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
-import { splitIntoSentences } from "../voice/sentence-splitter.js";
+import { groupSentencesForTts } from "../voice/sentence-splitter.js";
 
 export interface CallSessionDeps {
   telephony: TelephonyAdapter;
@@ -55,6 +55,8 @@ export interface CallSessionDeps {
   startTimeoutMs?: number;
   /** Delay in ms before playing a short filler ("One moment.") on slow replies (default 2000). */
   fillerDelayMs?: number;
+  /** Extra safety buffer (ms) beyond audio duration when waiting for Twilio's final `mark` before socket close. */
+  closeMarkGraceMs?: number;
   /** Optional hook invoked once finalize completes so the DO can clear timers and release activeCore. */
   onFinalized?: () => void;
   orderEngine?: DeterministicOrderEngine;
@@ -75,8 +77,25 @@ const HUMAN_TRANSFER_REGEX =
 const SEVERE_ALLERGY_REGEX =
   /\b(anaphylactic|anaphylaxis|epipen|epi-pen|severe\s+\w*\s*allerg|life[- ]threatening|deadly\s+\w*\s*allerg|guarantee\s+(it'?s|it is)\s+(completely\s+)?(nut|peanut|gluten|shellfish|dairy|allergen)[- ]free)\b/i;
 
-const AFFIRMATIVE_FAST_PATH_REGEX =
-  /^(?:(?:yes|yeah|yep|yup)(?:[,\s]+(?:please|sounds good|sounds right|that'?s right|looks good|go ahead|confirm(?:\s+it)?))?|correct|that'?s right|sounds good|sounds right|looks good|go ahead|confirm(?:\s+it)?)[.!?\s]*$/i;
+const NEGATION_OR_CORRECTION_REGEX =
+  /\b(no|nope|nah|not|wait|actually|change|remove|cancel|add|also|instead|wrong|but|except|hold|what|how|when|where|why|make it|switch)\b/i;
+
+const AFFIRMATIVE_CONFIRM_REGEX =
+  /\b(yes|yeah|yep|yup|correct|right|sounds good|sounds right|sounds great|looks good|perfect|all good|go ahead|confirm|place the order|place it|sure|okay|ok|uh-huh|uh huh|mm-hmm|mm hmm|that'?s it)\b/i;
+
+/**
+ * Matches natural short caller confirmations after read-back ("Yes", "Yes, that's right, thank you",
+ * "Perfect, go ahead", "Sounds great", etc.) while rejecting any utterance with corrections,
+ * negations, additions, or questions.
+ */
+export function isAffirmativeReadbackReply(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length > 10) return false;
+  if (NEGATION_OR_CORRECTION_REGEX.test(cleaned)) return false;
+  return AFFIRMATIVE_CONFIRM_REGEX.test(cleaned);
+}
 
 const ABUSE_REGEX =
   /\b(fuck you|f\*\*\* you|go to hell|stupid bot|shut the fuck up|idiot bitch)\b/i;
@@ -85,6 +104,7 @@ const MAX_TOOL_ROUNDS_PER_TURN = 4;
 const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
 const DEFAULT_FILLER_DELAY_MS = 2000;
+const DEFAULT_CLOSE_MARK_GRACE_MS = 250;
 const LLM_SINGLE_TURN_FALLBACK_SPEECH =
   "Sorry, I had a quick hiccup there. Could you say that one more time?";
 
@@ -94,6 +114,19 @@ interface TurnLatencyBreakdown {
   llmTotalMs: number;
   toolTotalMs: number;
   fillerPlayed: boolean;
+}
+
+interface SpokenPlaybackInfo {
+  lastMarkName: string | null;
+  totalAudioBytes: number;
+  interrupted: boolean;
+}
+
+interface PendingCloseDrain {
+  markName: string;
+  cancelOnBargeIn: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (shouldClose: boolean) => void;
 }
 
 /**
@@ -123,6 +156,7 @@ export class CallSessionCore {
   private readonly usedTokenNonces: Set<string>;
   private readonly startTimeoutMs: number;
   private readonly fillerDelayMs: number;
+  private readonly closeMarkGraceMs: number;
 
   private startedAtMs = 0;
   private lastActivityMs = 0;
@@ -140,6 +174,7 @@ export class CallSessionCore {
   private finalized = false;
   private lastMarkName: string | null = null;
   private cachedFillerAudio: Uint8Array | null = null;
+  private pendingCloseDrain: PendingCloseDrain | null = null;
 
   private consecutiveLowConfidence = 0;
   private consecutiveLlmFailureTurns = 0;
@@ -156,6 +191,7 @@ export class CallSessionCore {
     this.usedTokenNonces = deps.usedTokenNonces ?? new Set<string>();
     this.startTimeoutMs = Math.max(100, deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS);
     this.fillerDelayMs = Math.max(0, deps.fillerDelayMs ?? DEFAULT_FILLER_DELAY_MS);
+    this.closeMarkGraceMs = Math.max(0, deps.closeMarkGraceMs ?? DEFAULT_CLOSE_MARK_GRACE_MS);
     // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
     this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
   }
@@ -264,6 +300,9 @@ export class CallSessionCore {
         if (evt.name.endsWith(":end")) {
           this.isSpeaking = false;
           this.lastActivityMs = this.nowMs();
+        }
+        if (this.pendingCloseDrain && this.pendingCloseDrain.markName === evt.name) {
+          this.resolvePendingCloseDrain(true);
         }
         break;
 
@@ -493,6 +532,10 @@ export class CallSessionCore {
       this.lastActivityMs = this.nowMs();
       this.silencePromptCount = 0;
 
+      if (this.pendingCloseDrain?.cancelOnBargeIn) {
+        this.resolvePendingCloseDrain(false);
+      }
+
       if (this.isSpeaking && this.socket && this.streamSid) {
         // Step 9: Barge-in — clear Twilio's buffer, cancel active generation, keep cart
         this.deps.telephony.clearAudio(this.socket, this.streamSid);
@@ -517,6 +560,13 @@ export class CallSessionCore {
       this.activeTurnCount++;
       this.pendingTurnPromise = this.pendingTurnPromise
         .then(() => this.handleCallerTurn(text, event.confidence, event.timestampMs))
+        .catch((err) => {
+          logStructured("error", "turn.unhandled_error", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        })
         .finally(() => {
           this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
           this.lastActivityMs = this.nowMs();
@@ -534,7 +584,15 @@ export class CallSessionCore {
         attempt: this.fluxReconnectAttempts + 1,
       });
 
-      this.pendingTurnPromise = this.pendingTurnPromise.then(() => this.handleFluxDisconnect());
+      this.pendingTurnPromise = this.pendingTurnPromise
+        .then(() => this.handleFluxDisconnect())
+        .catch((err) => {
+          logStructured("error", "stt.disconnect_handler_error", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
     }
   }
 
@@ -605,7 +663,7 @@ export class CallSessionCore {
     }
 
     if (this.silencePromptCount >= 1 && elapsedMs >= this.deps.config.silenceHangupMs) {
-      await this.speakAgentReply(
+      const playback = await this.speakAgentReply(
         CACHED_LINES.silenceGoodbye,
         this.nowMs(),
         this.nowMs(),
@@ -614,7 +672,9 @@ export class CallSessionCore {
       if (!this.orderTools?.getConfirmedOrder()) {
         this.outcome = "abandoned";
       }
-      this.socket?.close(1000, "silence_timeout");
+      await this.closeSocketAfterAudioDrains("silence_timeout", playback, {
+        cancelOnBargeIn: false,
+      });
       await this.finalize("silence_timeout");
       return "hung_up";
     }
@@ -626,6 +686,59 @@ export class CallSessionCore {
     await this.pendingTurnPromise;
   }
 
+  private resolvePendingCloseDrain(shouldClose: boolean): void {
+    const pending = this.pendingCloseDrain;
+    if (!pending) return;
+    this.pendingCloseDrain = null;
+    clearTimeout(pending.timer);
+    pending.resolve(shouldClose);
+  }
+
+  /**
+   * Waits for Twilio Media Streams to finish playing outbound audio (signaled by echoing the
+   * final `:end` `mark`, with an audio-duration + grace fallback timer) before closing the
+   * WebSocket so spoken confirmations, goodbyes, and transfer announcements are never cut off.
+   */
+  private async closeSocketAfterAudioDrains(
+    reason: string,
+    playback: SpokenPlaybackInfo,
+    options: { cancelOnBargeIn?: boolean } = {}
+  ): Promise<boolean> {
+    if (this.finalized || !this.socket) return false;
+    const cancelOnBargeIn = options.cancelOnBargeIn ?? false;
+    if (playback.interrupted && cancelOnBargeIn) return false;
+
+    if (
+      playback.lastMarkName &&
+      playback.totalAudioBytes > 0 &&
+      this.lastMarkName !== playback.lastMarkName
+    ) {
+      const audioDurationMs = Math.ceil(mulawDurationSeconds(playback.totalAudioBytes) * 1000);
+      const waitMs = Math.max(20, audioDurationMs) + this.closeMarkGraceMs;
+
+      const shouldClose = await new Promise<boolean>((resolve) => {
+        // Clear any stale drain waiter before installing the new one
+        this.resolvePendingCloseDrain(false);
+        const timer = setTimeout(() => {
+          this.resolvePendingCloseDrain(true);
+        }, waitMs);
+        this.pendingCloseDrain = {
+          markName: playback.lastMarkName!,
+          cancelOnBargeIn,
+          timer,
+          resolve,
+        };
+      });
+
+      if (!shouldClose || this.finalized) {
+        return false;
+      }
+    }
+
+    this.socket?.close(1000, reason);
+    return true;
+  }
+
   private async initiateTransfer(
     reason: string,
     spokenLine: string,
@@ -633,13 +746,13 @@ export class CallSessionCore {
   ): Promise<void> {
     this.outcome = "transfer";
     this.transferReason = reason;
-    await this.speakAgentReply(
+    const playback = await this.speakAgentReply(
       spokenLine,
       callerEotMs,
       this.nowMs(),
       new AbortController().signal
     );
-    this.socket?.close(1000, "transfer");
+    await this.closeSocketAfterAudioDrains("transfer", playback, { cancelOnBargeIn: false });
   }
 
   /**
@@ -723,13 +836,13 @@ export class CallSessionCore {
         return;
       }
       this.outcome = "abandoned";
-      await this.speakAgentReply(
+      const abusePlayback = await this.speakAgentReply(
         "I'm going to end this call now. Feel free to call back when you're ready to order. Goodbye.",
         callerEotMs,
         now,
         abortController.signal
       );
-      this.socket?.close(1000, "abuse");
+      await this.closeSocketAfterAudioDrains("abuse", abusePlayback, { cancelOnBargeIn: false });
       return;
     }
 
@@ -754,28 +867,41 @@ export class CallSessionCore {
     }
     this.consecutiveLowConfidence = 0;
 
-    // Fast-path in code (Section 8.2): Plain "yes" right after read-back confirms without an LLM round-trip!
+    // Fast-path in code (Section 8.2): Clear affirmative right after read-back confirms without an LLM round-trip!
     if (
       this.orderTools &&
       this.orderTools.isAwaitingReadbackConfirmation() &&
-      AFFIRMATIVE_FAST_PATH_REGEX.test(redactedText)
+      isAffirmativeReadbackReply(redactedText)
     ) {
-      const confirmRes = await this.orderTools.execute({
-        id: "fast-confirm",
-        name: "confirm_order",
-        arguments: { caller_confirmed: true },
-      });
-      if (confirmRes.ok) {
-        this.outcome = "order";
-        const line =
-          confirmRes.mandatorySpokenText ??
-          String(confirmRes.data["message"] ?? "Your order is confirmed.");
-        this.history.push({ role: "user", content: redactedText });
-        this.history.push({ role: "assistant", content: line });
-        await this.speakAgentReply(line, callerEotMs, now, abortController.signal, [
-          { name: "confirm_order", arguments: { caller_confirmed: true }, ok: true },
-        ]);
-        return;
+      try {
+        const confirmRes = await this.orderTools.execute(
+          {
+            id: "fast-confirm",
+            name: "confirm_order",
+            arguments: { caller_confirmed: true },
+          },
+          { turnId: callerSeq }
+        );
+        if (confirmRes.ok) {
+          this.outcome = "order";
+          const line =
+            confirmRes.mandatorySpokenText ??
+            String(confirmRes.data["message"] ?? "Your order is confirmed.");
+          this.history.push({ role: "user", content: redactedText });
+          this.history.push({ role: "assistant", content: line });
+          await this.speakAgentReply(line, callerEotMs, now, abortController.signal, [
+            { name: "confirm_order", arguments: { caller_confirmed: true }, ok: true },
+          ]);
+          return;
+        }
+      } catch (err) {
+        logStructured("error", "tool.execution_error", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          tool: "confirm_order",
+          path: "fast_path",
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
 
@@ -784,6 +910,8 @@ export class CallSessionCore {
     const executedToolLog: Array<Record<string, unknown>> = [];
     let finalReplyText = "";
     let controlAction: { type: "transfer" | "end_call"; reason: string } | undefined;
+    let confirmedInThisTurn = false;
+    let sawReadbackRequired = false;
     const fillerState: { played: boolean; pending: Promise<void> | null } = {
       played: false,
       pending: null,
@@ -888,7 +1016,34 @@ export class CallSessionCore {
 
         const toolStartMs = this.nowMs();
         for (const tc of effectiveToolCalls) {
-          const result = await this.orderTools.execute(tc, { turnId: callerSeq });
+          // Never allow a piggybacked `end_call` in the same turn as a confirmed order
+          if (tc.name === "end_call" && confirmedInThisTurn) {
+            continue;
+          }
+
+          let result: Awaited<ReturnType<OrderToolExecutor["execute"]>>;
+          try {
+            result = await this.orderTools.execute(tc, { turnId: callerSeq });
+          } catch (toolErr) {
+            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            logStructured("error", "tool.execution_error", {
+              restaurantId: this.ctx.restaurant.id,
+              callId: this.ctx.callId,
+              tool: tc.name,
+              round,
+              error: errMsg,
+            });
+            result = {
+              toolCallId: tc.id,
+              name: tc.name,
+              ok: false,
+              data: {
+                code: "TOOL_EXECUTION_ERROR",
+                error: "Sorry, something went wrong saving that change. Please try again.",
+              },
+            };
+          }
+
           if (!result.data["deduplicated"]) {
             allCallsDeduplicated = false;
           }
@@ -902,12 +1057,25 @@ export class CallSessionCore {
 
           if (result.name === "confirm_order" && result.ok) {
             this.outcome = "order";
+            confirmedInThisTurn = true;
+            if (controlAction?.type === "end_call") {
+              controlAction = undefined;
+            }
+          }
+          if (
+            result.name === "confirm_order" &&
+            !result.ok &&
+            result.data["code"] === "READBACK_REQUIRED"
+          ) {
+            sawReadbackRequired = true;
           }
           if (result.mandatorySpokenText) {
             mandatorySpeech = result.mandatorySpokenText;
           }
           if (result.controlAction) {
-            controlAction = result.controlAction;
+            if (!(result.controlAction.type === "end_call" && confirmedInThisTurn)) {
+              controlAction = result.controlAction;
+            }
           }
 
           messages.push({
@@ -915,6 +1083,16 @@ export class CallSessionCore {
             toolCallId: tc.id,
             content: JSON.stringify({ ok: result.ok, ...result.data }),
           });
+
+          // Stop executing further tools in this batch once read_back or confirm_order
+          // produces authoritative speech (prevents [read_back, confirm_order] or [confirm_order, end_call]).
+          if (
+            (result.name === "read_back" || result.name === "confirm_order") &&
+            result.ok &&
+            result.mandatorySpokenText
+          ) {
+            break;
+          }
         }
         breakdown.toolTotalMs += Math.max(0, this.nowMs() - toolStartMs);
 
@@ -942,6 +1120,31 @@ export class CallSessionCore {
             content:
               "All requested tools already ran in this turn. Reply directly to the caller in 1 to 2 short spoken sentences without calling any tools.",
           });
+        }
+      }
+
+      // Deterministic safety net: if the LLM tried confirm_order before read_back and didn't
+      // follow up with read_back, trigger read_back directly so the caller gets exact totals and can confirm.
+      if (
+        sawReadbackRequired &&
+        this.orderTools &&
+        !this.orderTools.getConfirmedOrder() &&
+        !this.orderTools.isAwaitingReadbackConfirmation() &&
+        this.orderTools.getCheckoutState(this.nowMs()) === "needs_readback"
+      ) {
+        const autoRb = await this.orderTools.execute(
+          { id: "auto-readback", name: "read_back", arguments: {} },
+          { turnId: callerSeq }
+        );
+        if (autoRb.ok && autoRb.mandatorySpokenText) {
+          executedToolLog.push({
+            id: "auto-readback",
+            name: "read_back",
+            arguments: {},
+            ok: true,
+            data: autoRb.data,
+          });
+          finalReplyText = autoRb.mandatorySpokenText;
         }
       }
 
@@ -1032,7 +1235,7 @@ export class CallSessionCore {
       this.transferReason = controlAction.reason;
     }
 
-    await this.speakAgentReply(
+    const playback = await this.speakAgentReply(
       finalReplyText,
       callerEotMs,
       llmStartMs,
@@ -1042,9 +1245,9 @@ export class CallSessionCore {
     );
 
     if (controlAction?.type === "transfer") {
-      this.socket?.close(1000, "transfer");
-    } else if (controlAction?.type === "end_call") {
-      this.socket?.close(1000, "end_call");
+      await this.closeSocketAfterAudioDrains("transfer", playback, { cancelOnBargeIn: false });
+    } else if (controlAction?.type === "end_call" && !confirmedInThisTurn) {
+      await this.closeSocketAfterAudioDrains("end_call", playback, { cancelOnBargeIn: true });
     }
   }
 
@@ -1176,6 +1379,26 @@ export class CallSessionCore {
     return parts.join(" | ");
   }
 
+  private formatCheckoutGuidance(nowMs: number): string {
+    if (!this.orderTools) return "";
+    const state = this.orderTools.getCheckoutState(nowMs);
+    const confirmed = this.orderTools.getConfirmedOrder();
+    switch (state) {
+      case "confirmed":
+        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Answer any follow-up briefly. Call end_call ONLY if the caller says goodbye or says they need nothing else.`;
+      case "awaiting_confirmation":
+        return "CHECKOUT STATE: awaiting_confirmation (read_back already delivered). If the caller confirms, call confirm_order(caller_confirmed=true) right away and do NOT call end_call. If they want a change, update the cart first.";
+      case "needs_readback":
+        return "CHECKOUT STATE: ready_for_readback (items, name, and pickup time are ready). When the caller is done adding items, call read_back — never recite totals yourself and never call confirm_order before read_back.";
+      case "needs_name":
+        return "CHECKOUT STATE: needs_name. When the caller is done adding items, ask for their first name and call set_name, then call read_back.";
+      case "needs_pickup_time":
+        return "CHECKOUT STATE: needs_pickup_time (restaurant is closed for immediate pickup). Ask for a scheduled pickup time during opening hours and call set_pickup_time, then call read_back.";
+      default:
+        return "CHECKOUT STATE: empty. Use search_menu and add_item when the caller asks about or orders items.";
+    }
+  }
+
   private buildTurnMessages(redactedText: string, nowMs: number): LlmMessage[] {
     const recentHistory = this.history.slice(-8);
     const messages: LlmMessage[] = [];
@@ -1188,7 +1411,7 @@ export class CallSessionCore {
         new Date(nowMs)
       );
       const cartSummary = this.orderTools
-        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, and never output raw JSON as text.`
+        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}\n${this.formatCheckoutGuidance(nowMs)}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, never claim an order is confirmed without confirm_order succeeding, and never output raw JSON as text.`
         : "";
       messages.push({ role: "system", content: systemPrompt + cartSummary });
     } else {
@@ -1235,9 +1458,10 @@ export class CallSessionCore {
   }
 
   /**
-   * Splits reply at sentence boundaries and pipelines TTS synthesis across sentences
-   * so sentence N+1 synthesizes while sentence N streams to Twilio.
-   * Section 10 TTS failure: retries once per sentence; if still failing, sets transfer outcome.
+   * Groups short conversational replies into a single context-aware Aura-2 synthesis call
+   * (preserving natural cross-sentence prosody and eliminating inter-sentence silence seams),
+   * while pipelining multi-chunk replies (like long read-backs) concurrently.
+   * Section 10 TTS failure: retries once per chunk; if still failing, sets transfer outcome.
    */
   private async speakAgentReply(
     replyText: string,
@@ -1246,29 +1470,33 @@ export class CallSessionCore {
     signal: AbortSignal,
     toolCalls?: Array<Record<string, unknown>>,
     breakdown?: TurnLatencyBreakdown
-  ): Promise<void> {
-    const sentences = splitIntoSentences(replyText);
-    if (sentences.length === 0) return;
+  ): Promise<SpokenPlaybackInfo> {
+    const chunks = groupSentencesForTts(replyText);
+    if (chunks.length === 0) {
+      return { lastMarkName: null, totalAudioBytes: 0, interrupted: false };
+    }
 
     const agentSeq = this.turnSeq++;
     const turnStartedMs = Math.max(0, this.nowMs() - this.startedAtMs);
     let firstAudioSentMs: number | null = null;
     let firstTtsMs: number | null = null;
     let interrupted = false;
+    let lastSentMarkName: string | null = null;
+    let totalAudioBytes = 0;
 
-    // Kick off TTS synthesis concurrently across short sentences to avoid sequential inter-sentence gaps
+    // Kick off TTS synthesis concurrently across chunks so chunk N+1 synthesizes while chunk N streams
     const ttsStartMs = this.nowMs();
-    const synthesisPromises = sentences.map((sentence) =>
-      this.synthesizeSentenceWithRetry(sentence, signal)
+    const synthesisPromises = chunks.map((chunk) =>
+      this.synthesizeSentenceWithRetry(chunk, signal)
     );
 
-    for (let i = 0; i < sentences.length; i++) {
+    for (let i = 0; i < chunks.length; i++) {
       if (signal.aborted) {
         interrupted = true;
         break;
       }
 
-      const isLast = i === sentences.length - 1;
+      const isLast = i === chunks.length - 1;
       const markName = `turn:${agentSeq}:s${i}${isLast ? ":end" : ""}`;
       const outcome = await synthesisPromises[i]!;
 
@@ -1288,6 +1516,8 @@ export class CallSessionCore {
         firstAudioSentMs = this.nowMs();
         firstTtsMs = Math.max(0, firstAudioSentMs - ttsStartMs);
       }
+      totalAudioBytes += outcome.result.audio.byteLength;
+      lastSentMarkName = markName;
       this.sendMulawAudio(outcome.result.audio, markName);
     }
 
@@ -1335,13 +1565,19 @@ export class CallSessionCore {
       toolCalls: toolCalls ?? null,
       createdAt: new Date(this.nowMs()).toISOString(),
     });
+
+    return {
+      lastMarkName: lastSentMarkName,
+      totalAudioBytes,
+      interrupted,
+    };
   }
 
   private sendMulawAudio(audio: Uint8Array, markName: string): void {
     if (!this.socket || !this.streamSid) return;
     this.isSpeaking = true;
 
-    const frames = chunkMulawFrames(audio, 160); // 20 ms per frame at 8 kHz
+    const frames = chunkMulawFrames(audio, 160, true); // exact 20 ms frames padded with mu-law silence
     for (const frame of frames) {
       this.deps.telephony.sendAudio(this.socket, this.streamSid, frame);
     }
@@ -1359,6 +1595,7 @@ export class CallSessionCore {
     }
 
     this.finalized = true;
+    this.resolvePendingCloseDrain(false);
     this.currentTurnAbort?.abort();
     await this.pendingTurnPromise.catch(() => {});
 

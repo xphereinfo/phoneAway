@@ -97,6 +97,7 @@ export class CallSession implements DurableObject {
           return true;
         },
         startTimeoutMs: 5000,
+        closeMarkGraceMs: 1500,
         onFinalized: () => releaseResources(core),
         orderEngine: new DeterministicOrderEngine(),
         orderSink: new TicketOrderSinkAdapter(store),
