@@ -93,10 +93,16 @@ Single source of truth: [`docs/phoneAway_Architecture_v0.1.txt`](./phoneAway_Arc
   - **Fix 6 (varied joke replies):** Added 3 distinct jokes rotated cleanly across both normal and post-confirm `buildSmallTalkReply` paths, and expanded `SMALL_TALK_JOKE_REGEX` for `"tell me another joke"` / `"know any jokes"`.
   - **Fix 7 (CI gitleaks allowlist):** Scoped one allowlist regex (`req-turn2-pizza`) to the synthetic `idempotency_key` fixture in `tests/add-item-dedup.test.ts` (`generic-api-key`) while preserving `[extend] useDefault = true`, all custom rules, and all existing allowlist entries.
   - Covered by `tests/followup-fixes.test.ts` (7 tests).
+- [x] **Keep pending items and ask to finish them first (`src/ordering/tools.ts`, `src/durable-objects/call-session-core.ts`):**
+  - **Never drop a pending item on a different dish:** Applies across ALL required choices (cook temperature, side, size, sauce, dressing); only explicit rejection (`PENDING_REJECTION_REGEX`, e.g. `"never mind the burger"`, `"cancel that"`, `"I don't want the burger"`) or swap wording (`PENDING_SWAP_REGEX`, e.g. `"actually, make it the BBQ burger instead"`) clears `pendingItemSelection`.
+  - **FIFO dish queue & automatic drain:** Different dishes named while an item is pending (e.g. `"I'll have the wings"`, `"I'll have the mozzarella sticks"`) are queued in `OrderToolExecutor.queuedItemRequests`, and the agent responds with short, varied, warm phrasing asking to finish the pending item first. Once the pending item completes (or is explicitly dropped), queued dishes automatically add to the cart or step through their own required choices in FIFO order.
+  - **Single-utterance answer + new dish:** Utterances like `"Medium, and the wings"` or `"Onion rings, and the wings"` apply the pending choice and queue/start the new dish in the same turn (handling both single-tool-call Llama 3.3 and multi-tool-call responses).
+  - **Guard & speech-window isolation:** `isAddItemMentionedOrInContext` accepts queued items via `isItemQueued`, and each queued item records only its own isolated clause/turn `callerText` so earlier burger modifiers, sizes, or notes never leak.
+  - Covered by `tests/pending-item-queue.test.ts` (7 tests). No new migrations required.
 - [x] **Staging seed & deployment guide (`seeds/staging-seed.sql`, `scripts/seed-staging.ts`, [`docs/DEPLOY.md`](./DEPLOY.md)):**
   - Seeds test restaurant `Cedar & Spice Kitchen` and 70-item `menu.v1` v1 snapshot; leaves `transfer_e164` `NULL` and omits any `phone_number` row (no secrets or phone numbers in repo).
 - [x] **Verification passing:**
-  - `npm run check`: strict TypeScript clean, 70-item menu valid, **29 test files, 147 tests passed**.
+  - `npm run check`: strict TypeScript clean, 70-item menu valid, **30 test files, 154 tests passed**.
   - `npx wrangler deploy --dry-run --outdir .wrangler/dry-run`: bundles cleanly with real `DB`/`KV`/`AI`/`CALL_SESSION` bindings, no `R2`, `LLM_MODEL="@cf/meta/llama-3.3-70b-instruct-fp8-fast"`, `LLM_TIMEOUT_MS="4000"`, and `TTS_VOICE="helena"`.
 
 ## Remaining External Steps / Blockers (Not Done Here)

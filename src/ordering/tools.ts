@@ -15,7 +15,7 @@ import { normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type { CallStore } from "../storage/call-store.js";
 import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
-import type { MenuItem, MenuSnapshotV1, ModifierGroup } from "../types/menu.js";
+import type { MenuItem, MenuItemSize, MenuSnapshotV1, ModifierGroup } from "../types/menu.js";
 import {
   DeterministicOrderEngine,
   isKitchenNotePhrase,
@@ -325,6 +325,64 @@ function singularizeSimple(w: string): string {
   return w;
 }
 
+function hasPhraseWordBoundary(haystackNorm: string, needleNorm: string): boolean {
+  if (!haystackNorm || !needleNorm) return false;
+  return ` ${haystackNorm} `.includes(` ${needleNorm} `);
+}
+
+function normalizeSpokenSizeText(s: string): string {
+  return normSpeechForMatch(s)
+    .replace(/\bsix\b/g, "6")
+    .replace(/\btwelve\b/g, "12")
+    .replace(/\bten\b/g, "10")
+    .replace(/\bfourteen\b/g, "14")
+    .replace(/\bsixteen\b/g, "16")
+    .replace(/\bpcs\b|\bpieces\b|\bpc\b/g, "piece");
+}
+
+function matchSizeInSpeech(
+  query: string,
+  sizes: MenuItemSize[]
+): { size: MenuItemSize; matchedText: string } | null {
+  if (!query.trim() || sizes.length === 0) return null;
+  const norm = normalizeSpokenSizeText(query);
+  if (!norm) return null;
+
+  // Check longest/most-specific size labels first
+  const candidates = [...sizes].sort((a, b) => b.name.length - a.name.length);
+  for (const sz of candidates) {
+    const fullNorm = normalizeSpokenSizeText(sz.name);
+    if (hasPhraseWordBoundary(norm, fullNorm)) {
+      return { size: sz, matchedText: fullNorm };
+    }
+    const idNorm = normalizeSpokenSizeText(sz.id);
+    if (idNorm.length >= 3 && hasPhraseWordBoundary(norm, idNorm)) {
+      return { size: sz, matchedText: idNorm };
+    }
+    // Check primary descriptor word (e.g. "small", "medium", "large", "regular", "half", "full", "6 piece", "12 piece")
+    const words = fullNorm.split(" ").filter(Boolean);
+    if (words.length >= 2 && /^\d+$/.test(words[0]!) && words[1] === "piece") {
+      const numPiece = `${words[0]} piece`;
+      if (hasPhraseWordBoundary(norm, numPiece)) {
+        return { size: sz, matchedText: numPiece };
+      }
+      // Bare number like "6" or "12" when utterance is short
+      if (norm === words[0] || norm === `${words[0]} wings`) {
+        return { size: sz, matchedText: words[0]! };
+      }
+    }
+    const firstWord = words[0];
+    if (
+      firstWord &&
+      ["small", "medium", "large", "regular", "half", "full", "cup", "bowl"].includes(firstWord) &&
+      hasPhraseWordBoundary(norm, firstWord)
+    ) {
+      return { size: sz, matchedText: firstWord };
+    }
+  }
+  return null;
+}
+
 /**
  * Fix 2g: Returns true when a modifier query (e.g. "Medium Rare" or "Sea Salt Fries")
  * actually has lexical evidence in the caller's speech (or was already recorded on the pending item),
@@ -456,11 +514,26 @@ export interface PendingItemSelection {
   missingReason: string;
   missingGroupName?: string;
   missingOptions?: string[];
+  sizeSoFar?: string;
   modifiersSoFar: string[];
   qty: number;
   note: string | null;
   /** Caller utterances spoken for this item since it was started (Follow-up 4). */
   itemSpeechWindow?: string[];
+}
+
+export interface QueuedItemRequest {
+  itemId: string;
+  itemName: string;
+  itemQuery: string;
+  sizeQuery?: string;
+  qty: number;
+  modifiers: Array<{ groupId?: string; optionQuery: string }>;
+  note?: string;
+  /** Isolated caller speech from the turn/clause when this item was requested (prevents stray modifiers/notes). */
+  callerText: string;
+  /** Turn ID when queued so same-turn duplicate tool calls don't double-queue. */
+  queuedTurnId?: string | number;
 }
 
 function computeAddItemSignature(item: CartItem): string {
@@ -685,6 +758,7 @@ export class OrderToolExecutor {
   private confirmedOrder: ConfirmedOrder | null = null;
   private confirmedOrderSequence = 1;
   private pendingItemSelection: PendingItemSelection | null = null;
+  private queuedItemRequests: QueuedItemRequest[] = [];
   private pendingChangeSpeechWindow: { lineId: string; utterances: string[] } | null = null;
   private failedNameAttempts = 0;
   private currentTurnId: string | number = 0;
@@ -740,6 +814,244 @@ export class OrderToolExecutor {
     this.pendingItemSelection = null;
   }
 
+  getQueuedItemRequests(): QueuedItemRequest[] {
+    return [...this.queuedItemRequests];
+  }
+
+  isItemQueued(itemId: string): boolean {
+    return this.queuedItemRequests.some((q) => q.itemId === itemId);
+  }
+
+  clearQueuedItemRequests(): void {
+    this.queuedItemRequests = [];
+  }
+
+  enqueueItemRequest(req: QueuedItemRequest): { queued: boolean; deduplicated: boolean } {
+    const existingSameTurn = this.queuedItemRequests.find(
+      (q) =>
+        q.itemId === req.itemId &&
+        q.queuedTurnId !== undefined &&
+        q.queuedTurnId === req.queuedTurnId
+    );
+    if (existingSameTurn) {
+      return { queued: true, deduplicated: true };
+    }
+    this.queuedItemRequests.push({
+      ...req,
+      modifiers: req.modifiers.map((m) => ({ ...m })),
+      queuedTurnId: req.queuedTurnId ?? this.currentTurnId,
+    });
+    return { queued: true, deduplicated: false };
+  }
+
+  /**
+   * Matches a required size for the active pending item (e.g. "6 piece", "12 piece", "small", "large").
+   */
+  matchPendingMissingSize(query: string): {
+    pending: PendingItemSelection;
+    size: MenuItemSize;
+    matchedText: string;
+  } | null {
+    const pending = this.pendingItemSelection;
+    if (!pending || !query.trim() || pending.sizeSoFar) return null;
+    const pendingItem = this.deps.menu.items.find((i) => i.id === pending.itemId);
+    if (!pendingItem?.sizes || pendingItem.sizes.length === 0) return null;
+    const m = matchSizeInSpeech(query, pendingItem.sizes);
+    if (!m) return null;
+    return { pending, size: m.size, matchedText: m.matchedText };
+  }
+
+  /**
+   * Matches ALL required choices (size and/or required modifier groups such as Cook Temperature,
+   * Choice of Side, Wing Sauce, Salad Dressing) that appear in a single caller utterance
+   * (e.g. "medium, and the wings" or "12 piece buffalo, and mozzarella sticks").
+   */
+  matchPendingMissingChoices(query: string): {
+    pending: PendingItemSelection;
+    size?: MenuItemSize;
+    modifiers: Array<{ group: ModifierGroup; option: ModifierGroup["options"][number] }>;
+    matchedTexts: string[];
+  } | null {
+    const pending = this.pendingItemSelection;
+    if (!pending || !query.trim()) return null;
+    const pendingItem = this.deps.menu.items.find((i) => i.id === pending.itemId);
+    if (!pendingItem) return null;
+
+    const matchedTexts: string[] = [];
+    let matchedSize: MenuItemSize | undefined;
+    if (!pending.sizeSoFar && pendingItem.sizes && pendingItem.sizes.length > 0) {
+      const sz = matchSizeInSpeech(query, pendingItem.sizes);
+      if (sz) {
+        matchedSize = sz.size;
+        matchedTexts.push(sz.matchedText);
+      }
+    }
+
+    const groupsById = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
+    const candidateGroups: ModifierGroup[] = [];
+    for (const gid of pendingItem.modifierGroupIds) {
+      const grp = groupsById.get(gid);
+      if (!grp || grp.min <= 0) continue;
+      if (pending.missingGroupName && grp.name === pending.missingGroupName) {
+        candidateGroups.unshift(grp);
+      } else {
+        candidateGroups.push(grp);
+      }
+    }
+
+    const positiveOnly = normSpeechForMatch(
+      query.replace(
+        /\b(?:no|without|hold(?:\s+the)?|skip(?:\s+the)?|don'?t\s+want(?:\s+the)?)\s+[a-z][a-z\s]{1,22}/gi,
+        " "
+      )
+    );
+    const positiveSing = positiveOnly
+      .split(" ")
+      .filter(Boolean)
+      .map(singularizeSimple)
+      .join(" ");
+
+    const matchedModifiers: Array<{
+      group: ModifierGroup;
+      option: ModifierGroup["options"][number];
+    }> = [];
+
+    for (const grp of candidateGroups) {
+      // Skip groups already satisfied in modifiersSoFar
+      const alreadyHasGroup = pending.modifiersSoFar.some((m) => Boolean(resolveOptionInGroup(grp, m)));
+      if (alreadyHasGroup) continue;
+
+      const direct = resolveOptionInGroup(grp, query);
+      if (direct && direct.available && !direct.is86) {
+        matchedModifiers.push({ group: grp, option: direct });
+        matchedTexts.push(normSpeechForMatch(direct.name));
+        continue;
+      }
+
+      if (!positiveOnly) continue;
+      const availableOpts = grp.options
+        .filter((o) => o.available && !o.is86)
+        .sort((a, b) => b.name.length - a.name.length);
+      let foundInGroup: { option: ModifierGroup["options"][number]; phrase: string } | null = null;
+      for (const opt of availableOpts) {
+        const phrases = [opt.name, ...(opt.spokenNicknames ?? [])];
+        for (const phrase of phrases) {
+          const pNorm = normSpeechForMatch(phrase);
+          const pSing = pNorm
+            .split(" ")
+            .filter(Boolean)
+            .map(singularizeSimple)
+            .join(" ");
+          if (
+            pSing.length >= 4 &&
+            (hasPhraseWordBoundary(positiveOnly, pNorm) ||
+              hasPhraseWordBoundary(positiveSing, pSing))
+          ) {
+            foundInGroup = { option: opt, phrase: pNorm };
+            break;
+          }
+        }
+        if (foundInGroup) break;
+        const optWords = normSpeechForMatch(opt.name)
+          .split(" ")
+          .filter(Boolean)
+          .map(singularizeSimple);
+        if (optWords.length >= 2) {
+          const tailTwo = optWords.slice(-2).join(" ");
+          if (tailTwo.length >= 6 && hasPhraseWordBoundary(positiveSing, tailTwo)) {
+            foundInGroup = { option: opt, phrase: tailTwo };
+            break;
+          }
+        }
+      }
+      if (foundInGroup) {
+        matchedModifiers.push({ group: grp, option: foundInGroup.option });
+        matchedTexts.push(foundInGroup.phrase);
+      }
+    }
+
+    if (!matchedSize && matchedModifiers.length === 0) return null;
+    return {
+      pending,
+      size: matchedSize,
+      modifiers: matchedModifiers,
+      matchedTexts,
+    };
+  }
+
+  /**
+   * Applies matched choice(s) directly to the currently pending item (used when the caller answers
+   * a pending choice and names another dish in the same sentence, e.g. "medium, and the wings").
+   */
+  applyChoicesToPending(
+    choices: {
+      size?: string;
+      modifiers: Array<{ groupId?: string; optionQuery: string }>;
+    },
+    callerText: string,
+    toolCallId: string
+  ): ToolExecutionResult | null {
+    const pending = this.pendingItemSelection;
+    if (!pending) return null;
+    return this.handleAddItem(
+      toolCallId,
+      {
+        item: pending.itemId,
+        size: choices.size ?? pending.sizeSoFar,
+        qty: pending.qty,
+        modifiers: [
+          ...pending.modifiersSoFar.map((optionQuery) => ({ optionQuery })),
+          ...choices.modifiers,
+        ],
+        note: pending.note ?? undefined,
+      },
+      { callerText }
+    );
+  }
+
+  /**
+   * Automatically processes queued item requests in FIFO order once no pending item is blocking.
+   * Adds complete queued items straight to the cart and pauses on the first queued item that has
+   * its own required choice(s) (which becomes the new `pendingItemSelection`).
+   */
+  drainQueuedItems(toolCallIdPrefix: string): {
+    addedItems: CartItem[];
+    nextPending: PendingItemSelection | null;
+    failedMessages: string[];
+  } {
+    const addedItems: CartItem[] = [];
+    const failedMessages: string[] = [];
+    let idx = 0;
+    while (!this.pendingItemSelection && this.queuedItemRequests.length > 0) {
+      const next = this.queuedItemRequests.shift()!;
+      idx++;
+      const res = this.handleAddItem(
+        `${toolCallIdPrefix}-q-${idx}`,
+        {
+          item: next.itemId,
+          size: next.sizeQuery,
+          qty: next.qty,
+          modifiers: next.modifiers,
+          note: next.note,
+        },
+        { callerText: next.callerText }
+      );
+      if (res.ok && res.data["addedLine"]) {
+        addedItems.push(res.data["addedLine"] as CartItem);
+      } else if (this.pendingItemSelection) {
+        break;
+      } else if (!res.ok) {
+        const msg = typeof res.data["message"] === "string" ? res.data["message"] : "";
+        if (msg) failedMessages.push(msg);
+      }
+    }
+    return {
+      addedItems,
+      nextPending: this.pendingItemSelection,
+      failedMessages,
+    };
+  }
+
   /**
    * Fix 2l & Follow-up 2: Returns the matching option from the pending item's missing modifier
    * group if `query` refers to one of those pending choices (standalone like "Crispy Onion Rings"
@@ -778,7 +1090,7 @@ export class OrderToolExecutor {
 
     // Longer multi-clause utterance fallback (e.g. "I'll get onion rings and a lemonade"):
     // strip negated clauses like "no onions" / "don't want sea salt fries" first, then check
-    // longest option names / nicknames first.
+    // longest option names / nicknames first using word boundaries.
     const positiveOnly = normSpeechForMatch(
       query.replace(
         /\b(?:no|without|hold(?:\s+the)?|skip(?:\s+the)?|don'?t\s+want(?:\s+the)?)\s+[a-z][a-z\s]{1,22}/gi,
@@ -805,7 +1117,11 @@ export class OrderToolExecutor {
             .filter(Boolean)
             .map(singularizeSimple)
             .join(" ");
-          if (pSing.length >= 4 && (positiveOnly.includes(pNorm) || positiveSing.includes(pSing))) {
+          if (
+            pSing.length >= 4 &&
+            (hasPhraseWordBoundary(positiveOnly, pNorm) ||
+              hasPhraseWordBoundary(positiveSing, pSing))
+          ) {
             return { pending, group: grp, option: opt };
           }
         }
@@ -816,7 +1132,7 @@ export class OrderToolExecutor {
           .map(singularizeSimple);
         if (optWords.length >= 2) {
           const tailTwo = optWords.slice(-2).join(" ");
-          if (tailTwo.length >= 6 && positiveSing.includes(tailTwo)) {
+          if (tailTwo.length >= 6 && hasPhraseWordBoundary(positiveSing, tailTwo)) {
             return { pending, group: grp, option: opt };
           }
         }
@@ -1179,7 +1495,7 @@ export class OrderToolExecutor {
       : [];
 
     let itemQuery = cleanOptionalString(args["item"]) ?? "";
-    const sizeQuery = cleanOptionalString(args["size"]);
+    let sizeQuery = cleanOptionalString(args["size"]);
     let qty = typeof args["qty"] === "number" ? args["qty"] : 1;
     let note = cleanOptionalString(args["note"]);
 
@@ -1197,6 +1513,7 @@ export class OrderToolExecutor {
         if (pendingMatch) {
           appliedToPending = true;
           itemQuery = pendingMatch.pending.itemId;
+          sizeQuery = sizeQuery ?? pendingMatch.pending.sizeSoFar;
           qty = pendingMatch.pending.qty;
           note = mergeKitchenNotes(pendingMatch.pending.note, note ? [note] : []) ?? undefined;
           rawMods = [
@@ -1208,16 +1525,25 @@ export class OrderToolExecutor {
       }
     }
 
-    // Fix 2g & Follow-up 4: Never let the model hallucinate a cook temperature, side, or kitchen
+    const resolvedForFilter = resolveMenuItem(this.deps.menu, itemQuery);
+    const targetMenuItem: MenuItem | undefined =
+      resolvedForFilter.kind === "matched" ? resolvedForFilter.item : undefined;
+    const isContinuingPending = Boolean(
+      this.pendingItemSelection && targetMenuItem?.id === this.pendingItemSelection.itemId
+    );
+    const isDifferentDishWhilePending = Boolean(
+      this.pendingItemSelection &&
+        targetMenuItem &&
+        targetMenuItem.id !== this.pendingItemSelection.itemId &&
+        targetMenuItem.available &&
+        !targetMenuItem.is86 &&
+        !appliedToPending
+    );
+
+    // Fix 2g & Follow-up 4: Never let the model hallucinate a cook temperature, side, size, or kitchen
     // note that the caller never said, and narrow the speech window strictly to the current item's
     // turns (since it was started), NOT the last 6 caller utterances from earlier items.
     if (context?.callerText !== undefined && !appliedToPending) {
-      const resolvedForFilter = resolveMenuItem(this.deps.menu, itemQuery);
-      const targetMenuItem: MenuItem | undefined =
-        resolvedForFilter.kind === "matched" ? resolvedForFilter.item : undefined;
-      const isContinuingPending = Boolean(
-        this.pendingItemSelection && targetMenuItem?.id === this.pendingItemSelection.itemId
-      );
       const speechPool = isContinuingPending
         ? [...(this.pendingItemSelection?.itemSpeechWindow ?? []), context.callerText]
             .filter(Boolean)
@@ -1238,7 +1564,20 @@ export class OrderToolExecutor {
       const pendingNoteLower = isContinuingPending
         ? (this.pendingItemSelection!.note ?? "").trim().toLowerCase()
         : "";
+      const pendingSizeLower = isContinuingPending
+        ? (this.pendingItemSelection!.sizeSoFar ?? "").trim().toLowerCase()
+        : "";
 
+      if (
+        isDifferentDishWhilePending &&
+        sizeQuery &&
+        sizeQuery.trim().toLowerCase() !== pendingSizeLower &&
+        targetMenuItem?.sizes &&
+        targetMenuItem.sizes.length > 0 &&
+        !matchSizeInSpeech(speechPool, targetMenuItem.sizes)
+      ) {
+        sizeQuery = undefined;
+      }
       if (rawMods.length > 0 && allowedGroups.length > 0) {
         rawMods = rawMods.filter(
           (m) =>
@@ -1250,8 +1589,9 @@ export class OrderToolExecutor {
         note = undefined;
       }
 
-      // Preserve previously recorded modifiers & note when continuing the same pending item
+      // Preserve previously recorded size, modifiers & note when continuing the same pending item
       if (isContinuingPending && this.pendingItemSelection) {
+        sizeQuery = sizeQuery ?? this.pendingItemSelection.sizeSoFar;
         const currentLower = new Set(rawMods.map((m) => m.optionQuery.trim().toLowerCase()));
         for (const prevMod of this.pendingItemSelection.modifiersSoFar) {
           if (!currentLower.has(prevMod.trim().toLowerCase())) {
@@ -1259,6 +1599,72 @@ export class OrderToolExecutor {
           }
         }
         note = mergeKitchenNotes(this.pendingItemSelection.note, note ? [note] : []) ?? undefined;
+      }
+    } else if (isContinuingPending && this.pendingItemSelection) {
+      sizeQuery = sizeQuery ?? this.pendingItemSelection.sizeSoFar;
+    }
+
+    // Pending-item queue: when another item is currently waiting on a required choice (cook temp,
+    // side, size, sauce, etc.), NEVER drop or overwrite the pending item. Queue the new dish to be
+    // added automatically as soon as the pending item is finished (preserving immediate add only for
+    // complete explicitly-additive drinks like "Also add a large lemonade").
+    if (isDifferentDishWhilePending && this.pendingItemSelection && targetMenuItem) {
+      const targetCatName =
+        this.deps.menu.categories.find((c) => c.id === targetMenuItem.categoryId)?.name.toLowerCase() ??
+        "";
+      const isDrinkItem =
+        targetMenuItem.categoryId.toLowerCase().includes("drink") ||
+        targetMenuItem.categoryId.toLowerCase().includes("beverage") ||
+        targetCatName.includes("drink") ||
+        targetCatName.includes("beverage");
+      const isCompleteAdditiveDrink =
+        isDrinkItem &&
+        Boolean(context?.callerText && /\b(also|add|plus)\b/i.test(context.callerText)) &&
+        this.deps.engine.buildValidatedCartItem(
+          {
+            itemQuery,
+            sizeQuery,
+            qty,
+            confirmedLargeQty: args["confirmed_large_qty"] === true,
+            modifiers: rawMods,
+            useDefaultsForRequired: false,
+            note,
+          },
+          this.deps.menu
+        ).ok;
+
+      if (!isCompleteAdditiveDrink) {
+        const enqueueRes = this.enqueueItemRequest({
+          itemId: targetMenuItem.id,
+          itemName: targetMenuItem.name,
+          itemQuery: targetMenuItem.id,
+          sizeQuery,
+          qty,
+          modifiers: rawMods,
+          note,
+          callerText: context?.callerText ?? targetMenuItem.name,
+          queuedTurnId: this.currentTurnId,
+        });
+        const pending = this.pendingItemSelection;
+        const lcPendingReason =
+          pending.missingReason.length > 0
+            ? pending.missingReason[0]!.toLowerCase() + pending.missingReason.slice(1)
+            : pending.missingReason;
+        return {
+          toolCallId,
+          name: "add_item",
+          ok: true,
+          data: {
+            queued: true,
+            deduplicated: enqueueRes.deduplicated,
+            queuedItemId: targetMenuItem.id,
+            queuedItemName: targetMenuItem.name,
+            pendingItemId: pending.itemId,
+            pendingItemName: pending.itemName,
+            pendingMissingReason: pending.missingReason,
+            message: `Sure, I'll add the ${targetMenuItem.name} too! Quick thing first, ${lcPendingReason}`,
+          },
+        };
       }
     }
 
@@ -1279,7 +1685,8 @@ export class OrderToolExecutor {
     if (!outcome.ok || !outcome.item) {
       if (
         outcome.resolvedItem &&
-        (outcome.code === "MISSING_REQUIRED_MODIFIER" || outcome.code === "SIZE_REQUIRED")
+        (outcome.code === "MISSING_REQUIRED_MODIFIER" || outcome.code === "SIZE_REQUIRED") &&
+        (!this.pendingItemSelection || this.pendingItemSelection.itemId === outcome.resolvedItem.id)
       ) {
         const samePending = this.pendingItemSelection?.itemId === outcome.resolvedItem.id;
         const priorWindow = samePending ? (this.pendingItemSelection?.itemSpeechWindow ?? []) : [];
@@ -1295,6 +1702,7 @@ export class OrderToolExecutor {
           missingOptions:
             outcome.missingGroup?.options.map((o) => o.name) ??
             outcome.availableSizes?.map((s) => s.name),
+          sizeSoFar: sizeQuery ?? (samePending ? this.pendingItemSelection?.sizeSoFar : undefined),
           modifiersSoFar: rawMods.map((m) => m.optionQuery),
           qty,
           note: note ?? null,
@@ -1363,10 +1771,26 @@ export class OrderToolExecutor {
       this.seenAddIdempotencyKeys.set(idempotencyKey, outcome.item.lineId);
     }
 
-    // Follow-up 2: Only clear pendingItemSelection when the pending item itself was completed;
-    // adding a drink or extra item alongside keeps a pending burger awaiting its side intact!
+    // Only clear pendingItemSelection when the pending item itself was completed; once it finishes,
+    // automatically drain any queued dishes in FIFO order.
+    let drainedAddedItems: CartItem[] = [];
+    let nextPendingAfterDrain: PendingItemSelection | null = null;
+    let finalQuote = limitCheck.quote;
     if (this.pendingItemSelection && outcome.item.itemRef === this.pendingItemSelection.itemId) {
       this.pendingItemSelection = null;
+      if (this.queuedItemRequests.length > 0) {
+        const drained = this.drainQueuedItems(toolCallId);
+        drainedAddedItems = drained.addedItems;
+        nextPendingAfterDrain = drained.nextPending;
+        if (drainedAddedItems.length > 0) {
+          finalQuote = this.deps.engine.checkOrderLimits(
+            this.cart,
+            this.deps.menu,
+            this.deps.restaurant.taxRateBps,
+            this.deps.restaurant.maxOrderCents
+          ).quote;
+        }
+      }
     }
     this.invalidateReadback();
     return {
@@ -1376,8 +1800,10 @@ export class OrderToolExecutor {
       data: {
         message: outcome.message,
         addedLine: outcome.item,
-        quote: limitCheck.quote,
-        spokenSubtotal: formatPriceSpoken(limitCheck.quote.subtotalCents),
+        drainedAddedItems: drainedAddedItems.length > 0 ? drainedAddedItems : undefined,
+        nextPending: nextPendingAfterDrain ?? undefined,
+        quote: finalQuote,
+        spokenSubtotal: formatPriceSpoken(finalQuote.subtotalCents),
       },
     };
   }

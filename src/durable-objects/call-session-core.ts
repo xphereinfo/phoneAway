@@ -25,7 +25,7 @@ import {
   searchMenu,
 } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
-import { DeterministicOrderEngine, resolveMenuItem } from "../ordering/order-engine.js";
+import { DeterministicOrderEngine, resolveMenuItem, resolveOptionInGroup } from "../ordering/order-engine.js";
 import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor } from "../ordering/tools.js";
 import {
   computeRetentionUntil,
@@ -39,9 +39,9 @@ import {
   logStructured,
   type CallMetricsSummary,
 } from "../telemetry/metrics.js";
-import type { CallOutcome, Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
+import type { CallOutcome, Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
-import type { MenuSnapshotV1 } from "../types/menu.js";
+import type { MenuItem, MenuSnapshotV1 } from "../types/menu.js";
 import {
   groupSentencesForTts,
   splitFirstSentenceAndRest,
@@ -158,7 +158,10 @@ const YES_NO_QUESTION_REGEX =
   /\b(does\s+that|do\s+you|would\s+you|did\s+you|is\s+that|are\s+you|can\s+i|should\s+i|want\s+(me\s+to|to|one|any|some)|anything\s+else|sound\s+(right|good)|all\s+set|still\s+there|go\s+ahead|confirm|ready\s+to)\b/i;
 
 const PENDING_REJECTION_REGEX =
-  /\b(i\s+don'?t\s+want\s+(this|that|it|the)|don'?t\s+want\s+(this|that|it)|not\s+(this|that|a|the)\s+[a-z]|no,?\s+i\s+want|actually,?\s+i\s+want|never\s*mind|cancel\s+that|forget\s+that|something\s+else|instead)\b/i;
+  /\b(i\s+don'?t\s+want\s+(this|that|it|the)|don'?t\s+want\s+(this|that|it|the)|never\s*mind|cancel\s+(that|it|the\s+[a-z]+|everything|all)|forget\s+(that|it|the\s+[a-z]+|all)|scratch\s+(that|it|the\s+[a-z]+)|skip\s+(that|it|the\s+[a-z]+)|drop\s+(that|it|the\s+[a-z]+)|not\s+(this|that|a|the)\s+[a-z]|no,?\s+i\s+want)\b/i;
+
+const PENDING_SWAP_REGEX =
+  /\b(instead|make\s+(?:it|that)\s+(?:a|an|the)\b|(?:switch|change|swap)\s+(?:it|that|the\s+[a-z]+)\s+(?:to|for)\b|actually,?\s+(?:i\s+want|i'?ll\s+(?:have|take|do|get)|give\s+me|let'?s\s+do|make\s+(?:it|that)|can\s+i\s+(?:get|have|do))\b|rather\s+have\b|something\s+else)\b/i;
 
 const ASKING_PENDING_OPTIONS_REGEX =
   /\b(what\s+(are|do\s+you\s+have|options?|sides?|dressings?|sauces?|temps?|temperatures?|sizes?)|which\s+(ones?|options?|sides?)|option(s)?\s+(on|for)\s+the\s+side|side\s+options?|one\s+of\s+the\s+option|what\s+comes\s+with|list\s+the\s+(options|sides))\b/i;
@@ -400,6 +403,162 @@ function joinNaturalOrList(names: string[]): string {
   if (clean.length === 1) return clean[0]!;
   if (clean.length === 2) return `${clean[0]} or ${clean[1]}`;
   return `${clean.slice(0, -1).join(", ")}, or ${clean[clean.length - 1]}`;
+}
+
+function joinNaturalAndList(names: string[]): string {
+  const clean = names.map((s) => s.trim()).filter(Boolean);
+  if (clean.length === 0) return "";
+  if (clean.length === 1) return clean[0]!;
+  if (clean.length === 2) return `${clean[0]} and ${clean[1]}`;
+  return `${clean.slice(0, -1).join(", ")}, and ${clean[clean.length - 1]}`;
+}
+
+function lcFirst(s: string): string {
+  const trimmed = s.trim();
+  if (!trimmed) return "";
+  return trimmed[0]!.toLowerCase() + trimmed.slice(1);
+}
+
+function formatSpokenCartLine(line: {
+  qty?: number;
+  nameCopy?: string;
+  sizeCopy?: string | null;
+  modifiers?: Array<{ nameCopy: string }>;
+}): string {
+  const qty = line.qty ?? 1;
+  const qtyPrefix = qty === 1 ? "a" : String(qty);
+  const sizePrefix = line.sizeCopy ? `${line.sizeCopy} ` : "";
+  const mods =
+    line.modifiers && line.modifiers.length > 0
+      ? ` with ${line.modifiers.map((m) => m.nameCopy).join(" and ")}`
+      : "";
+  return `${qtyPrefix} ${sizePrefix}${line.nameCopy ?? ""}${mods}`.trim();
+}
+
+/**
+ * Extracts any different menu dish(es) named in a caller utterance while a pending item is active
+ * (e.g. "Medium, and the wings." -> [{ item: Crispy Chicken Wings, clauseText: "the wings" }]),
+ * stripping matched pending choices and negated phrases so burger modifiers/notes never leak.
+ */
+function extractOtherDishesFromUtterance(
+  text: string,
+  menu: MenuSnapshotV1,
+  pendingItemId: string,
+  matchedChoiceTexts: string[] = []
+): Array<{ item: MenuItem; clauseText: string }> {
+  const cleaned = text.trim();
+  if (!cleaned) return [];
+
+  const pendingItem = menu.items.find((i) => i.id === pendingItemId);
+  const groupsById = new Map(menu.modifierGroups.map((g) => [g.id, g]));
+  const pendingGroups: Array<(typeof menu.modifierGroups)[number]> = [];
+  const pendingOptionNames = new Set<string>();
+  if (pendingItem) {
+    for (const gid of pendingItem.modifierGroupIds) {
+      const grp = groupsById.get(gid);
+      if (!grp) continue;
+      pendingGroups.push(grp);
+      for (const opt of grp.options) {
+        const optNorm = normalizeMenuQuerySynonyms(opt.name);
+        pendingOptionNames.add(optNorm);
+        const optWords = optNorm.split(" ").filter(Boolean);
+        if (optWords.length >= 2) {
+          pendingOptionNames.add(optWords.slice(-2).join(" "));
+        }
+        for (const nick of opt.spokenNicknames ?? []) {
+          pendingOptionNames.add(normalizeMenuQuerySynonyms(nick));
+        }
+      }
+    }
+  }
+
+  // Split into clauses around punctuation and additive conjunctions so each dish gets an isolated speech window
+  const rawClauses = cleaned
+    .split(/(?:[.;!?]+|,\s*(?:and|plus|also)\b|,|\band\b|\bplus\b)/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const choiceNorms = matchedChoiceTexts
+    .map((c) => normalizeMenuQuerySynonyms(c))
+    .filter((c) => c.length >= 3);
+
+  const results: Array<{ item: MenuItem; clauseText: string }> = [];
+  const seenIds = new Set<string>();
+
+  for (const rawClause of rawClauses) {
+    // Strip negated phrases ("no onions", "don't want fries", "not a cheeseburger")
+    const withoutNeg = rawClause
+      .replace(
+        /\b(?:no|without|hold(?:\s+the)?|skip(?:\s+the)?|don'?t\s+want(?:\s+(?:this|that|it|the|a|an))?|not\s+(?:this|that|a|the))\s+[a-z][a-z\s]{0,24}/gi,
+        " "
+      )
+      .trim();
+    if (!withoutNeg) continue;
+
+    // Strip any pending choice words from this clause (e.g. "medium" in "medium and the wings")
+    let candidate = withoutNeg;
+    for (const cn of choiceNorms) {
+      const escaped = cn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      candidate = candidate.replace(new RegExp(`\\b${escaped}\\b`, "gi"), " ");
+    }
+
+    // Strip leading conversational / ordering filler
+    const query = candidate
+      .replace(
+        /^(?:and|also|plus|oh|well|actually|instead|then|too|as\s+well|please|can\s+i\s+(?:get|have|order|add)|could\s+i\s+(?:get|have|order|add)|i'?ll\s+(?:have|take|get|do)|i\s+(?:want|would\s+like|'d\s+like)(?:\s+to\s+(?:order|get|have|add))?|give\s+me|let\s+me\s+(?:get|have)|let'?s\s+(?:do|get|add)|make\s+(?:it|that)|switch\s+(?:it|that)\s+to|add|get\s+me|some|the|a|an)\s+/gi,
+        ""
+      )
+      .replace(
+        /^(?:and|also|plus|add|some|the|a|an|one|two|three|four|\d+)\s+/gi,
+        ""
+      )
+      .replace(/\b(?:too|as\s+well|please|instead)\b[.!?\s]*$/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (query.length < 3) continue;
+    const queryNorm = normalizeMenuQuerySynonyms(query);
+    if (!queryNorm || GENERIC_CATEGORY_ONLY_WORDS.has(queryNorm)) continue;
+    if (pendingOptionNames.has(queryNorm)) continue;
+    // Never misclassify a choice belonging to the pending item's modifier groups (e.g. "onion rings" -> Crispy Onion Rings)
+    if (pendingGroups.some((grp) => Boolean(resolveOptionInGroup(grp, query)))) continue;
+
+    // Try direct deterministic resolution first
+    const resolved = resolveMenuItem(menu, query);
+    let matchedItem: MenuItem | null = null;
+    if (resolved.kind === "matched") {
+      matchedItem = resolved.item;
+    } else if (resolved.kind !== "ambiguous") {
+      // Fallback to high-confidence searchMenu only when query contains a distinctive non-generic token
+      const hits = searchMenu(menu, query, 2);
+      const top = hits[0];
+      const second = hits[1];
+      if (top && top.score >= 55 && (!second || top.score - second.score >= 15)) {
+        const topNameNorm = normalizeMenuQuerySynonyms(top.item.name);
+        const qWords = queryNorm.split(" ").filter((w) => w.length >= 3 && !GENERIC_CATEGORY_ONLY_WORDS.has(w));
+        const hasDistinctiveHit = qWords.some((w) => {
+          const sing = w.endsWith("s") && w.length > 3 ? w.slice(0, -1) : w;
+          return topNameNorm.includes(sing) || top.item.spokenNicknames.some((n) => normalizeMenuQuerySynonyms(n).includes(sing));
+        });
+        if (hasDistinctiveHit) {
+          matchedItem = top.item;
+        }
+      }
+    }
+
+    if (
+      matchedItem &&
+      matchedItem.available &&
+      !matchedItem.is86 &&
+      matchedItem.id !== pendingItemId &&
+      !seenIds.has(matchedItem.id)
+    ) {
+      seenIds.add(matchedItem.id);
+      results.push({ item: matchedItem, clauseText: rawClause });
+    }
+  }
+
+  return results;
 }
 
 const SHORT_CUTOFF_FRAGMENT_PATTERNS: RegExp[] = [
@@ -1416,10 +1575,11 @@ export class CallSessionCore {
     if (resolved.kind !== "matched") return true; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
     const item = resolved.item;
 
-    // 1. Already in cart or currently pending choice
+    // 1. Already in cart, currently pending choice, or in the queued-items list
     const cart = this.orderTools?.getCart();
     if (cart?.items.some((l) => l.itemRef === item.id)) return true;
     if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return true;
+    if (this.orderTools?.isItemQueued(item.id)) return true;
 
     // 2. Fix 2f & Follow-up 3: If the assistant offered a SINGLE item in its last reply and the
     //    caller affirmed it ("yes", "sure", "that one"), allow it. Merely listing multiple items
@@ -1853,33 +2013,67 @@ export class CallSessionCore {
     }
     this.pendingCategoryMoreItems = null;
 
-    // Fix 2c & Follow-up 2: Pending-item clearing.
-    // Never clear a pending item while its side is pending except on an explicit rejection
-    // (PENDING_REJECTION_REGEX). Side choices ("onion rings"), notes ("no onions on the burger"),
-    // and extra drinks/items ("add a lemonade") keep the pending burger intact!
+    // Pending-item preservation (Fix 2c, Follow-up 2, and Dec 11 pending-queue brief):
+    // NEVER drop a pending item (cook temperature, side, size, sauce, dressing, etc.) unless the
+    // caller explicitly rejects it ("never mind the burger", "cancel that", "I don't want the burger")
+    // or clearly asks to swap it ("actually, make it the BBQ burger instead").
     const activePending = this.orderTools?.getPendingItemSelection();
+    let pendingClearedByRejectionOrSwap = false;
     if (activePending && this.orderTools) {
-      const matchesPendingChoice = Boolean(this.orderTools.matchPendingMissingOption(redactedText));
-      const awaitingSide = activePending.missingGroupName?.toLowerCase().includes("side") ?? false;
-      if (PENDING_REJECTION_REGEX.test(redactedText) && !matchesPendingChoice) {
+      const matchedChoices = this.orderTools.matchPendingMissingChoices(redactedText);
+      const matchesPendingChoice = Boolean(matchedChoices);
+      const otherDishes = this.activeMenu
+        ? extractOtherDishesFromUtterance(
+            redactedText,
+            this.activeMenu.menu,
+            activePending.itemId,
+            matchedChoices?.matchedTexts ?? []
+          )
+        : [];
+      const isExplicitRejection =
+        PENDING_REJECTION_REGEX.test(redactedText) &&
+        (!matchesPendingChoice || otherDishes.length > 0);
+      const isSwap =
+        PENDING_SWAP_REGEX.test(redactedText) &&
+        (otherDishes.length > 0 || !matchesPendingChoice);
+
+      if (isExplicitRejection || isSwap) {
+        const droppedName = activePending.itemName;
         this.orderTools.clearPendingItemSelection();
-      } else if (!awaitingSide && !matchesPendingChoice && this.activeMenu) {
-        const isAdditiveOrNote =
-          /\b(also|plus|and\s+(?:a|an|some)|add\s+(?:a|an|some)|with\s+(?:a|an)|no\s+[a-z]|without\s+[a-z]|extra\s+[a-z]|light\s+[a-z]|hold\s+the)\b/i.test(
-            redactedText
-          );
-        if (!isAdditiveOrNote) {
-          const topMatches = searchMenu(this.activeMenu.menu, redactedText, 2);
-          const top = topMatches[0];
-          const topCatLower = top?.categoryName.toLowerCase() ?? "";
-          const isAddonCategory =
-            topCatLower === "sides" ||
-            topCatLower === "drinks" ||
-            topCatLower === "desserts" ||
-            topCatLower === "starters";
-          if (top && top.score >= 35 && top.item.id !== activePending.itemId && !isAddonCategory) {
-            this.orderTools.clearPendingItemSelection();
+        pendingClearedByRejectionOrSwap = true;
+        if (isExplicitRejection && /\b(all|everything)\b/i.test(redactedText)) {
+          this.orderTools.clearQueuedItemRequests();
+        }
+
+        // Pure rejection with no replacement dish named (e.g. "Never mind the burger", "Cancel that"):
+        // promote any queued dish immediately or confirm the drop warmly with 0 LLM rounds.
+        const hasGenericReplacement =
+          this.activeMenu !== null &&
+          extractGenericCategoryOrderCandidates(redactedText, this.activeMenu.menu) !== null;
+        if (isExplicitRejection && !isSwap && otherDishes.length === 0 && !hasGenericReplacement) {
+          const drained = this.orderTools.drainQueuedItems(`reject-${callerSeq}`);
+          let dropReply: string;
+          if (drained.addedItems.length > 0 && drained.nextPending) {
+            const addedStr = joinNaturalAndList(
+              drained.addedItems.map((i) => formatSpokenCartLine(i))
+            );
+            dropReply = `No problem, I took the ${droppedName} off and added ${addedStr}. Now for the ${drained.nextPending.itemName} — ${lcFirst(drained.nextPending.missingReason)}`;
+          } else if (drained.nextPending) {
+            dropReply = `No problem, I'll leave off the ${droppedName}. Now for the ${drained.nextPending.itemName} — ${lcFirst(drained.nextPending.missingReason)}`;
+          } else if (drained.addedItems.length > 0) {
+            const addedStr = joinNaturalAndList(
+              drained.addedItems.map((i) => formatSpokenCartLine(i))
+            );
+            dropReply = `No problem, I dropped the ${droppedName} and added ${addedStr}. Anything else for you?`;
+          } else {
+            dropReply = this.pickVariedLine([
+              `No problem, I'll leave off the ${droppedName}. What else can I get started for you?`,
+              `Got it, I dropped the ${droppedName}. What else sounds good?`,
+              `Sure thing, took the ${droppedName} off. What would you like instead?`,
+            ]);
           }
+          await recordAndSpeakSimpleReply(dropReply);
+          return;
         }
       }
     }
@@ -2090,6 +2284,65 @@ export class CallSessionCore {
         const roundResults: Array<Awaited<ReturnType<OrderToolExecutor["execute"]>>> = [];
 
         const toolStartMs = this.nowMs();
+        const pendingBeforeRound =
+          round === 0 && !pendingClearedByRejectionOrSwap
+            ? this.orderTools.getPendingItemSelection()
+            : null;
+        const matchedPendingChoicesInTurn = pendingBeforeRound
+          ? this.orderTools.matchPendingMissingChoices(redactedText)
+          : null;
+        const otherDishesInTurn =
+          pendingBeforeRound && this.activeMenu
+            ? extractOtherDishesFromUtterance(
+                redactedText,
+                this.activeMenu.menu,
+                pendingBeforeRound.itemId,
+                matchedPendingChoicesInTurn?.matchedTexts ?? []
+              )
+            : [];
+
+        // Single-utterance answer + new dish (e.g. "Medium, and the wings" or "Onion rings, and the wings"):
+        // If the LLM jumped straight to adding the new dish without applying the pending choice first,
+        // apply the caller's pending choice right away before handling the new dish.
+        if (pendingBeforeRound && matchedPendingChoicesInTurn) {
+          const llmTargetsPending = effectiveToolCalls.some((tc) => {
+            if (tc.name !== "add_item") return false;
+            const rawItem = typeof tc.arguments?.["item"] === "string" ? tc.arguments["item"] : "";
+            if (!rawItem) return false;
+            if (this.orderTools?.matchPendingMissingOption(rawItem)) return true;
+            if (this.activeMenu) {
+              const res = resolveMenuItem(this.activeMenu.menu, rawItem);
+              return res.kind === "matched" && res.item.id === pendingBeforeRound.itemId;
+            }
+            return false;
+          });
+          if (!llmTargetsPending && effectiveToolCalls.some((tc) => tc.name === "add_item")) {
+            const pendingApplyResult = this.orderTools.applyChoicesToPending(
+              {
+                size: matchedPendingChoicesInTurn.size?.name,
+                modifiers: matchedPendingChoicesInTurn.modifiers.map((m) => ({
+                  groupId: m.group.id,
+                  optionQuery: m.option.id,
+                })),
+              },
+              redactedText,
+              `auto-pending-${callerSeq}`
+            );
+            if (pendingApplyResult) {
+              roundResults.push(pendingApplyResult);
+              allCallsDeduplicated = false;
+              executedToolLog.push({
+                id: pendingApplyResult.toolCallId,
+                name: pendingApplyResult.name,
+                arguments: { item: pendingBeforeRound.itemId },
+                ok: pendingApplyResult.ok,
+                data: pendingApplyResult.data,
+              });
+            }
+          }
+        }
+
+        const handledItemIdsInRound = new Set<string>();
         for (const tc of effectiveToolCalls) {
           // Never allow a piggybacked `end_call` in the same turn as a confirmed order
           if (tc.name === "end_call" && confirmedInThisTurn) {
@@ -2113,10 +2366,28 @@ export class CallSessionCore {
               },
             };
           } else {
+            // Isolate callerText for a different dish in a multi-clause answer+dish utterance
+            // (e.g. "Medium, and the wings" -> wings gets "the wings" so "Medium" never leaks!)
+            let effectiveCallerText = redactedText;
+            if (
+              tc.name === "add_item" &&
+              matchedPendingChoicesInTurn &&
+              otherDishesInTurn.length > 0 &&
+              this.activeMenu
+            ) {
+              const rawItem = typeof tc.arguments?.["item"] === "string" ? tc.arguments["item"] : "";
+              const resolvedTc = rawItem ? resolveMenuItem(this.activeMenu.menu, rawItem) : null;
+              if (resolvedTc?.kind === "matched") {
+                const matchedOther = otherDishesInTurn.find((d) => d.item.id === resolvedTc.item.id);
+                if (matchedOther) {
+                  effectiveCallerText = matchedOther.clauseText;
+                }
+              }
+            }
             try {
               result = await this.orderTools.execute(tc, {
                 turnId: callerSeq,
-                callerText: redactedText,
+                callerText: effectiveCallerText,
                 recentCallerText: this.recentCallerUtterances.join(" "),
                 askedForName: /\bname\b/i.test(this.lastSpokenReply),
               });
@@ -2144,6 +2415,14 @@ export class CallSessionCore {
 
           roundResults.push(result);
           this.rememberDiscussedItemsFromToolResult(result.data);
+          if (result.name === "add_item") {
+            const qId = typeof result.data["queuedItemId"] === "string" ? result.data["queuedItemId"] : null;
+            const addedLine = result.data["addedLine"] as { itemRef?: string } | undefined;
+            const resolvedItem = result.data["resolvedItem"] as { id?: string } | undefined;
+            if (qId) handledItemIdsInRound.add(qId);
+            if (addedLine?.itemRef) handledItemIdsInRound.add(addedLine.itemRef);
+            if (resolvedItem?.id) handledItemIdsInRound.add(resolvedItem.id);
+          }
 
           if (!result.data["deduplicated"]) {
             allCallsDeduplicated = false;
@@ -2227,6 +2506,44 @@ export class CallSessionCore {
             result.mandatorySpokenText
           ) {
             break;
+          }
+        }
+
+        // Single-utterance answer + new dish (Llama 3.3 single-tool-call support):
+        // If the caller answered the pending item AND named another dish in the same sentence
+        // (e.g. "Medium, and the wings"), and the LLM only emitted the pending-item tool call,
+        // automatically queue (or add/start) the additional dish(es) using their isolated clause text.
+        if (
+          round === 0 &&
+          pendingBeforeRound &&
+          otherDishesInTurn.length > 0 &&
+          !mandatorySpeech &&
+          !controlAction
+        ) {
+          for (const other of otherDishesInTurn) {
+            if (handledItemIdsInRound.has(other.item.id)) continue;
+            const autoAddRes = await this.orderTools.execute(
+              {
+                id: `auto-dish-${callerSeq}-${other.item.id}`,
+                name: "add_item",
+                arguments: { item: other.item.id },
+              },
+              {
+                turnId: callerSeq,
+                callerText: matchedPendingChoicesInTurn ? other.clauseText : redactedText,
+                recentCallerText: this.recentCallerUtterances.join(" "),
+              }
+            );
+            roundResults.push(autoAddRes);
+            handledItemIdsInRound.add(other.item.id);
+            allCallsDeduplicated = false;
+            executedToolLog.push({
+              id: autoAddRes.toolCallId,
+              name: autoAddRes.name,
+              arguments: { item: other.item.id },
+              ok: autoAddRes.ok,
+              data: autoAddRes.data,
+            });
           }
         }
         breakdown.toolTotalMs += Math.max(0, this.nowMs() - toolStartMs);
@@ -2657,6 +2974,77 @@ export class CallSessionCore {
     const anyNonDedup = roundResults.some((r) => !r.data["deduplicated"]);
     if (!anyFailed && !anyNonDedup) return null;
 
+    // 0. Pending-item queue handling: warm, varied, short replies when a different dish is queued
+    // while a pending item still awaits a choice, OR when the pending item just completed and the
+    // next dish needs a choice (e.g. "Medium, and the wings" or "Onion rings, and the wings").
+    const leadingPrefix = this.buildLeadingSmallTalkPrefix(callerText);
+    const queuedResults = roundResults.filter(
+      (r) => r.ok && r.name === "add_item" && r.data["queued"] === true
+    );
+    const completedAddResults = roundResults.filter(
+      (r) => r.ok && r.name === "add_item" && !r.data["deduplicated"] && Boolean(r.data["addedLine"])
+    );
+    const missingChoiceFails = roundResults.filter(
+      (r) =>
+        !r.ok &&
+        r.name === "add_item" &&
+        (r.data["code"] === "MISSING_REQUIRED_MODIFIER" || r.data["code"] === "SIZE_REQUIRED")
+    );
+    const otherFails = roundResults.filter(
+      (r) =>
+        !r.ok &&
+        !(
+          r.name === "add_item" &&
+          (r.data["code"] === "MISSING_REQUIRED_MODIFIER" || r.data["code"] === "SIZE_REQUIRED")
+        )
+    );
+
+    if (queuedResults.length > 0 && otherFails.length === 0) {
+      const stillPending = this.orderTools.getPendingItemSelection();
+      if (stillPending && stillPending.missingReason) {
+        const queuedNames = queuedResults
+          .map((r) => (typeof r.data["queuedItemName"] === "string" ? r.data["queuedItemName"].trim() : ""))
+          .filter(Boolean);
+        const uniqueQueued = [...new Set(queuedNames)];
+        const queuedLabel = joinNaturalAndList(uniqueQueued.map((n) => `the ${n}`));
+        const lcPending = lcFirst(stillPending.missingReason);
+        if (missingChoiceFails.length > 0) {
+          // Caller answered one choice AND named a new dish (e.g. "Medium, and the wings" on a burger that still needs a side)
+          return `${leadingPrefix}${this.pickVariedLine([
+            `Got it, and I'll add ${queuedLabel} too! Quick thing first, ${lcPending}`,
+            `Sure thing, I've got ${queuedLabel} lined up too! First though, ${lcPending}`,
+            `You got it, I'll grab ${queuedLabel} as well! Before that, ${lcPending}`,
+          ])}`;
+        }
+        return `${leadingPrefix}${this.pickVariedLine([
+          `Sure, I'll add ${queuedLabel} too! Quick thing first, ${lcPending}`,
+          `You got it, I've got ${queuedLabel} lined up next! First though, ${lcPending}`,
+          `Happy to add ${queuedLabel} as well! Before that, ${lcPending}`,
+        ])}`;
+      }
+    }
+
+    // Completed pending item + new item starting its required choice in the same turn (e.g. "Onion rings, and the wings")
+    if (completedAddResults.length > 0 && missingChoiceFails.length > 0 && otherFails.length === 0) {
+      const allCompletedLines: CartItem[] = [];
+      for (const r of completedAddResults) {
+        if (r.data["addedLine"]) allCompletedLines.push(r.data["addedLine"] as CartItem);
+        if (Array.isArray(r.data["drainedAddedItems"])) {
+          allCompletedLines.push(...(r.data["drainedAddedItems"] as CartItem[]));
+        }
+      }
+      const stillPending = this.orderTools.getPendingItemSelection();
+      if (allCompletedLines.length > 0 && stillPending && stillPending.missingReason) {
+        const ack = this.pickVariedLine(["Got it, I added", "Sure thing, I added", "You got it, I added"]);
+        const summary = joinNaturalAndList(allCompletedLines.map((l) => formatSpokenCartLine(l)));
+        const lcNext = lcFirst(stillPending.missingReason);
+        return `${leadingPrefix}${this.pickVariedLine([
+          `${ack} ${summary}. Now for the ${stillPending.itemName} — ${lcNext}`,
+          `${ack} ${summary}. Next up, for the ${stillPending.itemName}: ${lcNext}`,
+        ])}`;
+      }
+    }
+
     // 1. If any tool failed, handle partial add_item batches via LLM and direct-speak standalone failures.
     if (anyFailed) {
       const hasAddedItemInBatch = roundResults.some(
@@ -2765,36 +3153,49 @@ export class CallSessionCore {
       }
     }
 
-    const leadingPrefix = this.buildLeadingSmallTalkPrefix(callerText);
-
-    // Summarize successful add_item / change_item / remove_item / set_pickup_time / set_name cleanly
-    const addedLines = nonDedupResults
-      .filter((r) => r.name === "add_item" && r.data["addedLine"])
-      .map(
-        (r) =>
+    // Collect all newly added lines (including any queued items that auto-drained into the cart!)
+    const addedLines: Array<{
+      qty?: number;
+      nameCopy?: string;
+      sizeCopy?: string | null;
+      modifiers?: Array<{ nameCopy: string }>;
+    }> = [];
+    let drainedNextPending = false;
+    for (const r of nonDedupResults) {
+      if (r.name === "add_item" && r.data["addedLine"]) {
+        addedLines.push(
           r.data["addedLine"] as {
             qty?: number;
             nameCopy?: string;
             sizeCopy?: string | null;
             modifiers?: Array<{ nameCopy: string }>;
           }
-      );
+        );
+      }
+      if (r.name === "add_item" && Array.isArray(r.data["drainedAddedItems"])) {
+        addedLines.push(
+          ...(r.data["drainedAddedItems"] as Array<{
+            qty?: number;
+            nameCopy?: string;
+            sizeCopy?: string | null;
+            modifiers?: Array<{ nameCopy: string }>;
+          }>)
+        );
+      }
+      if (r.name === "add_item" && r.data["nextPending"]) {
+        drainedNextPending = true;
+      }
+    }
+
+    const stillPendingAfterAdds = this.orderTools.getPendingItemSelection();
 
     if (addedLines.length > 1) {
-      const parts = addedLines.map((line) => {
-        const qtyPrefix = (line.qty ?? 1) === 1 ? "a" : String(line.qty);
-        const sizePrefix = line.sizeCopy ? `${line.sizeCopy} ` : "";
-        const mods =
-          line.modifiers && line.modifiers.length > 0
-            ? ` with ${line.modifiers.map((m) => m.nameCopy).join(" and ")}`
-            : "";
-        return `${qtyPrefix} ${sizePrefix}${line.nameCopy ?? ""}${mods}`.trim();
-      });
-      const summary =
-        parts.length === 2
-          ? `${parts[0]} and ${parts[1]}`
-          : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+      const summary = joinNaturalAndList(addedLines.map((line) => formatSpokenCartLine(line)));
       const ack = this.pickVariedLine(["Got it, I added", "You got it, I added", "Sure thing, I added"]);
+      if (stillPendingAfterAdds && stillPendingAfterAdds.missingReason) {
+        const lcNext = lcFirst(stillPendingAfterAdds.missingReason);
+        return `${leadingPrefix}${ack} ${summary}. Now for the ${stillPendingAfterAdds.itemName} — ${lcNext}`;
+      }
       const followUp = this.pickVariedLine([
         "Anything else for you?",
         "Can I grab you anything else?",
@@ -2825,9 +3226,15 @@ export class CallSessionCore {
     }
     if (/[?!]$/.test(msg)) return `${leadingPrefix}${msg}`;
 
-    const stillPending = this.orderTools.getPendingItemSelection();
-    if (stillPending && stillPending.missingReason) {
-      return `${leadingPrefix}${msg} ${stillPending.missingReason}`;
+    if (stillPendingAfterAdds && stillPendingAfterAdds.missingReason) {
+      if (drainedNextPending) {
+        const lcNext = lcFirst(stillPendingAfterAdds.missingReason);
+        return `${leadingPrefix}${this.pickVariedLine([
+          `${msg} Now for the ${stillPendingAfterAdds.itemName} — ${lcNext}`,
+          `${msg} Next up, for the ${stillPendingAfterAdds.itemName}: ${lcNext}`,
+        ])}`;
+      }
+      return `${leadingPrefix}${msg} ${stillPendingAfterAdds.missingReason}`;
     }
 
     const followUp = this.pickVariedLine([
@@ -3274,8 +3681,11 @@ export class CallSessionCore {
       );
       this.rememberDiscussedItemIds(matchedItems.map((m) => m.item.id));
 
+      const queuedItems = this.orderTools?.getQueuedItemRequests() ?? [];
       const pendingLine = pending
         ? `\nPENDING ITEM AWAITING CHOICE: ${pending.itemName} (id=${pending.itemId}${
+            pending.sizeSoFar ? `, size=${pending.sizeSoFar}` : ""
+          }${
             pending.modifiersSoFar.length > 0
               ? `, choices_so_far=[${pending.modifiersSoFar.join(", ")}]`
               : ""
@@ -3283,7 +3693,11 @@ export class CallSessionCore {
             pending.missingGroupName
               ? `, missing=${pending.missingGroupName}: ${(pending.missingOptions ?? []).join(", ")}`
               : ""
-          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller adds a drink, extra item, or note (like "no onions"), add or note it alongside and keep "${pending.itemName}". Only drop it if the caller explicitly rejects it.`
+          }).${
+            queuedItems.length > 0
+              ? ` QUEUED NEXT AFTER THIS ITEM: ${queuedItems.map((q) => q.itemName).join(", ")}.`
+              : ""
+          } When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller names another dish (like "I'll have the wings"), call add_item for that dish so it is queued while keeping "${pending.itemName}" — NEVER drop "${pending.itemName}" unless the caller explicitly rejects or swaps it.`
         : "";
 
       const cartSummary = this.orderTools
