@@ -30,4 +30,6 @@ paths = [
 regexes = [
   '''00000000-0000-0000-0000-000000000000''',
   '''00000000000000000000000000000000''',
+  # Synthetic idempotency_key fixture in tests/add-item-dedup.test.ts (generic-api-key)
+  '''req-turn2-pizza''',
 ]

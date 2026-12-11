@@ -120,14 +120,57 @@ export function isValidCustomerFirstName(raw: string | null | undefined): boolea
   return true;
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function nameEditDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const prev = new Array<number>(n + 1);
+  const curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j <= n; j++) prev[j] = curr[j]!;
+  }
+  return prev[n]!;
 }
 
 /**
- * Fix 2h: Verifies that a name passed to `set_name` was actually spoken by the caller
- * ("under X", "my name is X", "it's X", "for X", or a direct answer when asked for a name),
- * so the model can never invent a name like "May" when the caller never gave one.
+ * Collapses spelled-out letter sequences ("A-N-D-R-E-W", "A N D R E W", "A.N.D.R.E.W.")
+ * into single words so spelled names match normally.
+ */
+function collapseSpelledLetters(text: string): string {
+  return text
+    .replace(/\b[a-z](?:[-.][a-z]){1,}\b/gi, (m) => m.replace(/[-.]/g, ""))
+    .replace(/\b[a-z](?:\s+[a-z]){2,}\b/gi, (m) => m.replace(/\s+/g, ""));
+}
+
+function firstNameTokenMatches(targetFirstToken: string, spokenToken: string): boolean {
+  const a = targetFirstToken.toLowerCase().replace(/[^a-z'-]/g, "");
+  const b = spokenToken.toLowerCase().replace(/[^a-z'-]/g, "");
+  if (!a || !b) return false;
+  if (a === b) return true;
+  // Never fuzzy-match "may" (avoids matching "mayo", "day", "say", "way")
+  if (a === "may" || b === "may") return false;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen >= 3 && maxLen >= 4) {
+    const dist = nameEditDistance(a, b);
+    if (dist <= 1) return true;
+    if (minLen >= 6 && dist <= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Fix 2h & Follow-up 1: Verifies that a name passed to `set_name` was actually spoken by the caller
+ * by matching its first token case-insensitively against the caller's speech. Supports full names
+ * ("It's Andrew Smith"), spelled-out letters ("Andrew, A-N-D-R-E-W", "A N D R E W"), and a small
+ * edit distance (Sara/Sarah, Jon/John), while rejecting invented names ("May") and "May I get a burger".
  */
 export function isNameSupportedByCallerSpeech(
   cleanedName: string,
@@ -135,55 +178,110 @@ export function isNameSupportedByCallerSpeech(
   recentCallerText?: string,
   askedForName?: boolean
 ): boolean {
-  const lower = cleanedName.toLowerCase();
-  if (COMMON_NON_NAME_WORDS.has(lower)) return false;
+  const firstToken = cleanedName
+    .trim()
+    .split(/\s+/)[0]
+    ?.toLowerCase()
+    .replace(/[^a-z'-]/g, "") ?? "";
+  if (!firstToken || COMMON_NON_NAME_WORDS.has(firstToken)) return false;
 
-  const escaped = escapeRegExp(cleanedName);
   const current = callerText.trim();
   const combined = [callerText, recentCallerText ?? ""].filter(Boolean).join(" ").trim();
   if (!combined) return false;
 
-  // Reject modal verb confusion like "May I get a burger?" when caller wasn't introducing their name
-  const explicitIntroRegex = new RegExp(
-    `\\b(?:my\\s+name\\s+is|name(?:'s|\\s+is)|under(?:\\s+the\\s+name)?|put\\s+(?:it|the\\s+order)\\s+under|for|it'?s|this\\s+is|i'?m|i\\s+am|call\\s+me)\\s+(?:just\\s+)?${escaped}\\b`,
-    "i"
-  );
-  if (explicitIntroRegex.test(combined)) {
-    // Still guard against "for pickup" or "May I..." right after intro
-    const modalMayRegex = /\bmay\s+(i|we|you)\b/i;
-    if (lower === "may" && modalMayRegex.test(combined) && !/\b(?:name\s+is|under|it'?s|i'?m|call\s+me)\s+may\b/i.test(combined)) {
-      return false;
+  const collapsedCurrent = collapseSpelledLetters(current);
+  const collapsedCombined = collapseSpelledLetters(combined);
+
+  // 1. Explicit name introduction phrase ("It's Andrew Smith", "My name is Sara", "Under Jon", "For Sam")
+  const explicitIntroRegex =
+    /\b(my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|put\s+(?:it|the\s+order)\s+under|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/gi;
+  for (const source of [combined, collapsedCombined]) {
+    explicitIntroRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = explicitIntroRegex.exec(source)) !== null) {
+      const intro = (match[1] ?? "").toLowerCase();
+      const spokenWord = (match[2] ?? "").toLowerCase();
+      if (!spokenWord || COMMON_NON_NAME_WORDS.has(spokenWord)) continue;
+      if (firstNameTokenMatches(firstToken, spokenWord)) {
+        const modalMayRegex = /\bmay\s+(i|we|you)\b/i;
+        if (
+          firstToken === "may" &&
+          modalMayRegex.test(source) &&
+          !/^(?:my\s+name\s+is|name(?:'s|\s+is)|under|it'?s|i'?m|i\s+am|call\s+me)/.test(intro)
+        ) {
+          continue;
+        }
+        return true;
+      }
     }
-    return true;
   }
 
-  const wholeWordRegex = new RegExp(`\\b${escaped}\\b`, "i");
-  if (!wholeWordRegex.test(current)) {
+  // Reject modal verb confusion like "May I get a burger?"
+  if (firstToken === "may" && /\bmay\s+(i|we|you)\b/i.test(current)) {
     return false;
   }
 
-  const currentWords = current
+  const currentWords = collapsedCurrent
+    .replace(/[^a-zA-Z0-9\s'-]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  const rawWords = current
     .replace(/[^a-zA-Z0-9\s'-]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
 
-  // If the assistant just asked for the caller's name, accept a concise answer containing the name
-  if (askedForName && currentWords.length <= 8) {
-    if (lower === "may" && /\bmay\s+(i|we|you)\b/i.test(current)) {
-      return false;
-    }
+  const anyCurrentMatches =
+    currentWords.some((w) => firstNameTokenMatches(firstToken, w)) ||
+    rawWords.some((w) => firstNameTokenMatches(firstToken, w));
+  if (!anyCurrentMatches) {
+    return false;
+  }
+
+  // 2. If the assistant just asked for the caller's name, accept a concise reply containing the name
+  if (askedForName && currentWords.length <= 10) {
     return true;
   }
 
-  // Standalone 1–2 word utterance that is literally the name (e.g., "Mahmudul." or "Sarah Smith")
-  if (currentWords.length <= 2) {
-    const strippedCurrent = currentWords.join(" ").toLowerCase();
-    if (strippedCurrent === lower || (currentWords.length === 2 && currentWords[0]!.toLowerCase() === lower && lower !== "may")) {
-      return lower !== "may";
+  // 3. Standalone concise name utterance ("Andrew Smith", "Andrew, A-N-D-R-E-W", "A N D R E W", "Mahmudul")
+  if (currentWords.length <= 3) {
+    if (firstToken === "may") return false;
+    if (
+      firstNameTokenMatches(firstToken, currentWords[0]!) ||
+      (currentWords.length >= 2 &&
+        currentWords.every((w) => firstNameTokenMatches(firstToken, w)))
+    ) {
+      return true;
     }
   }
 
   return false;
+}
+
+/**
+ * Extracts a usable first name from caller speech after 2 failed `set_name` attempts so we
+ * never trap a caller in a name-confirmation loop (Follow-up 1).
+ */
+function extractFallbackFirstWordFromSpeech(callerText: string): string | null {
+  const trimmed = callerText.trim();
+  if (!trimmed) return null;
+  if (/^\s*may\s+(i|we|you)\b/i.test(trimmed)) return null;
+
+  const collapsed = collapseSpelledLetters(trimmed);
+  const introMatch = collapsed.match(
+    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/i
+  );
+  const rawCandidate =
+    introMatch?.[1] ??
+    collapsed
+      .replace(/[^a-zA-Z\s'-]/g, " ")
+      .split(/\s+/)
+      .find((w) => /[a-zA-Z]/.test(w));
+
+  if (!rawCandidate) return null;
+  const cleaned = rawCandidate.replace(/^[^a-zA-Z]+|[^a-zA-Z'-]+$/g, "");
+  if (!cleaned || !isValidCustomerFirstName(cleaned)) return null;
+  if (cleaned.toLowerCase() === "may" && /\bmay\s+(i|we|you)\b/i.test(trimmed)) return null;
+  return cleaned[0]!.toUpperCase() + cleaned.slice(1);
 }
 
 const NOTE_STOP_WORDS = new Set([
@@ -361,6 +459,8 @@ export interface PendingItemSelection {
   modifiersSoFar: string[];
   qty: number;
   note: string | null;
+  /** Caller utterances spoken for this item since it was started (Follow-up 4). */
+  itemSpeechWindow?: string[];
 }
 
 function computeAddItemSignature(item: CartItem): string {
@@ -585,6 +685,8 @@ export class OrderToolExecutor {
   private confirmedOrder: ConfirmedOrder | null = null;
   private confirmedOrderSequence = 1;
   private pendingItemSelection: PendingItemSelection | null = null;
+  private pendingChangeSpeechWindow: { lineId: string; utterances: string[] } | null = null;
+  private failedNameAttempts = 0;
   private currentTurnId: string | number = 0;
   private readonly turnAddedSignatures = new Map<string, string>();
   private readonly turnToolResults = new Map<string, ToolExecutionResult>();
@@ -639,9 +741,10 @@ export class OrderToolExecutor {
   }
 
   /**
-   * Fix 2l: Returns the matching option from the pending item's missing modifier group if `query`
-   * refers to one of those pending choices (e.g. "Crispy Onion Rings" or "onion ring" while a
-   * burger's Choice of Side is pending).
+   * Fix 2l & Follow-up 2: Returns the matching option from the pending item's missing modifier
+   * group if `query` refers to one of those pending choices (standalone like "Crispy Onion Rings"
+   * or inside a longer utterance like "onion rings and a lemonade"), while ignoring negated
+   * phrases like "no onions on the burger".
    */
   matchPendingMissingOption(query: string): {
     pending: PendingItemSelection;
@@ -670,6 +773,53 @@ export class OrderToolExecutor {
       const opt = resolveOptionInGroup(grp, query);
       if (opt && opt.available && !opt.is86) {
         return { pending, group: grp, option: opt };
+      }
+    }
+
+    // Longer multi-clause utterance fallback (e.g. "I'll get onion rings and a lemonade"):
+    // strip negated clauses like "no onions" / "don't want sea salt fries" first, then check
+    // longest option names / nicknames first.
+    const positiveOnly = normSpeechForMatch(
+      query.replace(
+        /\b(?:no|without|hold(?:\s+the)?|skip(?:\s+the)?|don'?t\s+want(?:\s+the)?)\s+[a-z][a-z\s]{1,22}/gi,
+        " "
+      )
+    );
+    if (!positiveOnly) return null;
+    const positiveSing = positiveOnly
+      .split(" ")
+      .filter(Boolean)
+      .map(singularizeSimple)
+      .join(" ");
+
+    for (const grp of candidateGroups) {
+      const availableOpts = grp.options
+        .filter((o) => o.available && !o.is86)
+        .sort((a, b) => b.name.length - a.name.length);
+      for (const opt of availableOpts) {
+        const phrases = [opt.name, ...(opt.spokenNicknames ?? [])];
+        for (const phrase of phrases) {
+          const pNorm = normSpeechForMatch(phrase);
+          const pSing = pNorm
+            .split(" ")
+            .filter(Boolean)
+            .map(singularizeSimple)
+            .join(" ");
+          if (pSing.length >= 4 && (positiveOnly.includes(pNorm) || positiveSing.includes(pSing))) {
+            return { pending, group: grp, option: opt };
+          }
+        }
+        // Two-word tail match (e.g. "onion ring" -> "Crispy Onion Rings", "side salad" -> "House Side Salad")
+        const optWords = normSpeechForMatch(opt.name)
+          .split(" ")
+          .filter(Boolean)
+          .map(singularizeSimple);
+        if (optWords.length >= 2) {
+          const tailTwo = optWords.slice(-2).join(" ");
+          if (tailTwo.length >= 6 && positiveSing.includes(tailTwo)) {
+            return { pending, group: grp, option: opt };
+          }
+        }
       }
     }
     return null;
@@ -846,7 +996,7 @@ export class OrderToolExecutor {
         result = this.handleAddItem(call.id, args, context);
         break;
       case "change_item":
-        result = this.handleChangeItem(call.id, args);
+        result = this.handleChangeItem(call.id, args, context);
         break;
       case "remove_item":
         result = this.handleRemoveItem(call.id, args);
@@ -1048,7 +1198,7 @@ export class OrderToolExecutor {
           appliedToPending = true;
           itemQuery = pendingMatch.pending.itemId;
           qty = pendingMatch.pending.qty;
-          note = pendingMatch.pending.note ?? note;
+          note = mergeKitchenNotes(pendingMatch.pending.note, note ? [note] : []) ?? undefined;
           rawMods = [
             ...pendingMatch.pending.modifiersSoFar.map((optionQuery) => ({ optionQuery })),
             ...rawMods,
@@ -1058,13 +1208,22 @@ export class OrderToolExecutor {
       }
     }
 
-    // Fix 2g: Never let the model hallucinate a cook temperature, side, or kitchen note that
-    // the caller never said (e.g. guessing "Medium Rare" and "no onions" on "mushroom switch burger").
+    // Fix 2g & Follow-up 4: Never let the model hallucinate a cook temperature, side, or kitchen
+    // note that the caller never said, and narrow the speech window strictly to the current item's
+    // turns (since it was started), NOT the last 6 caller utterances from earlier items.
     if (context?.callerText !== undefined && !appliedToPending) {
-      const speechPool = [context.callerText, context.recentCallerText ?? ""].filter(Boolean).join(" ");
       const resolvedForFilter = resolveMenuItem(this.deps.menu, itemQuery);
       const targetMenuItem: MenuItem | undefined =
         resolvedForFilter.kind === "matched" ? resolvedForFilter.item : undefined;
+      const isContinuingPending = Boolean(
+        this.pendingItemSelection && targetMenuItem?.id === this.pendingItemSelection.itemId
+      );
+      const speechPool = isContinuingPending
+        ? [...(this.pendingItemSelection?.itemSpeechWindow ?? []), context.callerText]
+            .filter(Boolean)
+            .join(" ")
+        : context.callerText;
+
       const groupsById = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
       const allowedGroups = targetMenuItem
         ? targetMenuItem.modifierGroupIds
@@ -1072,14 +1231,13 @@ export class OrderToolExecutor {
             .filter((g): g is ModifierGroup => Boolean(g))
         : [];
       const pendingModsLower = new Set(
-        this.pendingItemSelection && targetMenuItem?.id === this.pendingItemSelection.itemId
-          ? this.pendingItemSelection.modifiersSoFar.map((m) => m.trim().toLowerCase())
+        isContinuingPending
+          ? this.pendingItemSelection!.modifiersSoFar.map((m) => m.trim().toLowerCase())
           : []
       );
-      const pendingNoteLower =
-        this.pendingItemSelection && targetMenuItem?.id === this.pendingItemSelection.itemId
-          ? (this.pendingItemSelection.note ?? "").trim().toLowerCase()
-          : "";
+      const pendingNoteLower = isContinuingPending
+        ? (this.pendingItemSelection!.note ?? "").trim().toLowerCase()
+        : "";
 
       if (rawMods.length > 0 && allowedGroups.length > 0) {
         rawMods = rawMods.filter(
@@ -1090,6 +1248,17 @@ export class OrderToolExecutor {
       }
       if (note && note.trim().toLowerCase() !== pendingNoteLower && !isNoteMentionedInSpeech(note, speechPool)) {
         note = undefined;
+      }
+
+      // Preserve previously recorded modifiers & note when continuing the same pending item
+      if (isContinuingPending && this.pendingItemSelection) {
+        const currentLower = new Set(rawMods.map((m) => m.optionQuery.trim().toLowerCase()));
+        for (const prevMod of this.pendingItemSelection.modifiersSoFar) {
+          if (!currentLower.has(prevMod.trim().toLowerCase())) {
+            rawMods.unshift({ optionQuery: prevMod });
+          }
+        }
+        note = mergeKitchenNotes(this.pendingItemSelection.note, note ? [note] : []) ?? undefined;
       }
     }
 
@@ -1112,6 +1281,12 @@ export class OrderToolExecutor {
         outcome.resolvedItem &&
         (outcome.code === "MISSING_REQUIRED_MODIFIER" || outcome.code === "SIZE_REQUIRED")
       ) {
+        const samePending = this.pendingItemSelection?.itemId === outcome.resolvedItem.id;
+        const priorWindow = samePending ? (this.pendingItemSelection?.itemSpeechWindow ?? []) : [];
+        const nextWindow =
+          context?.callerText && priorWindow[priorWindow.length - 1] !== context.callerText
+            ? [...priorWindow, context.callerText]
+            : [...priorWindow];
         this.pendingItemSelection = {
           itemId: outcome.resolvedItem.id,
           itemName: outcome.resolvedItem.name,
@@ -1123,6 +1298,7 @@ export class OrderToolExecutor {
           modifiersSoFar: rawMods.map((m) => m.optionQuery),
           qty,
           note: note ?? null,
+          itemSpeechWindow: nextWindow,
         };
       }
       return {
@@ -1187,7 +1363,11 @@ export class OrderToolExecutor {
       this.seenAddIdempotencyKeys.set(idempotencyKey, outcome.item.lineId);
     }
 
-    this.pendingItemSelection = null;
+    // Follow-up 2: Only clear pendingItemSelection when the pending item itself was completed;
+    // adding a drink or extra item alongside keeps a pending burger awaiting its side intact!
+    if (this.pendingItemSelection && outcome.item.itemRef === this.pendingItemSelection.itemId) {
+      this.pendingItemSelection = null;
+    }
     this.invalidateReadback();
     return {
       toolCallId,
@@ -1204,7 +1384,8 @@ export class OrderToolExecutor {
 
   private handleChangeItem(
     toolCallId: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    context?: { callerText?: string; recentCallerText?: string }
   ): ToolExecutionResult {
     const lineIdArg = cleanOptionalString(args["line_id"]);
     const matchItemArg = cleanOptionalString(args["match_item"]);
@@ -1242,7 +1423,7 @@ export class OrderToolExecutor {
 
     const qty = typeof args["qty"] === "number" ? args["qty"] : existing.qty;
 
-    const rawExplicitModifiers = Array.isArray(args["modifiers"])
+    let rawExplicitModifiers = Array.isArray(args["modifiers"])
       ? (args["modifiers"] as unknown[])
           .map((m) => (typeof m === "string" ? m : String(m ?? "")).trim())
           .filter((m) => m.length > 0 && !isPlaceholderToolString(m))
@@ -1254,9 +1435,19 @@ export class OrderToolExecutor {
     const existingMenuItem = !isSwappingItem
       ? this.deps.menu.items.find((i) => i.id === existing.itemRef)
       : undefined;
+    const resolvedTarget = isSwappingItem
+      ? resolveMenuItem(this.deps.menu, itemQuery)
+      : undefined;
+    const targetMenuItem =
+      resolvedTarget?.kind === "matched" ? resolvedTarget.item : existingMenuItem;
     const groupsById = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
     const existingAllowedGroups: ModifierGroup[] = existingMenuItem
       ? existingMenuItem.modifierGroupIds
+          .map((gid) => groupsById.get(gid))
+          .filter((g): g is ModifierGroup => Boolean(g))
+      : [];
+    const targetAllowedGroups: ModifierGroup[] = targetMenuItem
+      ? targetMenuItem.modifierGroupIds
           .map((gid) => groupsById.get(gid))
           .filter((g): g is ModifierGroup => Boolean(g))
       : [];
@@ -1265,6 +1456,49 @@ export class OrderToolExecutor {
       for (const o of g.options) {
         allowedOptionNamesLower.add(o.name.trim().toLowerCase());
         allowedOptionNamesLower.add(o.id.trim().toLowerCase());
+      }
+    }
+
+    // Follow-up 4: Apply the same guessed-modifier and note stripping to change_item using a
+    // narrowed speech window limited to this item's change turn(s), not the last 6 caller turns.
+    const priorChangeUtterances =
+      this.pendingChangeSpeechWindow?.lineId === existing.lineId
+        ? this.pendingChangeSpeechWindow.utterances
+        : [];
+    const changeSpeechPool =
+      context?.callerText !== undefined
+        ? [...priorChangeUtterances, context.callerText].filter(Boolean).join(" ")
+        : undefined;
+
+    let cleanedNote = cleanOptionalString(args["note"]);
+    if (changeSpeechPool !== undefined) {
+      const existingModKeysLower = new Set(
+        !isSwappingItem
+          ? existing.modifiers.flatMap((m) => [
+              m.nameCopy.trim().toLowerCase(),
+              m.modifierOptionId.trim().toLowerCase(),
+            ])
+          : []
+      );
+      if (rawExplicitModifiers.length > 0 && targetAllowedGroups.length > 0) {
+        rawExplicitModifiers = rawExplicitModifiers.filter((m) => {
+          const low = m.trim().toLowerCase();
+          if (existingModKeysLower.has(low)) return true;
+          // Preserve unmatched kitchen note phrases only if spoken, and let unmatched invalid
+          // side queries (e.g. "baked potato") through if actually spoken so closest-option
+          // suggestion still fires.
+          return (
+            isModifierMentionedInSpeech(m, changeSpeechPool, targetAllowedGroups) ||
+            isNoteMentionedInSpeech(m, changeSpeechPool)
+          );
+        });
+      }
+      if (
+        cleanedNote &&
+        cleanedNote.trim().toLowerCase() !== (existing.note ?? "").trim().toLowerCase() &&
+        !isNoteMentionedInSpeech(cleanedNote, changeSpeechPool)
+      ) {
+        cleanedNote = undefined;
       }
     }
 
@@ -1320,7 +1554,6 @@ export class OrderToolExecutor {
       }));
     }
 
-    const cleanedNote = cleanOptionalString(args["note"]);
     const note =
       notePhrasesFromModifiers.length > 0
         ? mergeKitchenNotes(cleanedNote ?? existing.note, notePhrasesFromModifiers)
@@ -1343,6 +1576,19 @@ export class OrderToolExecutor {
     );
 
     if (!outcome.ok || !outcome.item) {
+      if (
+        context?.callerText &&
+        (outcome.code === "MISSING_REQUIRED_MODIFIER" || outcome.code === "SIZE_REQUIRED")
+      ) {
+        const nextUtterances =
+          priorChangeUtterances[priorChangeUtterances.length - 1] !== context.callerText
+            ? [...priorChangeUtterances, context.callerText]
+            : [...priorChangeUtterances];
+        this.pendingChangeSpeechWindow = {
+          lineId: existing.lineId,
+          utterances: nextUtterances,
+        };
+      }
       return {
         toolCallId,
         name: "change_item",
@@ -1384,6 +1630,9 @@ export class OrderToolExecutor {
       };
     }
 
+    if (this.pendingChangeSpeechWindow?.lineId === existing.lineId) {
+      this.pendingChangeSpeechWindow = null;
+    }
     this.invalidateReadback();
     const noteOnlyUpdate =
       !isSwappingItem &&
@@ -1565,7 +1814,37 @@ export class OrderToolExecutor {
     context?: { callerText?: string; recentCallerText?: string; askedForName?: boolean }
   ): ToolExecutionResult {
     const cleaned = firstName.trim();
+    const saveAcceptedName = (acceptedName: string): ToolExecutionResult => {
+      this.failedNameAttempts = 0;
+      this.cart.customerFirstName = acceptedName;
+      this.invalidateReadback();
+      return {
+        toolCallId,
+        name: "set_name",
+        ok: true,
+        data: {
+          customerFirstName: acceptedName,
+          message: `Got it, I have the order under ${acceptedName}.`,
+        },
+      };
+    };
+
+    const tryFallbackAfterTwoFailures = (): ToolExecutionResult | null => {
+      if (this.failedNameAttempts < 2 || context?.callerText === undefined) return null;
+      const words = context.callerText.trim().split(/\s+/).filter(Boolean);
+      const canFallback = Boolean(context.askedForName) || words.length <= 4;
+      if (!canFallback) return null;
+      const fallback = extractFallbackFirstWordFromSpeech(context.callerText);
+      if (!fallback) return null;
+      return saveAcceptedName(fallback);
+    };
+
     if (!isValidCustomerFirstName(cleaned)) {
+      if (context?.callerText !== undefined && context.askedForName) {
+        const fb = tryFallbackAfterTwoFailures();
+        if (fb) return fb;
+        this.failedNameAttempts++;
+      }
       const msg = "What name should I put the order under?";
       return {
         toolCallId,
@@ -1574,6 +1853,7 @@ export class OrderToolExecutor {
         data: { code: "NAME_REQUIRED", message: msg, error: msg },
       };
     }
+
     if (
       context?.callerText !== undefined &&
       !isNameSupportedByCallerSpeech(
@@ -1583,6 +1863,13 @@ export class OrderToolExecutor {
         context.askedForName
       )
     ) {
+      const isModalMay =
+        cleaned.toLowerCase() === "may" && /\bmay\s+(i|we|you)\b/i.test(context.callerText);
+      if (!isModalMay) {
+        const fb = tryFallbackAfterTwoFailures();
+        if (fb) return fb;
+        this.failedNameAttempts++;
+      }
       const msg = "What name should I put the order under?";
       return {
         toolCallId,
@@ -1591,17 +1878,8 @@ export class OrderToolExecutor {
         data: { code: "NAME_REQUIRED", message: msg, error: msg },
       };
     }
-    this.cart.customerFirstName = cleaned;
-    this.invalidateReadback();
-    return {
-      toolCallId,
-      name: "set_name",
-      ok: true,
-      data: {
-        customerFirstName: cleaned,
-        message: `Got it, I have the order under ${cleaned}.`,
-      },
-    };
+
+    return saveAcceptedName(cleaned);
   }
 
   private handleSetPickupTime(

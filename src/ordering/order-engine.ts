@@ -245,7 +245,7 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
   //    ask which burger instead of silently picking Cedar Classic Cheeseburger via its "burger" nickname).
   const categoryCandidates = findGenericCategoryCandidates(menu, qNorm);
   if (categoryCandidates.length >= 2) {
-    return { kind: "ambiguous", candidates: categoryCandidates.slice(0, 4) };
+    return { kind: "ambiguous", candidates: categoryCandidates };
   }
 
   // 3. Exact normalized name or spoken nickname
@@ -634,13 +634,16 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
     }
     if (resolved.kind === "ambiguous") {
       const names = resolved.candidates.map((c) => c.name);
+      const message =
+        names.length > 4
+          ? `Sure! A few favorites are the ${joinSpokenList(names.slice(0, 4), "or")} — which one sounds good, or want to hear the rest?`
+          : names.length >= 3
+            ? `Sure! We have the ${joinSpokenList(names, "or")} — which one sounds good?`
+            : `Did you mean ${joinSpokenList(names, "or")}?`;
       return {
         ok: false,
         code: "ITEM_AMBIGUOUS",
-        message:
-          names.length >= 3
-            ? `Sure! We have the ${joinSpokenList(names, "or")} — which one sounds good?`
-            : `Did you mean ${joinSpokenList(names, "or")}?`,
+        message,
         candidates: resolved.candidates.map((c) => ({ id: c.id, name: c.name })),
       };
     }

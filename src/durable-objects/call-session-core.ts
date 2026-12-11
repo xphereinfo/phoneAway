@@ -181,7 +181,8 @@ const SMALL_TALK_RECIPROCATION_REGEX =
 const SMALL_TALK_COMPLIMENT_REGEX =
   /\b(you'?re\s+(so\s+|really\s+|very\s+)?(nice|sweet|friendly|helpful|awesome|great|funny|polite|kind)|love\s+your\s+voice|you\s+sound\s+(nice|friendly|great|cheerful))\b/i;
 
-const SMALL_TALK_JOKE_REGEX = /\b(tell\s+me\s+a\s+joke|got\s+a\s+joke|make\s+me\s+laugh)\b/i;
+const SMALL_TALK_JOKE_REGEX =
+  /\b(tell\s+me\s+(?:a|another|one\s+more)\s+joke|got\s+(?:a|another)\s+joke|know\s+any\s+jokes|make\s+me\s+laugh)\b/i;
 
 export type SmallTalkKind =
   | "greeting"
@@ -309,9 +310,9 @@ function extractGenericCategoryOrderCandidates(
 }
 
 /**
- * Fix 2e: Detects when the assistant's previous message offered a menu category
- * (e.g. "Can I interest you in one of our other burgers?") so an affirmative reply like
- * "Yes. Please." lists items from THAT category instead of an unrelated dish.
+ * Fix 2e & Follow-up 5: Detects when the assistant's previous message offered a menu category
+ * (e.g. "Can I interest you in one of our other burgers?") and returns ALL available items in that
+ * category so replies either list all of them or honestly introduce "A few favorites are ...".
  */
 function detectOfferedCategoryInAssistantReply(
   assistantReply: string,
@@ -337,7 +338,6 @@ function detectOfferedCategoryInAssistantReply(
     if (!matched) continue;
     const available = menu.items
       .filter((i) => i.categoryId === cat.id && i.available && !i.is86)
-      .slice(0, 4)
       .map((i) => ({ id: i.id, name: i.name }));
     if (available.length >= 2) {
       return { categoryId: cat.id, categoryName: cat.name, items: available };
@@ -345,6 +345,54 @@ function detectOfferedCategoryInAssistantReply(
   }
   return null;
 }
+
+const OFFER_ACCEPTANCE_REGEX =
+  /\b(yes|yeah|yep|yup|sure|okay|ok|please|that\s+one|i'?ll\s+(take|try|get|do|have)\s+(that|it|one)|let'?s\s+(try|do)\s+(that|it)|sounds\s+(good|great|delicious|awesome)|go\s+ahead)\b/i;
+
+const OFFER_REJECTION_REGEX =
+  /\b(no|nope|nah|not\s+that|don'?t\s+want|something\s+else|instead|never\s*mind|cancel)\b/i;
+
+function isAffirmativeOfferAcceptance(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  if (OFFER_REJECTION_REGEX.test(cleaned)) return false;
+  return isAffirmativeReadbackReply(cleaned) || OFFER_ACCEPTANCE_REGEX.test(cleaned);
+}
+
+const GENERIC_CATEGORY_ONLY_WORDS = new Set([
+  "burger",
+  "burgers",
+  "hamburger",
+  "hamburgers",
+  "pizza",
+  "pizzas",
+  "salad",
+  "salads",
+  "sandwich",
+  "sandwiches",
+  "wrap",
+  "wraps",
+  "starter",
+  "starters",
+  "appetizer",
+  "appetizers",
+  "entree",
+  "entrees",
+  "side",
+  "sides",
+  "drink",
+  "drinks",
+  "beverage",
+  "beverages",
+  "dessert",
+  "desserts",
+  "with",
+  "and",
+  "the",
+  "one",
+  "house",
+  "classic",
+]);
 
 function joinNaturalOrList(names: string[]): string {
   const clean = names.map((s) => s.trim()).filter(Boolean);
@@ -545,6 +593,10 @@ export class CallSessionCore {
   private lastConfirmFailureCode: string | null = null;
   private consecutiveConfirmFailureCount = 0;
   private smallTalkTurns = 0;
+  private pendingCategoryMoreItems: {
+    categoryName: string;
+    items: Array<{ id: string; name: string }>;
+  } | null = null;
 
   private consecutiveLowConfidence = 0;
   private consecutiveLlmFailureTurns = 0;
@@ -1339,14 +1391,18 @@ export class CallSessionCore {
   }
 
   /**
-   * Fix 1, 2f, 2l: Prevents hallucinated `add_item` calls (like asking about Crispy Chicken Wings
-   * when the caller never mentioned wings). Returns true when:
+   * Fix 1, 2f, 2l & Follow-up 3: Prevents hallucinated `add_item` calls (including picking an
+   * item the assistant merely listed among multiple options). Returns true ONLY when:
    * - the requested item matches a pending item's missing modifier/side option (Fix 2l),
-   * - the item is already in the cart, pending selection, or recently discussed,
-   * - the assistant itself just offered that item in recent speech (Fix 2f), OR
-   * - the item matches recent caller speech (with synonym normalization, Fix 2d/2g).
+   * - the item is already in the cart or currently pending,
+   * - the assistant offered ONLY this single item in its last reply and the caller affirmed it
+   *   ("yes", "that one", "let's try that") (Fix 2f), OR
+   * - the caller named it or referenced a distinctive word of it (e.g. "the BBQ one").
    */
-  private isAddItemMentionedOrInContext(args: Record<string, unknown>): boolean {
+  private isAddItemMentionedOrInContext(
+    args: Record<string, unknown>,
+    currentCallerText: string
+  ): boolean {
     if (!this.activeMenu) return true;
     const rawItem = typeof args["item"] === "string" ? args["item"].trim() : "";
     if (!rawItem) return true;
@@ -1360,55 +1416,88 @@ export class CallSessionCore {
     if (resolved.kind !== "matched") return true; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
     const item = resolved.item;
 
-    // 1. Already in cart, pending choice, or recently discussed in this call
+    // 1. Already in cart or currently pending choice
     const cart = this.orderTools?.getCart();
     if (cart?.items.some((l) => l.itemRef === item.id)) return true;
     if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return true;
-    if (this.discussedItemIds.includes(item.id)) return true;
 
-    // 2. Fix 2f: Item the assistant itself just offered in recent turns counts as in-context
-    const recentAssistantText = normalizeMenuQuerySynonyms(
-      [
-        this.lastSpokenReply,
-        ...this.history
-          .filter((m) => m.role === "assistant" && typeof m.content === "string" && m.content.trim().length > 0)
-          .slice(-3)
-          .map((m) => m.content),
-      ].join(" ")
-    );
-    const itemNameNorm = normalizeMenuQuerySynonyms(item.name);
-    const rawNorm = normalizeMenuQuerySynonyms(rawItem);
-    if (
-      recentAssistantText &&
-      (recentAssistantText.includes(itemNameNorm) ||
-        (rawNorm.length >= 4 && recentAssistantText.includes(rawNorm)) ||
-        item.spokenNicknames.some(
-          (nick) => nick.length >= 4 && recentAssistantText.includes(normalizeMenuQuerySynonyms(nick))
-        ))
-    ) {
-      return true;
+    // 2. Fix 2f & Follow-up 3: If the assistant offered a SINGLE item in its last reply and the
+    //    caller affirmed it ("yes", "sure", "that one"), allow it. Merely listing multiple items
+    //    never makes an item chosen on its own.
+    const lastReplyNorm = normalizeMenuQuerySynonyms(this.lastSpokenReply);
+    if (lastReplyNorm && isAffirmativeOfferAcceptance(currentCallerText)) {
+      const itemsInLastReply = this.activeMenu.menu.items.filter((m) => {
+        const mName = normalizeMenuQuerySynonyms(m.name);
+        return mName.length >= 4 && lastReplyNorm.includes(mName);
+      });
+      if (itemsInLastReply.length === 1 && itemsInLastReply[0]!.id === item.id) {
+        return true;
+      }
     }
 
-    // 3. Check recent caller utterances for menu match or token/nickname overlap
+    // 3. Check caller utterances for explicit item name, non-generic nickname, or distinctive token
+    //    (e.g. "the BBQ one", "Double Smash", "margherita pizza", "wings")
     const combinedCallerText = normalizeMenuQuerySynonyms(this.recentCallerUtterances.join(" "));
     if (!combinedCallerText.trim()) return false;
 
-    const directMatches = searchMenu(this.activeMenu.menu, combinedCallerText, 8);
-    if (directMatches.some((m) => m.item.id === item.id && m.score >= 18)) {
-      return true;
-    }
-
-    if (combinedCallerText.includes(rawNorm) || combinedCallerText.includes(itemNameNorm)) {
+    const itemNameNorm = normalizeMenuQuerySynonyms(item.name);
+    const rawNorm = normalizeMenuQuerySynonyms(rawItem);
+    if (combinedCallerText.includes(itemNameNorm)) {
       return true;
     }
     if (
-      item.spokenNicknames.some(
-        (nick) => nick.length >= 3 && combinedCallerText.includes(normalizeMenuQuerySynonyms(nick))
-      )
+      rawNorm.length >= 4 &&
+      !GENERIC_CATEGORY_ONLY_WORDS.has(rawNorm) &&
+      combinedCallerText.includes(rawNorm)
     ) {
       return true;
     }
+    if (
+      item.spokenNicknames.some((nick) => {
+        const nNorm = normalizeMenuQuerySynonyms(nick);
+        if (nNorm.length < 3) return false;
+        const nTokens = nNorm.split(" ").filter(Boolean);
+        if (nTokens.every((t) => GENERIC_CATEGORY_ONLY_WORDS.has(t))) return false;
+        return combinedCallerText.includes(nNorm);
+      })
+    ) {
+      return true;
+    }
+
+    const callerWords = new Set(
+      combinedCallerText
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+        .flatMap((w) => (w.endsWith("s") && w.length > 3 ? [w, w.slice(0, -1)] : [w]))
+    );
+    const distinctiveTokens = itemNameNorm
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !GENERIC_CATEGORY_ONLY_WORDS.has(w))
+      .map((w) => (w.endsWith("s") && w.length > 3 ? w.slice(0, -1) : w));
+    if (distinctiveTokens.some((tok) => callerWords.has(tok))) {
+      return true;
+    }
+
     return false;
+  }
+
+  private formatCategoryListReply(
+    categoryName: string,
+    allItems: Array<{ id: string; name: string }>,
+    prefix = ""
+  ): string {
+    if (allItems.length <= 4) {
+      this.pendingCategoryMoreItems = null;
+      this.rememberDiscussedItemIds(allItems.map((i) => i.id));
+      return `${prefix}Sure thing! For ${categoryName.toLowerCase()}, we have the ${joinNaturalOrList(allItems.map((i) => i.name))} — which one sounds good?`;
+    }
+    const shown = allItems.slice(0, 4);
+    const rest = allItems.slice(4);
+    this.pendingCategoryMoreItems = { categoryName, items: rest };
+    this.rememberDiscussedItemIds(shown.map((i) => i.id));
+    return `${prefix}Sure thing! A few favorites for ${categoryName.toLowerCase()} are the ${joinNaturalOrList(shown.map((i) => i.name))} — which one sounds good, or want to hear the rest?`;
   }
 
   private buildSmallTalkReply(kind: SmallTalkKind, isPostConfirm: boolean): string {
@@ -1424,7 +1513,11 @@ export class CallSessionCore {
         case "compliment":
           return "Aww, thank you so much! Let me know if there's anything else I can help with.";
         case "joke":
-          return "Why did the burger go to the gym? To get better buns! Let me know if you need anything else.";
+          return this.pickVariedLine([
+            "Why did the burger go to the gym? To get better buns! Let me know if you need anything else.",
+            "What do you call a fake noodle? An impasta! Anything else I can help you with today?",
+            "Why don't eggs tell jokes? They'd crack each other up! Let me know if there's anything else I can help with.",
+          ]);
         case "greeting":
         case "reciprocation":
           return "Hey there! Is there anything else I can help with for your order?";
@@ -1469,7 +1562,11 @@ export class CallSessionCore {
           "That's so kind of you to say! What can I get started for you today?",
         ]);
       case "joke":
-        return "Why did the burger go to the gym? To get better buns! What can I get started for you?";
+        return this.pickVariedLine([
+          "Why did the burger go to the gym? To get better buns! What can I get started for you?",
+          "What do you call a fake noodle? An impasta! What sounds good to you today?",
+          "Why don't eggs tell jokes? They'd crack each other up! What can I get started for you?",
+        ]);
     }
   }
 
@@ -1737,25 +1834,50 @@ export class CallSessionCore {
     // Any non-small-talk turn resets the consecutive small-talk counter.
     this.smallTalkTurns = 0;
 
-    // Fix 2c: If a pending item is awaiting a choice and the caller explicitly rejects it
-    // ("I don't want this... I want a simple normal barbecue burger") or switches to a different dish,
-    // drop the pending item so the new request is handled cleanly.
+    // Follow-up 5: If we previously offered "want to hear the rest?" for a category and the caller
+    // says yes / "hear the rest", list the remaining available items in that category.
+    if (
+      this.pendingCategoryMoreItems &&
+      !this.orderTools?.isAwaitingReadbackConfirmation() &&
+      !this.orderTools?.getConfirmedOrder() &&
+      !this.orderTools?.getPendingItemSelection() &&
+      (isAffirmativeOfferAcceptance(redactedText) ||
+        /\b(hear\s+the\s+rest|the\s+rest|what\s+else|more)\b/i.test(redactedText))
+    ) {
+      const more = this.pendingCategoryMoreItems;
+      this.pendingCategoryMoreItems = null;
+      this.rememberDiscussedItemIds(more.items.map((i) => i.id));
+      const restReply = `The rest of our ${more.categoryName.toLowerCase()} are the ${joinNaturalOrList(more.items.map((i) => i.name))} — do any of those sound good?`;
+      await recordAndSpeakSimpleReply(restReply);
+      return;
+    }
+    this.pendingCategoryMoreItems = null;
+
+    // Fix 2c & Follow-up 2: Pending-item clearing.
+    // Never clear a pending item while its side is pending except on an explicit rejection
+    // (PENDING_REJECTION_REGEX). Side choices ("onion rings"), notes ("no onions on the burger"),
+    // and extra drinks/items ("add a lemonade") keep the pending burger intact!
     const activePending = this.orderTools?.getPendingItemSelection();
     if (activePending && this.orderTools) {
       const matchesPendingChoice = Boolean(this.orderTools.matchPendingMissingOption(redactedText));
-      if (!matchesPendingChoice) {
-        if (PENDING_REJECTION_REGEX.test(redactedText)) {
-          this.orderTools.clearPendingItemSelection();
-        } else if (this.activeMenu) {
+      const awaitingSide = activePending.missingGroupName?.toLowerCase().includes("side") ?? false;
+      if (PENDING_REJECTION_REGEX.test(redactedText) && !matchesPendingChoice) {
+        this.orderTools.clearPendingItemSelection();
+      } else if (!awaitingSide && !matchesPendingChoice && this.activeMenu) {
+        const isAdditiveOrNote =
+          /\b(also|plus|and\s+(?:a|an|some)|add\s+(?:a|an|some)|with\s+(?:a|an)|no\s+[a-z]|without\s+[a-z]|extra\s+[a-z]|light\s+[a-z]|hold\s+the)\b/i.test(
+            redactedText
+          );
+        if (!isAdditiveOrNote) {
           const topMatches = searchMenu(this.activeMenu.menu, redactedText, 2);
           const top = topMatches[0];
-          const awaitingSide = activePending.missingGroupName?.toLowerCase().includes("side") ?? false;
-          if (
-            top &&
-            top.score >= 35 &&
-            top.item.id !== activePending.itemId &&
-            !(awaitingSide && top.categoryName.toLowerCase() === "sides")
-          ) {
+          const topCatLower = top?.categoryName.toLowerCase() ?? "";
+          const isAddonCategory =
+            topCatLower === "sides" ||
+            topCatLower === "drinks" ||
+            topCatLower === "desserts" ||
+            topCatLower === "starters";
+          if (top && top.score >= 35 && top.item.id !== activePending.itemId && !isAddonCategory) {
             this.orderTools.clearPendingItemSelection();
           }
         }
@@ -1784,9 +1906,9 @@ export class CallSessionCore {
       return;
     }
 
-    // Fix 2e: If the assistant just offered a menu category (e.g. "Can I interest you in one of
-    // our other burgers?") and the caller replies affirmatively ("Yes. Please."), list items from
-    // THAT category instead of an unrelated item.
+    // Fix 2e & Follow-up 5: If the assistant just offered a menu category (e.g. "Can I interest you
+    // in one of our other burgers?") and the caller replies affirmatively ("Yes. Please."), list
+    // all available items if <= 4, or say "A few favorites are ..." and offer the rest.
     if (
       this.activeMenu &&
       !this.orderTools?.isAwaitingReadbackConfirmation() &&
@@ -1799,15 +1921,15 @@ export class CallSessionCore {
         this.activeMenu.menu
       );
       if (offered) {
-        this.rememberDiscussedItemIds(offered.items.map((i) => i.id));
-        const listReply = `Sure thing! For ${offered.categoryName.toLowerCase()}, we have the ${joinNaturalOrList(offered.items.map((i) => i.name))} — which one sounds good?`;
+        const listReply = this.formatCategoryListReply(offered.categoryName, offered.items);
         await recordAndSpeakSimpleReply(listReply);
         return;
       }
     }
 
-    // Fix 2b: Generic single-category order request (e.g. "I want to order a burger.") must ask
-    // which option the caller wants instead of silently picking one.
+    // Fix 2b & Follow-up 5: Generic single-category order request (e.g. "I want to order a burger.")
+    // must ask which option the caller wants instead of silently picking one, without implying a
+    // partial list is complete.
     if (
       this.activeMenu &&
       !this.orderTools?.getPendingItemSelection() &&
@@ -1818,9 +1940,14 @@ export class CallSessionCore {
         this.activeMenu.menu
       );
       if (genericCategory) {
-        this.rememberDiscussedItemIds(genericCategory.candidates.map((c) => c.id));
         const prefix = this.buildLeadingSmallTalkPrefix(redactedText);
-        const prompt = `${prefix}Sure! We have the ${joinNaturalOrList(genericCategory.candidates.map((c) => c.name))} — which one sounds good?`;
+        const firstItemCatId = this.activeMenu.menu.items.find(
+          (i) => i.id === genericCategory.candidates[0]?.id
+        )?.categoryId;
+        const catName =
+          this.activeMenu.menu.categories.find((c) => c.id === firstItemCatId)?.name ??
+          genericCategory.categoryWord;
+        const prompt = this.formatCategoryListReply(catName, genericCategory.candidates, prefix);
         await recordAndSpeakSimpleReply(prompt);
         return;
       }
@@ -1970,7 +2097,10 @@ export class CallSessionCore {
           }
 
           let result: Awaited<ReturnType<OrderToolExecutor["execute"]>>;
-          if (tc.name === "add_item" && !this.isAddItemMentionedOrInContext(tc.arguments ?? {})) {
+          if (
+            tc.name === "add_item" &&
+            !this.isAddItemMentionedOrInContext(tc.arguments ?? {}, redactedText)
+          ) {
             const msg = "Go right ahead, what would you like to order?";
             result = {
               toolCallId: tc.id,
@@ -2695,6 +2825,11 @@ export class CallSessionCore {
     }
     if (/[?!]$/.test(msg)) return `${leadingPrefix}${msg}`;
 
+    const stillPending = this.orderTools.getPendingItemSelection();
+    if (stillPending && stillPending.missingReason) {
+      return `${leadingPrefix}${msg} ${stillPending.missingReason}`;
+    }
+
     const followUp = this.pickVariedLine([
       "Anything else for you?",
       "Can I get you anything else?",
@@ -3122,6 +3257,8 @@ export class CallSessionCore {
           pending.missingGroupName?.toLowerCase().includes("side") &&
           !PENDING_REJECTION_REGEX.test(redactedText)
       );
+      const asksOnlySideChoice =
+        awaitingPendingSide && Boolean(this.orderTools?.matchPendingMissingOption(redactedText));
 
       const { systemPrompt, matchedItems } = buildMenuQaSystemPrompt(
         this.ctx.restaurant,
@@ -3130,7 +3267,7 @@ export class CallSessionCore {
         new Date(nowMs),
         {
           extraItemIds: extraIds,
-          includeSearchMatches: !isCheckoutTurn && !awaitingPendingSide,
+          includeSearchMatches: !isCheckoutTurn && !asksOnlySideChoice,
           maxSearchMatches: hasCartItems || pending ? 4 : 6,
           compactContext: hasCartItems || Boolean(pending),
         }
@@ -3146,7 +3283,7 @@ export class CallSessionCore {
             pending.missingGroupName
               ? `, missing=${pending.missingGroupName}: ${(pending.missingOptions ?? []).join(", ")}`
               : ""
-          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller rejects this item or asks for a different dish instead, drop it and handle their new request.`
+          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller adds a drink, extra item, or note (like "no onions"), add or note it alongside and keep "${pending.itemName}". Only drop it if the caller explicitly rejects it.`
         : "";
 
       const cartSummary = this.orderTools
