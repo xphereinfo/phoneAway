@@ -18,7 +18,12 @@ import {
 } from "../audio/mulaw.js";
 import { AudioRingBuffer } from "../audio/ring-buffer.js";
 import { extractSpokenPickupTime } from "../menu/hours.js";
-import { buildMenuQaSystemPrompt, extractFluxKeyterms, searchMenu } from "../menu/menu-search.js";
+import {
+  buildMenuQaSystemPrompt,
+  extractFluxKeyterms,
+  normalizeMenuQuerySynonyms,
+  searchMenu,
+} from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
 import { DeterministicOrderEngine, resolveMenuItem } from "../ordering/order-engine.js";
 import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor } from "../ordering/tools.js";
@@ -36,6 +41,7 @@ import {
 } from "../telemetry/metrics.js";
 import type { CallOutcome, Cart, ConfirmedOrder, Restaurant } from "../types/domain.js";
 import type { RuntimeConfig } from "../types/env.js";
+import type { MenuSnapshotV1 } from "../types/menu.js";
 import {
   groupSentencesForTts,
   splitFirstSentenceAndRest,
@@ -143,13 +149,210 @@ const ORDER_NUMBER_QUESTION_REGEX =
   /\b(order\s*number|confirmation\s*number|what\s+(is|was)\s+(my|the)\s+number|number\s+again)\b/i;
 
 const POST_CONFIRM_CLOSING_GOODBYE_REGEX =
-  /\b(goodbye|bye(\s+now)?|have\s+a\s+(good|great|nice)\s+(day|one|evening|night)|that'?s\s+(all|it|everything)|nothing\s+else|no\s+thanks|no,?\s+i'?m\s+good|all\s+set|take\s+care)\b/i;
+  /\b(goodbye|bye(\s+now)?|have\s+a\s+(good|great|nice)\s+(day|one|evening|night)|that'?s\s+(all|it|everything)|nothing\s+else|no[\s.,!]+(thanks|thank\s+you|i'?m\s+(good|all\s+set)|that'?s\s+(all|it|everything)|nothing)|nope[\s.,!]+(thanks|thank\s+you|i'?m\s+good)|all\s+set|take\s+care)\b|^\s*(no|nope|nah|nothing)[.!?\s]*$/i;
 
 const POST_CONFIRM_CLOSING_ACK_REGEX =
   /\b(that\s+sounds\s+(good|great|perfect)|sounds\s+(good|great|perfect)|thank\s+you|thanks|awesome|perfect|great|appreciate\s+it|wonderful|all\s+good|cool|okay|ok)\b/i;
 
 const YES_NO_QUESTION_REGEX =
   /\b(does\s+that|do\s+you|would\s+you|did\s+you|is\s+that|are\s+you|can\s+i|should\s+i|want\s+(me\s+to|to|one|any|some)|anything\s+else|sound\s+(right|good)|all\s+set|still\s+there|go\s+ahead|confirm|ready\s+to)\b/i;
+
+const PENDING_REJECTION_REGEX =
+  /\b(i\s+don'?t\s+want\s+(this|that|it|the)|don'?t\s+want\s+(this|that|it)|not\s+(this|that|a|the)\s+[a-z]|no,?\s+i\s+want|actually,?\s+i\s+want|never\s*mind|cancel\s+that|forget\s+that|something\s+else|instead)\b/i;
+
+const ASKING_PENDING_OPTIONS_REGEX =
+  /\b(what\s+(are|do\s+you\s+have|options?|sides?|dressings?|sauces?|temps?|temperatures?|sizes?)|which\s+(ones?|options?|sides?)|option(s)?\s+(on|for)\s+the\s+side|side\s+options?|one\s+of\s+the\s+option|what\s+comes\s+with|list\s+the\s+(options|sides))\b/i;
+
+const SMALL_TALK_ORDERING_BLOCKLIST_REGEX =
+  /\b(order|menu|pickup|pick\s*up|burger|cheeseburger|pizza|salad|fries|fry|wings|sandwich|wrap|pasta|drink|dessert|side|soup|steak|chicken|cheese|sauce|bacon|mushroom|onion|slaw|add|remove|change|cancel|confirm|hours|open|close|price|cost|allerg|ingredient|my\s+name\s+is|under\s+[a-z])\b/i;
+
+const SMALL_TALK_WEATHER_REGEX =
+  /\b(weather|rain(ing|y)?|snow(ing|y)?|cold|hot|freezing|warm|sunny|storm|windy|chilly|humid|nice\s+day\s+out|beautiful\s+day|crazy\s+out\s+there|outside\s+today)\b/i;
+
+const SMALL_TALK_HOW_ARE_YOU_REGEX =
+  /\b(how\s+(are\s+you|is\s+it\s+going|are\s+things|have\s+you\s+been|is\s+your\s+day)|how'?s\s+(it\s+going|your\s+day|everything|life|the\s+day)|what'?s\s+up|how\s+ya\s+doing|you\s+doing\s+okay)\b/i;
+
+const SMALL_TALK_GREETING_ONLY_REGEX =
+  /^(?:hi|hello|hey|hi\s+there|hey\s+there|hello\s+there|good\s+(?:morning|afternoon|evening)|howdy|greetings|yo)(?:\s+there)?[.!?\s]*$/i;
+
+const SMALL_TALK_RECIPROCATION_REGEX =
+  /^(?:i'?m\s+)?(?:doing\s+)?(?:pretty\s+|really\s+|very\s+|so\s+)?(?:good|great|well|fine|awesome|fantastic|alright|not\s+bad|hanging\s+in\s+there|can'?t\s+complain|busy|tired|hungry)(?:,?\s*(?:thanks|thank\s+you|too|as\s+well|myself))?[.!?\s]*$/i;
+
+const SMALL_TALK_COMPLIMENT_REGEX =
+  /\b(you'?re\s+(so\s+|really\s+|very\s+)?(nice|sweet|friendly|helpful|awesome|great|funny|polite|kind)|love\s+your\s+voice|you\s+sound\s+(nice|friendly|great|cheerful))\b/i;
+
+const SMALL_TALK_JOKE_REGEX = /\b(tell\s+me\s+a\s+joke|got\s+a\s+joke|make\s+me\s+laugh)\b/i;
+
+export type SmallTalkKind =
+  | "greeting"
+  | "how_are_you"
+  | "weather"
+  | "reciprocation"
+  | "compliment"
+  | "joke";
+
+/**
+ * Classifies pure small-talk utterances so they can be answered warmly in 1 short sentence
+ * with zero tool calls and zero LLM latency (Section 1 + Fix 2a).
+ * Never matches utterances that also mention food, menu items, ordering, or pickup times.
+ */
+export function classifySmallTalk(
+  text: string,
+  options: { allowReciprocation?: boolean } = {}
+): SmallTalkKind | null {
+  const cleaned = text.trim();
+  if (!cleaned) return null;
+  if (SMALL_TALK_ORDERING_BLOCKLIST_REGEX.test(cleaned)) return null;
+  if (extractSpokenPickupTime(cleaned) !== null) return null;
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length > 16) return null;
+
+  if (SMALL_TALK_JOKE_REGEX.test(cleaned)) return "joke";
+  if (SMALL_TALK_WEATHER_REGEX.test(cleaned)) return "weather";
+  if (SMALL_TALK_HOW_ARE_YOU_REGEX.test(cleaned)) return "how_are_you";
+  if (SMALL_TALK_COMPLIMENT_REGEX.test(cleaned)) return "compliment";
+  if (SMALL_TALK_GREETING_ONLY_REGEX.test(cleaned)) return "greeting";
+  if (options.allowReciprocation && SMALL_TALK_RECIPROCATION_REGEX.test(cleaned)) {
+    return "reciprocation";
+  }
+  return null;
+}
+
+/**
+ * Detects a friendly greeting or "how's it going?" prefix at the start of an utterance that
+ * ALSO places an order (e.g. "Hi, how's it going? Can I get a smash burger?"), so we can
+ * acknowledge it warmly before confirming or asking the item's required choice.
+ */
+export function extractLeadingSmallTalkPrefix(text: string): "how_are_you" | "greeting" | null {
+  const cleaned = text.trim();
+  if (!cleaned) return null;
+  if (
+    /^(?:(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))[\s,!.]*)?(?:how\s+(?:are\s+you|is\s+it\s+going|is\s+your\s+day)|how'?s\s+(?:it\s+going|your\s+day))\b/i.test(
+      cleaned
+    )
+  ) {
+    return "how_are_you";
+  }
+  if (/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))[\s,!.]+.{3,}/i.test(cleaned)) {
+    return "greeting";
+  }
+  return null;
+}
+
+const GENERIC_ORDER_FILLER_WORDS = new Set([
+  "hi",
+  "hello",
+  "hey",
+  "there",
+  "good",
+  "morning",
+  "afternoon",
+  "evening",
+  "how",
+  "hows",
+  "are",
+  "you",
+  "is",
+  "it",
+  "going",
+  "i",
+  "id",
+  "we",
+  "want",
+  "would",
+  "like",
+  "to",
+  "order",
+  "get",
+  "have",
+  "can",
+  "could",
+  "may",
+  "please",
+  "just",
+  "a",
+  "an",
+  "the",
+  "one",
+  "some",
+  "any",
+  "for",
+  "pickup",
+  "today",
+  "me",
+  "myself",
+  "grab",
+  "try",
+]);
+
+/**
+ * Fix 2b: Detects generic single-category order requests like "I want to order a burger."
+ * where the caller named only a broad category matching >= 2 available items.
+ */
+function extractGenericCategoryOrderCandidates(
+  text: string,
+  menu: MenuSnapshotV1
+): { categoryWord: string; candidates: Array<{ id: string; name: string }> } | null {
+  const tokens = normalizeMenuQuerySynonyms(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 0 && !GENERIC_ORDER_FILLER_WORDS.has(w));
+  if (tokens.length !== 1) return null;
+  const word = tokens[0]!;
+  const resolved = resolveMenuItem(menu, word);
+  if (resolved.kind !== "ambiguous" || resolved.candidates.length < 2) return null;
+  return {
+    categoryWord: word,
+    candidates: resolved.candidates.map((c) => ({ id: c.id, name: c.name })),
+  };
+}
+
+/**
+ * Fix 2e: Detects when the assistant's previous message offered a menu category
+ * (e.g. "Can I interest you in one of our other burgers?") so an affirmative reply like
+ * "Yes. Please." lists items from THAT category instead of an unrelated dish.
+ */
+function detectOfferedCategoryInAssistantReply(
+  assistantReply: string,
+  menu: MenuSnapshotV1
+): { categoryId: string; categoryName: string; items: Array<{ id: string; name: string }> } | null {
+  const trimmed = assistantReply.trim();
+  if (!trimmed) return null;
+  if (
+    !/\b(interest\s+you\s+in|one\s+of\s+our\s+(?:other\s+)?|other\s+(?:burgers?|pizzas?|salads?|sandwiches?|wraps?|sides?|drinks?|desserts?|starters?|entrees?)|like\s+to\s+(?:hear|see|try)\s+(?:our|some|the)|list\s+(?:our|the))\b/i.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  for (const cat of menu.categories) {
+    const catLower = cat.name.toLowerCase();
+    const catWords = catLower.split(/\s+&\s+|\s+/).filter((w) => w.length >= 4);
+    const matched = catWords.some((cw) => {
+      const singular = cw.endsWith("s") && cw.length > 4 ? cw.slice(0, -1) : cw;
+      return new RegExp(`\\b(${cw}|${singular}s?)\\b`, "i").test(lower);
+    });
+    if (!matched) continue;
+    const available = menu.items
+      .filter((i) => i.categoryId === cat.id && i.available && !i.is86)
+      .slice(0, 4)
+      .map((i) => ({ id: i.id, name: i.name }));
+    if (available.length >= 2) {
+      return { categoryId: cat.id, categoryName: cat.name, items: available };
+    }
+  }
+  return null;
+}
+
+function joinNaturalOrList(names: string[]): string {
+  const clean = names.map((s) => s.trim()).filter(Boolean);
+  if (clean.length === 0) return "";
+  if (clean.length === 1) return clean[0]!;
+  if (clean.length === 2) return `${clean[0]} or ${clean[1]}`;
+  return `${clean.slice(0, -1).join(", ")}, or ${clean[clean.length - 1]}`;
+}
 
 const SHORT_CUTOFF_FRAGMENT_PATTERNS: RegExp[] = [
   /^(can|could|would|will|do|did|does|may|might|should)\s+(you|i|we|they)$/i,
@@ -341,6 +544,7 @@ export class CallSessionCore {
   private fallbackRotation = 0;
   private lastConfirmFailureCode: string | null = null;
   private consecutiveConfirmFailureCount = 0;
+  private smallTalkTurns = 0;
 
   private consecutiveLowConfidence = 0;
   private consecutiveLlmFailureTurns = 0;
@@ -1135,14 +1339,22 @@ export class CallSessionCore {
   }
 
   /**
-   * Fix 1: Prevents hallucinated `add_item` calls (like asking about Crispy Chicken Wings when the
-   * caller never mentioned wings). Returns true when the requested item is already in the cart,
-   * pending selection, recently discussed via `search_menu`, or matched in recent caller speech.
+   * Fix 1, 2f, 2l: Prevents hallucinated `add_item` calls (like asking about Crispy Chicken Wings
+   * when the caller never mentioned wings). Returns true when:
+   * - the requested item matches a pending item's missing modifier/side option (Fix 2l),
+   * - the item is already in the cart, pending selection, or recently discussed,
+   * - the assistant itself just offered that item in recent speech (Fix 2f), OR
+   * - the item matches recent caller speech (with synonym normalization, Fix 2d/2g).
    */
   private isAddItemMentionedOrInContext(args: Record<string, unknown>): boolean {
     if (!this.activeMenu) return true;
     const rawItem = typeof args["item"] === "string" ? args["item"].trim() : "";
     if (!rawItem) return true;
+
+    // Fix 2l: Allow a side/modifier choice (e.g. "Crispy Onion Rings") when a pending item is awaiting it
+    if (this.orderTools?.matchPendingMissingOption(rawItem)) {
+      return true;
+    }
 
     const resolved = resolveMenuItem(this.activeMenu.menu, rawItem);
     if (resolved.kind !== "matched") return true; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
@@ -1154,8 +1366,31 @@ export class CallSessionCore {
     if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return true;
     if (this.discussedItemIds.includes(item.id)) return true;
 
-    // 2. Check recent caller utterances for menu match or token/nickname overlap
-    const combinedCallerText = this.recentCallerUtterances.join(" ").toLowerCase();
+    // 2. Fix 2f: Item the assistant itself just offered in recent turns counts as in-context
+    const recentAssistantText = normalizeMenuQuerySynonyms(
+      [
+        this.lastSpokenReply,
+        ...this.history
+          .filter((m) => m.role === "assistant" && typeof m.content === "string" && m.content.trim().length > 0)
+          .slice(-3)
+          .map((m) => m.content),
+      ].join(" ")
+    );
+    const itemNameNorm = normalizeMenuQuerySynonyms(item.name);
+    const rawNorm = normalizeMenuQuerySynonyms(rawItem);
+    if (
+      recentAssistantText &&
+      (recentAssistantText.includes(itemNameNorm) ||
+        (rawNorm.length >= 4 && recentAssistantText.includes(rawNorm)) ||
+        item.spokenNicknames.some(
+          (nick) => nick.length >= 4 && recentAssistantText.includes(normalizeMenuQuerySynonyms(nick))
+        ))
+    ) {
+      return true;
+    }
+
+    // 3. Check recent caller utterances for menu match or token/nickname overlap
+    const combinedCallerText = normalizeMenuQuerySynonyms(this.recentCallerUtterances.join(" "));
     if (!combinedCallerText.trim()) return false;
 
     const directMatches = searchMenu(this.activeMenu.menu, combinedCallerText, 8);
@@ -1163,14 +1398,93 @@ export class CallSessionCore {
       return true;
     }
 
-    const rawNorm = rawItem.toLowerCase();
-    if (combinedCallerText.includes(rawNorm) || combinedCallerText.includes(item.name.toLowerCase())) {
+    if (combinedCallerText.includes(rawNorm) || combinedCallerText.includes(itemNameNorm)) {
       return true;
     }
-    if (item.spokenNicknames.some((nick) => nick.length >= 3 && combinedCallerText.includes(nick.toLowerCase()))) {
+    if (
+      item.spokenNicknames.some(
+        (nick) => nick.length >= 3 && combinedCallerText.includes(normalizeMenuQuerySynonyms(nick))
+      )
+    ) {
       return true;
     }
     return false;
+  }
+
+  private buildSmallTalkReply(kind: SmallTalkKind, isPostConfirm: boolean): string {
+    if (isPostConfirm) {
+      switch (kind) {
+        case "how_are_you":
+          return this.pickVariedLine([
+            "I'm doing great, thanks for asking! Enjoy your meal, and let me know if you need anything else.",
+            "Doing wonderfully, thanks! Anything else I can help you with today?",
+          ]);
+        case "weather":
+          return "Hope it's treating you well! Let me know if there's anything else I can help with.";
+        case "compliment":
+          return "Aww, thank you so much! Let me know if there's anything else I can help with.";
+        case "joke":
+          return "Why did the burger go to the gym? To get better buns! Let me know if you need anything else.";
+        case "greeting":
+        case "reciprocation":
+          return "Hey there! Is there anything else I can help with for your order?";
+      }
+    }
+
+    const turnIndex = this.smallTalkTurns;
+    switch (kind) {
+      case "greeting":
+        return this.pickVariedLine([
+          "Hi there! What can I get started for you?",
+          "Hey there! I'm right here — what can I get started for you today?",
+          "Hello! What can I get for you today?",
+        ]);
+      case "how_are_you":
+        if (turnIndex === 0) {
+          return this.pickVariedLine([
+            "I'm doing great, thanks for asking! How about you?",
+            "Doing great today, thanks for asking! How's your day going?",
+          ]);
+        }
+        return this.pickVariedLine([
+          "Doing well, thanks! Whenever you're ready, what can I get started for you?",
+          "I'm doing great! What can I get started for your order today?",
+        ]);
+      case "weather":
+        if (turnIndex === 0) {
+          return "Hope it's treating you well! What can I get started for you today?";
+        }
+        return "Hope it's treating you well! Whenever you're ready, what can I get started for you?";
+      case "reciprocation":
+        if (turnIndex <= 1) {
+          return this.pickVariedLine([
+            "Glad to hear it! What can I get started for you?",
+            "Awesome to hear! What sounds good to you today?",
+          ]);
+        }
+        return "So glad to hear it! Whenever you're ready, what can I get started for your order?";
+      case "compliment":
+        return this.pickVariedLine([
+          "Aww, thanks so much! What can I get started for you?",
+          "That's so kind of you to say! What can I get started for you today?",
+        ]);
+      case "joke":
+        return "Why did the burger go to the gym? To get better buns! What can I get started for you?";
+    }
+  }
+
+  private buildLeadingSmallTalkPrefix(text: string): string {
+    const prefixKind = extractLeadingSmallTalkPrefix(text);
+    if (prefixKind === "how_are_you") {
+      return this.pickVariedLine([
+        "Doing great, thanks for asking! ",
+        "I'm doing great, thanks! ",
+      ]);
+    }
+    if (prefixKind === "greeting") {
+      return this.pickVariedLine(["Hi there! ", "Hey there! "]);
+    }
+    return "";
   }
 
   private async runCallerTurn(
@@ -1328,6 +1642,7 @@ export class CallSessionCore {
       this.orderTools.isAwaitingReadbackConfirmation() &&
       isAffirmativeReadbackReply(redactedText)
     ) {
+      this.smallTalkTurns = 0;
       try {
         const confirmRes = await this.orderTools.execute(
           {
@@ -1358,17 +1673,28 @@ export class CallSessionCore {
       }
     }
 
-    // Conversation fast-path B (Fix 5): After an order is confirmed, answer closing remarks like
-    // "That sounds good", "Thanks", or "No, that's all" warmly without repeating "Order number N is already confirmed."
+    // Conversation fast-path B (Fix 5, 2i & Section 1 post-confirm small talk):
+    // After an order is confirmed, answer small talk warmly, treat "No. Thank you." as a goodbye
+    // and end the call, and handle "That sounds good" / "Thanks" without repeating the order number.
     if (
       this.orderTools?.getConfirmedOrder() &&
       !ORDER_NUMBER_QUESTION_REGEX.test(redactedText) &&
       !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
       !this.hasStrongMenuItemMatch(redactedText)
     ) {
+      const postConfirmSmallTalk = classifySmallTalk(redactedText, { allowReciprocation: false });
+      if (postConfirmSmallTalk) {
+        const reply = this.buildSmallTalkReply(postConfirmSmallTalk, true);
+        this.smallTalkTurns++;
+        await recordAndSpeakSimpleReply(reply);
+        return;
+      }
       const words = redactedText.split(/\s+/).filter(Boolean);
       if (POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(redactedText) && words.length <= 10) {
-        const goodbye = `Thanks for calling ${this.ctx.restaurant.name}! Have a great day.`;
+        const goodbye = this.pickVariedLine([
+          `Thanks so much for calling ${this.ctx.restaurant.name}! Have a great day.`,
+          `You're all set — thanks for calling ${this.ctx.restaurant.name}, and have a great day!`,
+        ]);
         const playback = await recordAndSpeakSimpleReply(goodbye);
         await this.closeSocketAfterAudioDrains("end_call", playback, { cancelOnBargeIn: true });
         return;
@@ -1384,6 +1710,122 @@ export class CallSessionCore {
       }
     }
 
+    // Conversation fast-path S (Section 1 & Fix 2a): Pure small talk (greetings, "how are you",
+    // weather, compliments, jokes, or reply to "How about you?") answered warmly in 1 short sentence
+    // with zero tool calls and zero LLM latency (bypassed if recovering from an LLM outage).
+    const askedHowAboutYou =
+      this.smallTalkTurns > 0 || /\b(how\s+about\s+you|how'?s\s+your\s+day)\b/i.test(this.lastSpokenReply);
+    const askedForNameNow = /\bname\b/i.test(this.lastSpokenReply);
+    if (
+      this.consecutiveLlmFailureTurns === 0 &&
+      !this.orderTools?.isAwaitingReadbackConfirmation() &&
+      !askedForNameNow &&
+      !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
+      !this.hasStrongMenuItemMatch(redactedText)
+    ) {
+      const smallTalkKind = classifySmallTalk(redactedText, {
+        allowReciprocation: askedHowAboutYou,
+      });
+      if (smallTalkKind) {
+        const reply = this.buildSmallTalkReply(smallTalkKind, false);
+        this.smallTalkTurns++;
+        await recordAndSpeakSimpleReply(reply);
+        return;
+      }
+    }
+
+    // Any non-small-talk turn resets the consecutive small-talk counter.
+    this.smallTalkTurns = 0;
+
+    // Fix 2c: If a pending item is awaiting a choice and the caller explicitly rejects it
+    // ("I don't want this... I want a simple normal barbecue burger") or switches to a different dish,
+    // drop the pending item so the new request is handled cleanly.
+    const activePending = this.orderTools?.getPendingItemSelection();
+    if (activePending && this.orderTools) {
+      const matchesPendingChoice = Boolean(this.orderTools.matchPendingMissingOption(redactedText));
+      if (!matchesPendingChoice) {
+        if (PENDING_REJECTION_REGEX.test(redactedText)) {
+          this.orderTools.clearPendingItemSelection();
+        } else if (this.activeMenu) {
+          const topMatches = searchMenu(this.activeMenu.menu, redactedText, 2);
+          const top = topMatches[0];
+          const awaitingSide = activePending.missingGroupName?.toLowerCase().includes("side") ?? false;
+          if (
+            top &&
+            top.score >= 35 &&
+            top.item.id !== activePending.itemId &&
+            !(awaitingSide && top.categoryName.toLowerCase() === "sides")
+          ) {
+            this.orderTools.clearPendingItemSelection();
+          }
+        }
+      }
+    }
+
+    // Fix 2k: When a pending item is awaiting a required choice (e.g. Choice of Side on a burger)
+    // and the caller asks for the options ("Could you add one of the option on the sides"),
+    // list ONLY the pending item's options briefly instead of standalone Sides.
+    const currentPending = this.orderTools?.getPendingItemSelection();
+    if (
+      currentPending &&
+      currentPending.missingOptions &&
+      currentPending.missingOptions.length > 0 &&
+      ASKING_PENDING_OPTIONS_REGEX.test(redactedText) &&
+      !this.orderTools?.matchPendingMissingOption(redactedText)
+    ) {
+      const grpLower = (currentPending.missingGroupName ?? "options").toLowerCase();
+      const label = grpLower.includes("side")
+        ? "side"
+        : grpLower.includes("cook temp")
+          ? "cook temperature"
+          : grpLower;
+      const optionsReply = `For the ${label} with the ${currentPending.itemName}, we have ${joinNaturalOrList(currentPending.missingOptions)}. Which one sounds good?`;
+      await recordAndSpeakSimpleReply(optionsReply);
+      return;
+    }
+
+    // Fix 2e: If the assistant just offered a menu category (e.g. "Can I interest you in one of
+    // our other burgers?") and the caller replies affirmatively ("Yes. Please."), list items from
+    // THAT category instead of an unrelated item.
+    if (
+      this.activeMenu &&
+      !this.orderTools?.isAwaitingReadbackConfirmation() &&
+      !this.orderTools?.getConfirmedOrder() &&
+      !this.orderTools?.getPendingItemSelection() &&
+      isAffirmativeReadbackReply(redactedText)
+    ) {
+      const offered = detectOfferedCategoryInAssistantReply(
+        this.lastSpokenReply,
+        this.activeMenu.menu
+      );
+      if (offered) {
+        this.rememberDiscussedItemIds(offered.items.map((i) => i.id));
+        const listReply = `Sure thing! For ${offered.categoryName.toLowerCase()}, we have the ${joinNaturalOrList(offered.items.map((i) => i.name))} — which one sounds good?`;
+        await recordAndSpeakSimpleReply(listReply);
+        return;
+      }
+    }
+
+    // Fix 2b: Generic single-category order request (e.g. "I want to order a burger.") must ask
+    // which option the caller wants instead of silently picking one.
+    if (
+      this.activeMenu &&
+      !this.orderTools?.getPendingItemSelection() &&
+      !CALLER_MENU_QUESTION_REGEX.test(redactedText)
+    ) {
+      const genericCategory = extractGenericCategoryOrderCandidates(
+        redactedText,
+        this.activeMenu.menu
+      );
+      if (genericCategory) {
+        this.rememberDiscussedItemIds(genericCategory.candidates.map((c) => c.id));
+        const prefix = this.buildLeadingSmallTalkPrefix(redactedText);
+        const prompt = `${prefix}Sure! We have the ${joinNaturalOrList(genericCategory.candidates.map((c) => c.name))} — which one sounds good?`;
+        await recordAndSpeakSimpleReply(prompt);
+        return;
+      }
+    }
+
     // Conversation fast-path C (Fix 1): When the caller says they want to place a pickup order or
     // says they know what they want (without naming a menu item yet), ask what they'd like to order —
     // never offer to read the menu unprompted and never invent an unmentioned item.
@@ -1395,12 +1837,13 @@ export class CallSessionCore {
       !this.hasStrongMenuItemMatch(redactedText) &&
       (PICKUP_ORDER_INTENT_REGEX.test(redactedText) || KNOW_WHAT_I_WANT_REGEX.test(redactedText))
     ) {
+      const prefix = this.buildLeadingSmallTalkPrefix(redactedText);
       const opener = this.pickVariedLine([
-        "Sure, what would you like to order?",
+        "Sure thing, what would you like to order?",
         "Go right ahead, what can I get started for you?",
         "Of course, what would you like to order today?",
       ]);
-      await recordAndSpeakSimpleReply(opener);
+      await recordAndSpeakSimpleReply(`${prefix}${opener}`);
       return;
     }
 
@@ -1544,6 +1987,8 @@ export class CallSessionCore {
               result = await this.orderTools.execute(tc, {
                 turnId: callerSeq,
                 callerText: redactedText,
+                recentCallerText: this.recentCallerUtterances.join(" "),
+                askedForName: /\bname\b/i.test(this.lastSpokenReply),
               });
             } catch (toolErr) {
               const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
@@ -2126,10 +2571,17 @@ export class CallSessionCore {
             ? firstFail.data["error"].trim()
             : "";
       if (rawMsg) {
+        const prefix =
+          firstFail.name === "add_item" &&
+          (firstFail.data["code"] === "MISSING_REQUIRED_MODIFIER" ||
+            firstFail.data["code"] === "SIZE_REQUIRED" ||
+            firstFail.data["code"] === "ITEM_AMBIGUOUS")
+            ? this.buildLeadingSmallTalkPrefix(callerText)
+            : "";
         if (firstFail.name === "set_pickup_time" && !/[?!]$/.test(rawMsg)) {
           return `${rawMsg} What time works for you?`;
         }
-        return rawMsg;
+        return `${prefix}${rawMsg}`;
       }
       return this.orderTools.getMissingCheckoutDetailPrompt(nowMs).message;
     }
@@ -2183,6 +2635,8 @@ export class CallSessionCore {
       }
     }
 
+    const leadingPrefix = this.buildLeadingSmallTalkPrefix(callerText);
+
     // Summarize successful add_item / change_item / remove_item / set_pickup_time / set_name cleanly
     const addedLines = nonDedupResults
       .filter((r) => r.name === "add_item" && r.data["addedLine"])
@@ -2210,12 +2664,13 @@ export class CallSessionCore {
         parts.length === 2
           ? `${parts[0]} and ${parts[1]}`
           : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+      const ack = this.pickVariedLine(["Got it, I added", "You got it, I added", "Sure thing, I added"]);
       const followUp = this.pickVariedLine([
         "Anything else for you?",
-        "Can I get you anything else?",
-        "What else can I add?",
+        "Can I grab you anything else?",
+        "What else sounds good?",
       ]);
-      return `Got it, I added ${summary}. ${followUp}`;
+      return `${leadingPrefix}${ack} ${summary}. ${followUp}`;
     }
 
     // Prefer the primary non-deduplicated cart-mutation message if add_item + set_name ran together.
@@ -2227,17 +2682,26 @@ export class CallSessionCore {
         : nonDedupResults[nonDedupResults.length - 1]) ?? nonDedupResults[nonDedupResults.length - 1];
     if (!primary) return null;
 
-    const msg = typeof primary.data["message"] === "string" ? primary.data["message"].trim() : "";
+    let msg = typeof primary.data["message"] === "string" ? primary.data["message"].trim() : "";
     if (!msg) return null;
-    if (/[?!]$/.test(msg)) return msg;
+    if (primary.name === "add_item" && msg.startsWith("Got it, I added ")) {
+      const rest = msg.slice("Got it, I added ".length);
+      const opener = this.pickVariedLine([
+        "Got it, I added ",
+        "Sure thing, I added ",
+        "You got it, I've got ",
+      ]);
+      msg = `${opener}${rest}`;
+    }
+    if (/[?!]$/.test(msg)) return `${leadingPrefix}${msg}`;
 
     const followUp = this.pickVariedLine([
       "Anything else for you?",
       "Can I get you anything else?",
-      "What else can I add?",
+      "What else can I grab for you?",
       "Anything else you'd like to add?",
     ]);
-    return `${msg} ${followUp}`;
+    return `${leadingPrefix}${msg} ${followUp}`;
   }
 
   /**
@@ -2653,6 +3117,12 @@ export class CallSessionCore {
         }
       }
 
+      const awaitingPendingSide = Boolean(
+        pending &&
+          pending.missingGroupName?.toLowerCase().includes("side") &&
+          !PENDING_REJECTION_REGEX.test(redactedText)
+      );
+
       const { systemPrompt, matchedItems } = buildMenuQaSystemPrompt(
         this.ctx.restaurant,
         this.activeMenu.menu,
@@ -2660,7 +3130,7 @@ export class CallSessionCore {
         new Date(nowMs),
         {
           extraItemIds: extraIds,
-          includeSearchMatches: !isCheckoutTurn,
+          includeSearchMatches: !isCheckoutTurn && !awaitingPendingSide,
           maxSearchMatches: hasCartItems || pending ? 4 : 6,
           compactContext: hasCartItems || Boolean(pending),
         }
@@ -2676,7 +3146,7 @@ export class CallSessionCore {
             pending.missingGroupName
               ? `, missing=${pending.missingGroupName}: ${(pending.missingOptions ?? []).join(", ")}`
               : ""
-          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers — do NOT switch to a different menu item.`
+          }). When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller rejects this item or asks for a different dish instead, drop it and handle their new request.`
         : "";
 
       const cartSummary = this.orderTools

@@ -15,12 +15,19 @@ const STOP_WORDS = new Set([
   "the",
   "do",
   "you",
+  "youre",
   "have",
   "what",
   "whats",
   "is",
   "are",
+  "am",
+  "was",
+  "were",
+  "be",
+  "been",
   "how",
+  "hows",
   "much",
   "for",
   "of",
@@ -30,7 +37,19 @@ const STOP_WORDS = new Set([
   "to",
   "get",
   "can",
+  "cant",
   "i",
+  "im",
+  "id",
+  "ive",
+  "we",
+  "they",
+  "it",
+  "its",
+  "this",
+  "that",
+  "thats",
+  "my",
   "please",
   "tell",
   "me",
@@ -41,11 +60,66 @@ const STOP_WORDS = new Set([
   "cost",
   "any",
   "some",
+  "so",
+  "very",
+  "really",
+  "just",
+  "too",
+  "hi",
+  "hey",
+  "hello",
+  "thanks",
+  "thank",
+  "good",
+  "great",
+  "nice",
+  "fine",
+  "well",
+  "pretty",
+  "today",
+  "there",
+  "here",
+  "not",
+  "no",
+  "yes",
+  "dont",
 ]);
+
+/**
+ * Normalizes common spoken menu synonyms and frequent telephony STT confusions so
+ * "barbecue burger", "spooky barbecue burger", and "mushroom switch burger" resolve cleanly
+ * across both `searchMenu` and `resolveMenuItem` (Fix 2d & 2g).
+ */
+export function normalizeMenuQuerySynonyms(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/\b(?:barbeque|barbecue|bar-b-q|bar\s+b\s+q)\b/gi, "bbq")
+    .replace(/\bsmokey\b/gi, "smoky")
+    .replace(/\bspooky(?=\s+(?:bbq|burger|chicken|bacon|pizza|wings|sauce))/gi, "smoky")
+    .replace(/\b(mushroom\s+)switch\b/gi, "$1swiss")
+    .replace(/\bswitch(?=\s+(?:burger|cheese|melt|patty))/gi, "swiss")
+    .replace(/\bchickn\b/gi, "chicken")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Strips explicit negative exclusions like ", not a cheeseburger" so search scoring focuses on
+ * what the caller actually wants ("barbecue burger") instead of what they rejected (Fix 2c & 2d).
+ */
+function stripNegatedMenuClauses(text: string): string {
+  const stripped = text
+    .replace(/(?:,\s*|\s+)not\s+(?:a|an|the)\s+[a-z0-9\s'-]{2,35}/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || text;
+}
 
 function tokenize(text: string): string[] {
   return text
     .toLowerCase()
+    .replace(/'/g, "")
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
@@ -60,20 +134,21 @@ export function searchMenu(
   query: string,
   limit = 8
 ): MenuSearchMatch[] {
-  const normalizedQuery = query.trim().toLowerCase();
+  const normalizedQuery = stripNegatedMenuClauses(normalizeMenuQuerySynonyms(query));
   if (!normalizedQuery) return [];
 
   const categoryById = new Map(menu.categories.map((c) => [c.id, c.name]));
   const queryTokens = tokenize(normalizedQuery);
+  const meaningfulTokens = queryTokens.filter((t) => t.length >= 3);
 
   const matches: MenuSearchMatch[] = [];
 
   for (const item of menu.items) {
     const categoryName = categoryById.get(item.categoryId) ?? "";
-    const nameLower = item.name.toLowerCase();
-    const descLower = item.description.toLowerCase();
+    const nameLower = normalizeMenuQuerySynonyms(item.name);
+    const descLower = normalizeMenuQuerySynonyms(item.description);
     const catLower = categoryName.toLowerCase();
-    const nicknamesLower = item.spokenNicknames.map((n) => n.toLowerCase());
+    const nicknamesLower = item.spokenNicknames.map((n) => normalizeMenuQuerySynonyms(n));
     const dietaryLower = item.dietaryTags.map((t) => t.toLowerCase());
 
     let score = 0;
@@ -93,13 +168,23 @@ export function searchMenu(
       score += 60;
     }
 
-    // Category match (e.g. "what pizzas do you have?")
-    if (catLower && queryTokens.some((t) => catLower.includes(t) || t.includes(catLower.split(" ")[0]!))) {
-      score += 25;
+    // Category match (e.g. "what burgers do you have?", "barbecue burger")
+    if (
+      catLower &&
+      meaningfulTokens.some((t) => {
+        const singular = t.endsWith("s") && t.length > 3 ? t.slice(0, -1) : t;
+        return (
+          catLower.includes(t) ||
+          catLower.includes(singular) ||
+          t.includes(catLower.split(" ")[0]!)
+        );
+      })
+    ) {
+      score += 35;
     }
 
     // Token-level overlap across name, nicknames, dietary tags, and description
-    for (const token of queryTokens) {
+    for (const token of meaningfulTokens) {
       const singular = token.endsWith("s") && token.length > 3 ? token.slice(0, -1) : token;
       if (nameLower.includes(token) || nameLower.includes(singular)) {
         score += 20;
@@ -329,11 +414,11 @@ export function buildMenuQaSystemPrompt(
     : `Closed now (today: ${hours.spokenTodayHours}); offer a scheduled pickup during open hours.`;
 
   const systemPrompt = [
-    `You are the warm, concise phone assistant for ${restaurant.name}.`,
-    `Speak naturally in 1–2 short sentences with contractions; never output JSON, markdown, bullets, reasoning, or placeholders.`,
+    `Friendly counter staff for ${restaurant.name}. Keep a warm, natural tone all call ("Sure thing", "You got it"), varied 1–2 sentence replies with contractions; no JSON, markdown, reasoning, or placeholders.`,
+    `Small talk: reply warmly in 1 sentence to greetings, "how are you", weather, compliments, or jokes, reciprocate, then ease into ordering; never invent weather/events/names or call tools.`,
     `Hours: ${openLine} Categories: ${categoryList}.`,
-    `Ordering steps: (1) If caller wants to order or knows what they want, ask what they'd like (don't offer the menu unless asked; never add/ask about unmentioned items); (2) take items and ask missing required choices (never guess defaults), and save "extra sauce"/"no onions" as change_item(note); (3) ask real first name (set_name, never a placeholder); (4) ask pickup time (set_pickup_time); (5) call read_back only after name is known; (6) call confirm_order only after yes; (7) after confirm, answer "thanks"/"sounds good" warmly without repeating the order number unless asked; never call end_call on an unconfirmed draft unless caller cancels/hangs up.`,
-    `Rules: Quote only MENU CONTEXT items/prices (no invented items/math). Speak prices as written. Never claim a name, time, note, or order succeeded unless the tool returned ok:true. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup only (no card numbers). Allergies: read listed text and add: "${ALLERGY_POLICY_LINE}"`,
+    `Ordering steps: (1) Ask what they'd like (don't offer menu unprompted; no unmentioned items; for a broad category like "burger", list options and ask); (2) add items and ask missing required choices — never guess cook temp, side, or note; save "extra sauce"/"no onions" via change_item(note); (3) set_name only if spoken; (4) set_pickup_time; (5) read_back once name is known; (6) confirm_order only after yes; (7) after confirm, warm goodbye on "no, thank you" (no order number unless asked); never end_call on unconfirmed draft unless they cancel.`,
+    `Rules: Use only MENU CONTEXT items/prices (spoken as written, no math). Never claim tool success unless ok:true. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup. Allergies: read listed text + "${ALLERGY_POLICY_LINE}"`,
     `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,
   ].join("\n");

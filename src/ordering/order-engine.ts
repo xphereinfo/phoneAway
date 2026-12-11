@@ -3,7 +3,7 @@ import type {
   ItemValidationResult,
   OrderingEngineAdapter,
 } from "../adapters/ordering-engine.js";
-import { searchMenu } from "../menu/menu-search.js";
+import { normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type {
   Cart,
@@ -120,7 +120,80 @@ function formatMissingModifierQuestion(
 }
 
 function norm(s: string): string {
-  return s.trim().toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ");
+  return normalizeMenuQuerySynonyms(s)
+    .replace(/[^a-z0-9\s]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function singularizeWord(w: string): string {
+  if (w.endsWith("ies") && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith("es") && w.length > 4 && /(?:ch|sh|x|z|s)es$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith("s") && w.length > 3 && !w.endsWith("ss")) return w.slice(0, -1);
+  return w;
+}
+
+function singularizePhrase(s: string): string {
+  return norm(s)
+    .split(" ")
+    .filter(Boolean)
+    .map(singularizeWord)
+    .join(" ");
+}
+
+const GENERIC_CATEGORY_ALIASES: Record<string, string[]> = {
+  burger: ["burgers"],
+  burgers: ["burgers"],
+  hamburger: ["burgers"],
+  hamburgers: ["burgers"],
+  pizza: ["pizzas"],
+  pizzas: ["pizzas"],
+  salad: ["salads"],
+  salads: ["salads"],
+  sandwich: ["sandwiches"],
+  sandwiches: ["sandwiches"],
+  wrap: ["wraps", "sandwiches"],
+  wraps: ["wraps", "sandwiches"],
+  starter: ["starters"],
+  starters: ["starters"],
+  appetizer: ["starters", "appetizers"],
+  appetizers: ["starters", "appetizers"],
+  entree: ["entrees"],
+  entrees: ["entrees"],
+  side: ["sides"],
+  sides: ["sides"],
+  drink: ["drinks", "beverages"],
+  drinks: ["drinks", "beverages"],
+  beverage: ["drinks", "beverages"],
+  beverages: ["drinks", "beverages"],
+  dessert: ["desserts"],
+  desserts: ["desserts"],
+};
+
+function findGenericCategoryCandidates(menu: MenuSnapshotV1, qNorm: string): MenuItem[] {
+  const bare = qNorm.replace(/^(?:a|an|the|one|some|any)\s+/, "").trim();
+  if (!bare || bare.includes(" ")) return [];
+  const aliasTargets = GENERIC_CATEGORY_ALIASES[bare];
+  const bareSingular = singularizeWord(bare);
+
+  const matchingCategoryIds = new Set<string>();
+  for (const cat of menu.categories) {
+    const catNorm = norm(cat.name);
+    const catWords = catNorm.split(" ").filter(Boolean);
+    const matchesAlias = aliasTargets?.some((a) => catNorm.includes(a)) ?? false;
+    const matchesName =
+      catNorm === bare ||
+      catWords.some((cw) => cw === bare || singularizeWord(cw) === bareSingular);
+    if (matchesAlias || matchesName) {
+      matchingCategoryIds.add(cat.id);
+    }
+  }
+  if (matchingCategoryIds.size === 0) return [];
+
+  const available = menu.items.filter(
+    (i) => matchingCategoryIds.has(i.categoryId) && i.available && !i.is86
+  );
+  return available.length >= 2 ? available : [];
 }
 
 /**
@@ -148,8 +221,9 @@ function editDistance(a: string, b: string): number {
 /**
  * Deterministic menu item resolver:
  * 1. Exact ID match
- * 2. Exact normalized name or spoken nickname match
- * 3. Close fuzzy match (searchMenu + Levenshtein check for typos like "margarita")
+ * 2. Generic category noun check (e.g. "burger" when multiple burgers exist -> ambiguous, never pick silently)
+ * 3. Exact normalized name or spoken nickname match
+ * 4. Close fuzzy match (searchMenu + Levenshtein check for typos like "margarita")
  * Never invents an item; returns ambiguity if two items tie closely.
  */
 export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveItemResult {
@@ -167,7 +241,14 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
 
   const qNorm = norm(trimmed);
 
-  // 2. Exact normalized name or spoken nickname
+  // 2. Generic category word matching >= 2 available items (Fix 2b: "I want to order a burger" must
+  //    ask which burger instead of silently picking Cedar Classic Cheeseburger via its "burger" nickname).
+  const categoryCandidates = findGenericCategoryCandidates(menu, qNorm);
+  if (categoryCandidates.length >= 2) {
+    return { kind: "ambiguous", candidates: categoryCandidates.slice(0, 4) };
+  }
+
+  // 3. Exact normalized name or spoken nickname
   const exactMatches = menu.items.filter(
     (i) => norm(i.name) === qNorm || i.spokenNicknames.some((nick) => norm(nick) === qNorm)
   );
@@ -178,7 +259,7 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
     return { kind: "ambiguous", candidates: exactMatches };
   }
 
-  // 3. Token/substring match via searchMenu
+  // 4. Token/substring match via searchMenu
   const searchMatches = searchMenu(menu, trimmed, 5);
   if (searchMatches.length > 0 && searchMatches[0]!.score >= 35) {
     const top = searchMatches[0]!;
@@ -190,7 +271,7 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
     return { kind: "matched", item: top.item };
   }
 
-  // 4. Fuzzy edit-distance match on item name tokens or nicknames (handles "margarita" -> "margherita")
+  // 5. Fuzzy edit-distance match on item name tokens or nicknames (handles "margarita" -> "margherita")
   const fuzzyHits: Array<{ item: MenuItem; dist: number }> = [];
   const qTokens = qNorm.split(" ").filter((t) => t.length >= 5);
   for (const item of menu.items) {
@@ -295,24 +376,88 @@ export function mergeKitchenNotes(
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
-function resolveOptionInGroup(group: ModifierGroup, optionQuery: string): ModifierOption | null {
+export function resolveOptionInGroup(
+  group: ModifierGroup,
+  optionQuery: string
+): ModifierOption | null {
   const trimmed = optionQuery.trim();
+  if (!trimmed) return null;
   const byId = group.options.find((o) => o.id === trimmed);
   if (byId) return byId;
 
   const q = norm(trimmed);
+  if (!q) return null;
   const exact = group.options.find(
     (o) => norm(o.name) === q || (o.spokenNicknames ?? []).some((n) => norm(n) === q)
   );
   if (exact) return exact;
 
+  const qSing = singularizePhrase(trimmed);
+  const exactSing = group.options.find(
+    (o) =>
+      singularizePhrase(o.name) === qSing ||
+      (o.spokenNicknames ?? []).some((n) => singularizePhrase(n) === qSing)
+  );
+  if (exactSing) return exactSing;
+
   const partial = group.options.filter(
     (o) =>
       norm(o.name).includes(q) ||
       q.includes(norm(o.name)) ||
-      (o.spokenNicknames ?? []).some((n) => norm(n).includes(q) || q.includes(norm(n)))
+      singularizePhrase(o.name).includes(qSing) ||
+      qSing.includes(singularizePhrase(o.name)) ||
+      (o.spokenNicknames ?? []).some(
+        (n) =>
+          norm(n).includes(q) ||
+          q.includes(norm(n)) ||
+          singularizePhrase(n).includes(qSing) ||
+          qSing.includes(singularizePhrase(n))
+      )
   );
-  return partial.length === 1 ? partial[0]! : null;
+  if (partial.length === 1) return partial[0]!;
+
+  // Multi-word overlap fallback (e.g. "Beer-Battered Onion Rings" -> "Crispy Onion Rings")
+  const qWords = new Set(qSing.split(" ").filter((w) => w.length >= 3));
+  if (qWords.size >= 2) {
+    const scored = group.options
+      .map((o) => {
+        const optWords = singularizePhrase(o.name)
+          .split(" ")
+          .filter((w) => w.length >= 3);
+        const hits = optWords.filter((w) => qWords.has(w)).length;
+        return { opt: o, hits };
+      })
+      .filter((entry) => entry.hits >= 2)
+      .sort((a, b) => b.hits - a.hits);
+    if (scored.length === 1 || (scored.length > 1 && scored[0]!.hits > scored[1]!.hits)) {
+      return scored[0]!.opt;
+    }
+  }
+
+  return null;
+}
+
+function findClosestModifierOption(
+  groups: ModifierGroup[],
+  optionQuery: string
+): { group: ModifierGroup; option: ModifierOption } | null {
+  const qTokens = singularizePhrase(optionQuery)
+    .split(" ")
+    .filter((w) => w.length >= 3 && !["with", "the", "and", "for", "side"].includes(w));
+  if (qTokens.length === 0) return null;
+
+  let best: { group: ModifierGroup; option: ModifierOption; score: number } | null = null;
+  for (const group of groups) {
+    for (const opt of group.options) {
+      if (!opt.available || opt.is86) continue;
+      const optTokens = new Set(singularizePhrase(opt.name).split(" ").filter((w) => w.length >= 3));
+      const overlap = qTokens.filter((t) => optTokens.has(t)).length;
+      if (overlap > 0 && (!best || overlap > best.score)) {
+        best = { group, option: opt, score: overlap };
+      }
+    }
+  }
+  return best ? { group: best.group, option: best.option } : null;
 }
 
 function spokenPriceOfItem(item: MenuItem): string {
@@ -488,10 +633,14 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       };
     }
     if (resolved.kind === "ambiguous") {
+      const names = resolved.candidates.map((c) => c.name);
       return {
         ok: false,
         code: "ITEM_AMBIGUOUS",
-        message: `Did you mean ${joinSpokenList(resolved.candidates.map((c) => c.name), "or")}?`,
+        message:
+          names.length >= 3
+            ? `Sure! We have the ${joinSpokenList(names, "or")} — which one sounds good?`
+            : `Did you mean ${joinSpokenList(names, "or")}?`,
         candidates: resolved.candidates.map((c) => ({ id: c.id, name: c.name })),
       };
     }
@@ -631,11 +780,17 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
           demotedKitchenNotes.push(reqMod.optionQuery.trim().toLowerCase());
           continue;
         }
+        const closest = findClosestModifierOption(allowedGroups, reqMod.optionQuery);
+        const suggestion = closest
+          ? `We don't have ${reqMod.optionQuery}, but we do have ${closest.option.name}${
+              closest.group.name.toLowerCase().includes("side") ? " as a side" : ""
+            } — would you like that instead?`
+          : `We don't have ${reqMod.optionQuery} as an option for the ${item.name}.`;
         return {
           ok: false,
           code: "MODIFIER_INVALID",
           resolvedItem: resolvedItemRef,
-          message: `We don't have ${reqMod.optionQuery} as an option for the ${item.name}.`,
+          message: suggestion,
         };
       }
       if (!matchedOpt.available || matchedOpt.is86) {
