@@ -338,7 +338,7 @@ function resolveSize(item: MenuItem, sizeQuery: string): MenuItemSize | null {
 }
 
 const KITCHEN_NOTE_PHRASE_REGEX =
-  /^(extra|more|light|less|easy|heavy|double|no|without|hold(\s+the)?|skip(\s+the)?|add\s+extra|add\s+more|lots?\s+of)\s+[a-z][a-z\s'-]{1,40}$|\b(on\s+the\s+side|well\s+done|extra\s+crispy|crispy|cut\s+in\s+half|sliced|no\s+ice|light\s+ice|allergy|allergic)\b/i;
+  /^(extra|more|light|less|easy|heavy|double|no|without|hold(\s+the)?|skip(\s+the)?|drop(\s+the)?|forget(\s+the)?|scratch(\s+the)?|leave\s+off(\s+the)?|add\s+extra|add\s+more|lots?\s+of)\s+[a-z][a-z\s'-]{1,40}$|\b(on\s+the\s+side|well\s+done|extra\s+crispy|crispy|cut\s+in\s+half|sliced|no\s+ice|light\s+ice|allergy|allergic)\b/i;
 
 /**
  * Recognizes kitchen/preparation requests like "extra sauce", "more sauce", "no onions",

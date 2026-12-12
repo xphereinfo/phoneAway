@@ -814,6 +814,26 @@ export class OrderToolExecutor {
     this.pendingItemSelection = null;
   }
 
+  /**
+   * Records a kitchen/ingredient modification note (e.g. "no onions", "no pickles", "no cheese")
+   * on the currently pending item without dropping it, and appends the utterance to its speech window.
+   */
+  addNoteToPendingItem(noteText: string, callerText: string): PendingItemSelection | null {
+    if (!this.pendingItemSelection) return null;
+    const merged = mergeKitchenNotes(this.pendingItemSelection.note, [noteText]);
+    const priorWindow = this.pendingItemSelection.itemSpeechWindow ?? [];
+    const nextWindow =
+      callerText && priorWindow[priorWindow.length - 1] !== callerText
+        ? [...priorWindow, callerText]
+        : [...priorWindow];
+    this.pendingItemSelection = {
+      ...this.pendingItemSelection,
+      note: merged,
+      itemSpeechWindow: nextWindow,
+    };
+    return this.pendingItemSelection;
+  }
+
   getQueuedItemRequests(): QueuedItemRequest[] {
     return [...this.queuedItemRequests];
   }

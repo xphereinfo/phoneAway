@@ -840,4 +840,192 @@ describe("Keep pending items and ask to finish them first", () => {
 
     h.store.close();
   });
+
+  it("keeps pending burger on 'skip the onions', 'drop the pickles', and 'no cheese' during cook temperature, records note, and re-asks temperature", async () => {
+    let step = 0;
+    const h = await createPendingQueueHarness({
+      llm: {
+        name: "skip-onions-note-llm",
+        async respond(_msgs, _tools, o) {
+          step++;
+          if (step === 1) {
+            return {
+              text: "",
+              toolCalls: [{ id: "so1", name: "add_item", arguments: { item: "Cedar Classic Cheeseburger" } }],
+              model: o.model,
+              usage: { inputTokens: 200, outputTokens: 16 },
+            };
+          }
+          if (step === 2) {
+            // Caller says "skip the onions" -> LLM updates burger with note
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "so2",
+                  name: "add_item",
+                  arguments: { item: "Cedar Classic Cheeseburger", note: "no onions" },
+                },
+              ],
+              model: o.model,
+              usage: { inputTokens: 200, outputTokens: 20 },
+            };
+          }
+          if (step === 3) {
+            // Caller says "drop the pickles" -> even if LLM replies plain text with no tool call, note is saved & temp re-asked!
+            return {
+              text: "Got it, no pickles.",
+              toolCalls: [],
+              model: o.model,
+              usage: { inputTokens: 200, outputTokens: 10 },
+            };
+          }
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "so4",
+                name: "add_item",
+                arguments: { item: "Cedar Classic Cheeseburger", note: "no cheese" },
+              },
+            ],
+            model: o.model,
+            usage: { inputTokens: 200, outputTokens: 20 },
+          };
+        },
+      },
+    });
+
+    await h.say("I'll take a Cedar Classic Cheeseburger.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+
+    // 1. "skip the onions" must NOT drop the burger; records "no onions" and re-asks cook temperature
+    const rSkipOnions = await h.say("Skip the onions.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.note).toBe("no onions");
+    expect(rSkipOnions.toLowerCase()).toContain("no onions");
+    expect(rSkipOnions.toLowerCase()).toContain("cooked");
+    expect(rSkipOnions.toLowerCase()).not.toContain("leave off");
+    expect(rSkipOnions.toLowerCase()).not.toContain("dropped");
+
+    // 2. "drop the pickles" keeps the burger, appends "no pickles", and still asks cook temperature
+    const rDropPickles = await h.say("Drop the pickles.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.note).toContain("no onions");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.note).toContain("no pickles");
+    expect(rDropPickles.toLowerCase()).toContain("cooked");
+
+    // 3. "no cheese" keeps the burger, appends "no cheese", and still asks cook temperature
+    const rNoCheese = await h.say("No cheese.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.note).toContain("no cheese");
+    expect(rNoCheese.toLowerCase()).toContain("cooked");
+
+    h.store.close();
+  });
+
+  it("still drops pending burger on 'skip the burger', 'forget that', and 'drop that one'", async () => {
+    let llmCalls = 0;
+    const h = await createPendingQueueHarness({
+      llm: {
+        name: "skip-burger-reject-llm",
+        async respond(_msgs, _tools, o) {
+          llmCalls++;
+          return {
+            text: "",
+            toolCalls: [{ id: `sb${llmCalls}`, name: "add_item", arguments: { item: "Cedar Classic Cheeseburger" } }],
+            model: o.model,
+            usage: { inputTokens: 200, outputTokens: 16 },
+          };
+        },
+      },
+    });
+
+    // "skip the burger" drops pending burger with 0 extra LLM rounds
+    await h.say("Cedar Classic Cheeseburger.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    const calls1 = llmCalls;
+    const r1 = await h.say("Skip the burger.");
+    expect(llmCalls).toBe(calls1);
+    expect(h.core.getOrderTools()!.getPendingItemSelection()).toBeNull();
+    expect(r1).toContain("Cedar Classic Cheeseburger");
+
+    // "forget that" drops pending burger with 0 extra LLM rounds
+    await h.say("Cedar Classic Cheeseburger.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    const calls2 = llmCalls;
+    const r2 = await h.say("Forget that.");
+    expect(llmCalls).toBe(calls2);
+    expect(h.core.getOrderTools()!.getPendingItemSelection()).toBeNull();
+    expect(r2).toContain("Cedar Classic Cheeseburger");
+
+    // "drop that one" drops pending burger with 0 extra LLM rounds
+    await h.say("Cedar Classic Cheeseburger.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    const calls3 = llmCalls;
+    const r3 = await h.say("Drop that one.");
+    expect(llmCalls).toBe(calls3);
+    expect(h.core.getOrderTools()!.getPendingItemSelection()).toBeNull();
+    expect(r3).toContain("Cedar Classic Cheeseburger");
+
+    h.store.close();
+  });
+
+  it("handles 'Medium, skip the onions' cleanly: applies cook temp and note, asks for side, and saves both in cart", async () => {
+    let step = 0;
+    const h = await createPendingQueueHarness({
+      llm: {
+        name: "medium-skip-onions-llm",
+        async respond(_msgs, _tools, o) {
+          step++;
+          if (step === 1) {
+            return {
+              text: "",
+              toolCalls: [{ id: "ms1", name: "add_item", arguments: { item: "Cedar Classic Cheeseburger" } }],
+              model: o.model,
+              usage: { inputTokens: 200, outputTokens: 16 },
+            };
+          }
+          if (step === 2) {
+            // Even if LLM only passes Medium (forgetting note), core preserves "no onions"!
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "ms2",
+                  name: "add_item",
+                  arguments: { item: "Cedar Classic Cheeseburger", modifiers: ["Medium"] },
+                },
+              ],
+              model: o.model,
+              usage: { inputTokens: 200, outputTokens: 20 },
+            };
+          }
+          return {
+            text: "",
+            toolCalls: [{ id: "ms3", name: "add_item", arguments: { item: "Sea Salt Fries" } }],
+            model: o.model,
+            usage: { inputTokens: 200, outputTokens: 16 },
+          };
+        },
+      },
+    });
+
+    await h.say("Cedar Classic Cheeseburger.");
+    const rCombo = await h.say("Medium, skip the onions.");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.itemName).toBe("Cedar Classic Cheeseburger");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.modifiersSoFar).toContain("Medium");
+    expect(h.core.getOrderTools()!.getPendingItemSelection()?.note).toBe("no onions");
+    expect(rCombo.toLowerCase()).toContain("no onions");
+    expect(rCombo.toLowerCase()).toContain("side");
+
+    await h.say("Sea salt fries.");
+    const items = h.core.getOrderTools()!.getCart().items;
+    expect(items).toHaveLength(1);
+    expect(items[0]!.nameCopy).toBe("Cedar Classic Cheeseburger");
+    expect(items[0]!.modifiers.map((m) => m.nameCopy)).toEqual(["Medium", "Sea Salt Fries"]);
+    expect(items[0]!.note).toBe("no onions");
+
+    h.store.close();
+  });
 });

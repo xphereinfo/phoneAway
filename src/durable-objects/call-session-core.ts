@@ -26,7 +26,7 @@ import {
 } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
 import { DeterministicOrderEngine, resolveMenuItem, resolveOptionInGroup } from "../ordering/order-engine.js";
-import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor } from "../ordering/tools.js";
+import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor, type PendingItemSelection } from "../ordering/tools.js";
 import {
   computeRetentionUntil,
   containsCardLikeDigits,
@@ -157,8 +157,11 @@ const POST_CONFIRM_CLOSING_ACK_REGEX =
 const YES_NO_QUESTION_REGEX =
   /\b(does\s+that|do\s+you|would\s+you|did\s+you|is\s+that|are\s+you|can\s+i|should\s+i|want\s+(me\s+to|to|one|any|some)|anything\s+else|sound\s+(right|good)|all\s+set|still\s+there|go\s+ahead|confirm|ready\s+to)\b/i;
 
-const PENDING_REJECTION_REGEX =
-  /\b(i\s+don'?t\s+want\s+(this|that|it|the)|don'?t\s+want\s+(this|that|it|the)|never\s*mind|cancel\s+(that|it|the\s+[a-z]+|everything|all)|forget\s+(that|it|the\s+[a-z]+|all)|scratch\s+(that|it|the\s+[a-z]+)|skip\s+(that|it|the\s+[a-z]+)|drop\s+(that|it|the\s+[a-z]+)|not\s+(this|that|a|the)\s+[a-z]|no,?\s+i\s+want)\b/i;
+const PENDING_UNAMBIGUOUS_REJECTION_REGEX =
+  /\b(i\s+don'?t\s+want\s+(this|that|it)(?:\s+one)?|don'?t\s+want\s+(this|that|it)(?:\s+one)?|cancel\s+(that|it|this|that\s+one|this\s+one|everything|all)|forget\s+(that|it|this|that\s+one|this\s+one|everything|all)|scratch\s+(that|it|this|that\s+one|this\s+one|everything|all)|skip\s+(that|it|this|that\s+one|this\s+one|everything|all)|drop\s+(that|it|this|that\s+one|this\s+one|everything|all)|never\s*mind\s+(that|it|this|that\s+one|this\s+one|everything|all)|never\s*mind(?=\s*(?:[.,!?]|$|\bi\b|\bcan\b|\blet\b|\bgive\b))|no,?\s+i\s+want)\b/i;
+
+const PENDING_OBJECT_REJECTION_REGEX =
+  /\b(?:i\s+don'?t\s+want|don'?t\s+want|never\s*mind|cancel|forget|scratch|skip|drop|not)\s+(?:the|this|that|a|an|my)\s+([a-z][a-z\s'-]{1,35})/gi;
 
 const PENDING_SWAP_REGEX =
   /\b(instead|make\s+(?:it|that)\s+(?:a|an|the)\b|(?:switch|change|swap)\s+(?:it|that|the\s+[a-z]+)\s+(?:to|for)\b|actually,?\s+(?:i\s+want|i'?ll\s+(?:have|take|do|get)|give\s+me|let'?s\s+do|make\s+(?:it|that)|can\s+i\s+(?:get|have|do))\b|rather\s+have\b|something\s+else)\b/i;
@@ -433,6 +436,253 @@ function formatSpokenCartLine(line: {
       ? ` with ${line.modifiers.map((m) => m.nameCopy).join(" and ")}`
       : "";
   return `${qtyPrefix} ${sizePrefix}${line.nameCopy ?? ""}${mods}`.trim();
+}
+
+const CATEGORY_FOOD_HEAD_NOUNS = new Set([
+  "burger",
+  "burgers",
+  "cheeseburger",
+  "cheeseburgers",
+  "pizza",
+  "pizzas",
+  "salad",
+  "salads",
+  "soup",
+  "soups",
+  "sandwich",
+  "sandwiches",
+  "wrap",
+  "wraps",
+  "pasta",
+  "steak",
+  "wings",
+  "wing",
+  "fries",
+  "side",
+  "sides",
+  "drink",
+  "drinks",
+  "dessert",
+  "desserts",
+]);
+
+function singularizeWordSimple(w: string): string {
+  if (w.endsWith("ies") && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith("s") && w.length > 3 && !w.endsWith("ss")) return w.slice(0, -1);
+  return w;
+}
+
+/**
+ * Returns true ONLY when `objectPhrase` (from e.g. "skip the <object>" or "drop the <object>")
+ * refers to the pending item itself (its full name, a clear short form/head noun like "burger"
+ * or "cheeseburger", its nicknames, or "that"/"it"/"that one"), NOT a topping or ingredient
+ * such as "onions", "pickles", or "cheese".
+ */
+function doesObjectReferToPendingItem(
+  objectPhrase: string,
+  pending: PendingItemSelection,
+  menu?: MenuSnapshotV1
+): boolean {
+  const cleaned = normalizeMenuQuerySynonyms(objectPhrase)
+    .replace(/\b(?:please|instead|too|now|though|anymore|i\s+want.*|give\s+me.*|make\s+it.*|and\s+.*)$/i, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return false;
+
+  const pronounOrAll = new Set([
+    "that",
+    "it",
+    "this",
+    "that one",
+    "this one",
+    "all",
+    "everything",
+    "order",
+    "whole thing",
+    "item",
+  ]);
+  if (pronounOrAll.has(cleaned)) return true;
+
+  const validTargets = new Set<string>();
+  const addTarget = (raw: string) => {
+    const norm = normalizeMenuQuerySynonyms(raw)
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!norm) return;
+    validTargets.add(norm);
+    const words = norm.split(" ").filter(Boolean);
+    validTargets.add(words.map(singularizeWordSimple).join(" "));
+  };
+
+  const fullNorm = normalizeMenuQuerySynonyms(pending.itemName)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  addTarget(fullNorm);
+
+  const nameWords = fullNorm.split(" ").filter(Boolean);
+  const headNoun = nameWords[nameWords.length - 1];
+  if (headNoun) {
+    addTarget(headNoun);
+    if (headNoun === "cheeseburger" || headNoun === "cheeseburgers") {
+      addTarget("burger");
+      addTarget("burgers");
+    }
+    if (headNoun === "cheesesteak") {
+      addTarget("sandwich");
+    }
+  }
+  if (nameWords.length >= 2) {
+    addTarget(nameWords.slice(-2).join(" "));
+  }
+
+  const pendingItem = menu?.items.find((i) => i.id === pending.itemId);
+  if (pendingItem) {
+    for (const nick of pendingItem.spokenNicknames) {
+      addTarget(nick);
+    }
+    const cat = menu?.categories.find((c) => c.id === pendingItem.categoryId);
+    if (cat) {
+      const catWords = normalizeMenuQuerySynonyms(cat.name)
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => CATEGORY_FOOD_HEAD_NOUNS.has(w));
+      for (const cw of catWords) {
+        addTarget(cw);
+      }
+    }
+  }
+
+  const cleanedSing = cleaned
+    .split(" ")
+    .filter(Boolean)
+    .map(singularizeWordSimple)
+    .join(" ");
+  if (validTargets.has(cleaned) || validTargets.has(cleanedSing)) {
+    return true;
+  }
+
+  // Also accept 2+ word phrases ending in the item's head noun (e.g. "classic burger", "bbq burger")
+  const objWords = cleaned.split(" ").filter(Boolean);
+  const objLast = objWords[objWords.length - 1];
+  if (objWords.length <= 4 && objLast) {
+    const objLastSing = singularizeWordSimple(objLast);
+    if (
+      headNoun &&
+      (objLastSing === singularizeWordSimple(headNoun) ||
+        ((headNoun === "cheeseburger" || headNoun === "cheeseburgers") && objLastSing === "burger"))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether `text` explicitly rejects the active `pending` item (e.g. "skip the burger",
+ * "forget that", "cancel that", "never mind the burger", "I don't want the burger"), while
+ * returning false for ingredient/topping modifications like "skip the onions" or "drop the pickles".
+ */
+function isExplicitPendingRejection(
+  text: string,
+  pending: PendingItemSelection,
+  menu?: MenuSnapshotV1
+): boolean {
+  if (PENDING_UNAMBIGUOUS_REJECTION_REGEX.test(text)) {
+    return true;
+  }
+  PENDING_OBJECT_REJECTION_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PENDING_OBJECT_REJECTION_REGEX.exec(text)) !== null) {
+    const rawObj = (match[1] ?? "").trim();
+    // Stop object phrase at clause/sentence boundaries
+    const trimmedObj = rawObj.split(/\b(?:and|but|instead|please|i\s+want|i'?ll|give\s+me|make\s+it)\b|[.,;!?]/i)[0]?.trim() ?? "";
+    if (trimmedObj && doesObjectReferToPendingItem(trimmedObj, pending, menu)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts ingredient/topping modification notes targeting the pending item (e.g. "skip the onions"
+ * -> "no onions", "drop the pickles" -> "no pickles", "no cheese" -> "no cheese"), ignoring
+ * phrases that refer to the pending item itself or to a required modifier option (e.g. "no fries").
+ */
+function extractPendingModificationNotes(
+  text: string,
+  pending: PendingItemSelection,
+  menu?: MenuSnapshotV1
+): string[] {
+  const pendingItem = menu?.items.find((i) => i.id === pending.itemId);
+  const groupsById = new Map((menu?.modifierGroups ?? []).map((g) => [g.id, g]));
+  const requiredOptionExactNames = new Set<string>();
+  if (pendingItem) {
+    for (const gid of pendingItem.modifierGroupIds) {
+      const g = groupsById.get(gid);
+      if (!g || g.min <= 0) continue;
+      for (const opt of g.options) {
+        const optNorm = normalizeMenuQuerySynonyms(opt.name);
+        requiredOptionExactNames.add(optNorm);
+        const words = optNorm.split(" ").filter(Boolean);
+        if (words.length >= 2) {
+          requiredOptionExactNames.add(words.slice(-2).join(" "));
+        }
+        for (const nick of opt.spokenNicknames ?? []) {
+          requiredOptionExactNames.add(normalizeMenuQuerySynonyms(nick));
+        }
+      }
+    }
+  }
+
+  const notes: string[] = [];
+  const seen = new Set<string>();
+
+  const pushNote = (normalizedNote: string, target: string) => {
+    const cleanTarget = target
+      .replace(/\s+(?:on|for|with)\s+(?:the\s+|that\s+|my\s+)?(?:burger|cheeseburger|sandwich|wrap|pizza|salad|it|that)\b.*$/i, "")
+      .replace(/\s+(?:please|thanks|thank\s+you)\b.*$/i, "")
+      .replace(/[^a-z0-9\s'-]/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleanTarget.length < 2 || cleanTarget.split(" ").length > 3) return;
+    if (doesObjectReferToPendingItem(cleanTarget, pending, menu)) return;
+    const cleanTargetNorm = normalizeMenuQuerySynonyms(cleanTarget);
+    if (requiredOptionExactNames.has(cleanTargetNorm)) return;
+    if (/^(?:thanks|thank\s+you|problem|worries|need|more|else|other)$/i.test(cleanTarget)) return;
+
+    const finalNote = `${normalizedNote} ${cleanTarget.toLowerCase()}`.trim();
+    if (!seen.has(finalNote)) {
+      seen.add(finalNote);
+      notes.push(finalNote);
+    }
+  };
+
+  // Negation / removal notes: "skip the onions", "drop the pickles", "no cheese", "hold the mayo", "without tomatoes"
+  const removeRegex =
+    /\b(?:skip|drop|forget|scratch|hold|leave\s+off|omit|remove|no|without)\s+(?:the\s+)?([a-z][a-z\s'-]{1,28})/gi;
+  let m: RegExpExecArray | null;
+  while ((m = removeRegex.exec(text)) !== null) {
+    const rawTarget = (m[1] ?? "").split(/\b(?:and|but|also|plus|please)\b|[.,;!?]/i)[0]?.trim() ?? "";
+    if (rawTarget) {
+      pushNote("no", rawTarget);
+    }
+  }
+
+  // Prep / quantity notes: "extra sauce", "light mayo", "easy pickles"
+  const prepRegex = /\b(extra|light|easy|heavy)\s+(?:the\s+)?([a-z][a-z\s'-]{1,24})/gi;
+  while ((m = prepRegex.exec(text)) !== null) {
+    const qualifier = (m[1] ?? "").toLowerCase();
+    const rawTarget = (m[2] ?? "").split(/\b(?:and|but|also|plus|please)\b|[.,;!?]/i)[0]?.trim() ?? "";
+    if (qualifier && rawTarget) {
+      pushNote(qualifier, rawTarget);
+    }
+  }
+
+  return notes;
 }
 
 /**
@@ -2019,6 +2269,7 @@ export class CallSessionCore {
     // or clearly asks to swap it ("actually, make it the BBQ burger instead").
     const activePending = this.orderTools?.getPendingItemSelection();
     let pendingClearedByRejectionOrSwap = false;
+    let recordedPendingNoteText: string | null = null;
     if (activePending && this.orderTools) {
       const matchedChoices = this.orderTools.matchPendingMissingChoices(redactedText);
       const matchesPendingChoice = Boolean(matchedChoices);
@@ -2031,7 +2282,7 @@ export class CallSessionCore {
           )
         : [];
       const isExplicitRejection =
-        PENDING_REJECTION_REGEX.test(redactedText) &&
+        isExplicitPendingRejection(redactedText, activePending, this.activeMenu?.menu) &&
         (!matchesPendingChoice || otherDishes.length > 0);
       const isSwap =
         PENDING_SWAP_REGEX.test(redactedText) &&
@@ -2074,6 +2325,20 @@ export class CallSessionCore {
           }
           await recordAndSpeakSimpleReply(dropReply);
           return;
+        }
+      } else if (otherDishes.length === 0) {
+        // Ingredient/topping note on the pending item (e.g. "skip the onions", "drop the pickles",
+        // "no cheese", or "Medium, skip the onions"): keep the pending item and record the note.
+        const modNotes = extractPendingModificationNotes(
+          redactedText,
+          activePending,
+          this.activeMenu?.menu
+        );
+        if (modNotes.length > 0) {
+          for (const notePhrase of modNotes) {
+            this.orderTools.addNoteToPendingItem(notePhrase, redactedText);
+          }
+          recordedPendingNoteText = modNotes.join(", ");
         }
       }
     }
@@ -2274,6 +2539,19 @@ export class CallSessionCore {
         }
 
         if (effectiveToolCalls.length === 0 || !this.orderTools) {
+          if (recordedPendingNoteText && this.orderTools) {
+            const stillPending = this.orderTools.getPendingItemSelection();
+            if (stillPending && stillPending.missingReason && !effectiveText.includes("?")) {
+              const trimmed = effectiveText.trim();
+              finalReplyText = trimmed
+                ? `${trimmed} ${stillPending.missingReason}`
+                : this.pickVariedLine([
+                    `Got it, ${recordedPendingNoteText} — ${lcFirst(stillPending.missingReason)}`,
+                    `Sure thing, ${recordedPendingNoteText}! ${stillPending.missingReason}`,
+                  ]);
+              break;
+            }
+          }
           finalReplyText = effectiveText;
           break;
         }
@@ -2572,7 +2850,8 @@ export class CallSessionCore {
           redactedText,
           callerSeq,
           executedToolLog,
-          this.nowMs()
+          this.nowMs(),
+          recordedPendingNoteText
         );
         if (directReply) {
           finalReplyText = directReply;
@@ -2954,7 +3233,8 @@ export class CallSessionCore {
     callerText: string,
     callerSeq: number,
     executedToolLog: Array<Record<string, unknown>>,
-    nowMs: number
+    nowMs: number,
+    recordedPendingNoteText: string | null = null
   ): Promise<string | null> {
     if (!this.orderTools || roundResults.length === 0) return null;
     if (CALLER_MENU_QUESTION_REGEX.test(callerText)) return null;
@@ -3096,6 +3376,18 @@ export class CallSessionCore {
             firstFail.data["code"] === "ITEM_AMBIGUOUS")
             ? this.buildLeadingSmallTalkPrefix(callerText)
             : "";
+        if (
+          recordedPendingNoteText &&
+          firstFail.name === "add_item" &&
+          (firstFail.data["code"] === "MISSING_REQUIRED_MODIFIER" ||
+            firstFail.data["code"] === "SIZE_REQUIRED")
+        ) {
+          return `${prefix}${this.pickVariedLine([
+            `Got it, ${recordedPendingNoteText} — ${lcFirst(rawMsg)}`,
+            `Sure thing, ${recordedPendingNoteText}! ${rawMsg}`,
+            `You got it, ${recordedPendingNoteText} — ${lcFirst(rawMsg)}`,
+          ])}`;
+        }
         if (firstFail.name === "set_pickup_time" && !/[?!]$/.test(rawMsg)) {
           return `${rawMsg} What time works for you?`;
         }
@@ -3662,7 +3954,7 @@ export class CallSessionCore {
       const awaitingPendingSide = Boolean(
         pending &&
           pending.missingGroupName?.toLowerCase().includes("side") &&
-          !PENDING_REJECTION_REGEX.test(redactedText)
+          !isExplicitPendingRejection(redactedText, pending, this.activeMenu.menu)
       );
       const asksOnlySideChoice =
         awaitingPendingSide && Boolean(this.orderTools?.matchPendingMissingOption(redactedText));
