@@ -11,7 +11,13 @@ import {
   getNextOpeningWindows,
   validateScheduledPickupTime,
 } from "../menu/hours.js";
-import { normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
+import {
+  detectBroadCategoryListQuestion,
+  listAvailableItemsInCategory,
+  normalizeMenuQuerySynonyms,
+  packSizeCaveat,
+  searchMenu,
+} from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type { CallStore } from "../storage/call-store.js";
 import type { Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
@@ -24,6 +30,7 @@ import {
   resolveOptionInGroup,
 } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
+import { extractExplicitDishes } from "./utterance-dishes.js";
 
 const INVALID_NAME_PLACEHOLDERS = new Set([
   "",
@@ -102,20 +109,84 @@ const COMMON_NON_NAME_WORDS = new Set([
   "trying",
   "calling",
   "hungry",
+  "i",
+  "im",
+  "mild",
+  "spicy",
+  "hot",
+  "hello",
+  "hi",
+  "hey",
+  "yep",
+  "onion",
+  "rings",
+  "cheese",
+  "wings",
+  "drink",
+  "side",
+  "name",
 ]);
 
 /**
  * Validates that a customer first name looks like a real human name and NOT a placeholder,
  * sentence, or leaked LLM reasoning string (e.g. "caller's first name, which is unknown...").
  */
+const OBVIOUS_NON_NAMES = new Set([
+  "i",
+  "im",
+  "my",
+  "me",
+  "it",
+  "its",
+  "this",
+  "the",
+  "mild",
+  "medium",
+  "rare",
+  "hot",
+  "spicy",
+  "hello",
+  "hi",
+  "hey",
+  "yes",
+  "yeah",
+  "yep",
+  "go",
+  "ahead",
+  "no",
+  "nope",
+  "thanks",
+  "thank",
+  "okay",
+  "ok",
+  "cheese",
+  "burger",
+  "fries",
+  "rings",
+  "onion",
+  "pizza",
+  "wings",
+  "order",
+  "side",
+  "drink",
+  "name",
+  "none",
+  "unknown",
+]);
+
 export function isValidCustomerFirstName(raw: string | null | undefined): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 30) return false;
-  if (INVALID_NAME_PLACEHOLDERS.has(trimmed.toLowerCase())) return false;
+  if (!trimmed || trimmed.length < 2 || trimmed.length > 30) return false;
+  const lower = trimmed.toLowerCase();
+  if (INVALID_NAME_PLACEHOLDERS.has(lower) || OBVIOUS_NON_NAMES.has(lower)) return false;
   if (META_NAME_REGEX.test(trimmed)) return false;
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length === 0 || words.length > 3) return false;
+  const first = words[0]!.toLowerCase().replace(/[^a-z']/g, "");
+  if (!first || first.length < 2 || OBVIOUS_NON_NAMES.has(first) || COMMON_NON_NAME_WORDS.has(first)) {
+    return false;
+  }
   if (!/[a-zA-Z]/.test(trimmed)) return false;
   return true;
 }
@@ -472,6 +543,24 @@ function isModifierMentionedInSpeech(
  * Fix 2g: Returns true when a kitchen note (e.g. "no onions", "extra sauce") has at least one
  * content word present in the caller's speech, blocking hallucinated notes the caller never said.
  */
+function recentNoteTargetsItem(
+  note: string,
+  recentText: string,
+  item: MenuItem | undefined,
+  menu: import("../types/menu.js").MenuSnapshotV1
+): boolean {
+  if (!item || !recentText.trim() || !isNoteMentionedInSpeech(note, recentText)) return false;
+  const parts = recentText.split(/(?<=[.!?])\s+/);
+  for (const part of parts) {
+    if (!isNoteMentionedInSpeech(note, part)) continue;
+    const { dishes } = extractExplicitDishes(part, menu);
+    if (dishes.length === 0) return true;
+    if (dishes.some((d) => d.item.id === item.id)) return true;
+    return false;
+  }
+  return false;
+}
+
 function isNoteMentionedInSpeech(note: string, speechPool: string): boolean {
   const speechNorm = normSpeechForMatch(speechPool);
   if (!speechNorm) return false;
@@ -761,6 +850,7 @@ export class OrderToolExecutor {
   private queuedItemRequests: QueuedItemRequest[] = [];
   private pendingChangeSpeechWindow: { lineId: string; utterances: string[] } | null = null;
   private failedNameAttempts = 0;
+  private readonly callerUtteranceLog: string[] = [];
   private currentTurnId: string | number = 0;
   private readonly turnAddedSignatures = new Map<string, string>();
   private readonly turnToolResults = new Map<string, ToolExecutionResult>();
@@ -788,6 +878,84 @@ export class OrderToolExecutor {
       this.turnAddedSignatures.clear();
       this.turnToolResults.clear();
     }
+  }
+
+  noteCallerUtterance(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (this.callerUtteranceLog[this.callerUtteranceLog.length - 1] === trimmed) return;
+    this.callerUtteranceLog.push(trimmed);
+    while (this.callerUtteranceLog.length > 12) this.callerUtteranceLog.shift();
+  }
+
+  /**
+   * A dish the caller named that never made it into the cart, the pending item, or the queue.
+   * Used to stop a read-back that would quietly drop it.
+   */
+  private readonly missedDishNames = new Map<string, string>();
+
+  private syncMissedDishes(callerText: string): void {
+    for (const line of this.cart.items) this.missedDishNames.delete(line.itemRef);
+    if (this.pendingItemSelection) this.missedDishNames.delete(this.pendingItemSelection.itemId);
+    for (const queued of this.queuedItemRequests) this.missedDishNames.delete(queued.itemId);
+
+    const { dishes, unresolvedClauses } = extractExplicitDishes(callerText, this.deps.menu);
+    if (dishes.length + unresolvedClauses.length < 2) return;
+    const groups = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
+    for (const dish of dishes) {
+      if (/\b(swap|instead|remove|without|change|drop|make that|make it)\b/i.test(dish.clauseText)) {
+        this.missedDishNames.delete(dish.item.id);
+        continue;
+      }
+      const covered =
+        this.cart.items.some((line) => line.itemRef === dish.item.id) ||
+        this.pendingItemSelection?.itemId === dish.item.id ||
+        this.queuedItemRequests.some((q) => q.itemId === dish.item.id);
+      const isModifier = [...this.cart.items.map((l) => l.itemRef), this.pendingItemSelection?.itemId ?? ""].some(
+        (itemId) => {
+          const item = this.deps.menu.items.find((i) => i.id === itemId);
+          if (!item) return false;
+          return item.modifierGroupIds.some((gid) => {
+            const group = groups.get(gid);
+            return Boolean(group && resolveOptionInGroup(group, dish.clauseText));
+          });
+        }
+      );
+      const siblingIsModified = dishes.some((other) => {
+        if (other.item.id === dish.item.id) return false;
+        const item = this.deps.menu.items.find((i) => i.id === other.item.id);
+        if (!item) return false;
+        return item.modifierGroupIds.some((gid) => {
+          const group = groups.get(gid);
+          return Boolean(group && resolveOptionInGroup(group, dish.clauseText));
+        });
+      });
+      const sharesClauseWithCoveredDish = dishes.some(
+        (other) =>
+          other.item.id !== dish.item.id &&
+          other.clauseText === dish.clauseText &&
+          (this.cart.items.some((line) => line.itemRef === other.item.id) ||
+            this.pendingItemSelection?.itemId === other.item.id)
+      );
+      if (covered || isModifier || sharesClauseWithCoveredDish || siblingIsModified) {
+        this.missedDishNames.delete(dish.item.id);
+      }
+      else this.missedDishNames.set(dish.item.id, dish.item.name);
+    }
+  }
+
+  findUnfulfilledDishMention(): { itemName: string } | null {
+    for (const line of this.cart.items) this.missedDishNames.delete(line.itemRef);
+    const first = this.missedDishNames.entries().next();
+    if (first.done) return null;
+    return { itemName: first.value[1] };
+  }
+
+  private namePrompt(): string {
+    if (this.failedNameAttempts >= 2) {
+      return "Sorry, I didn't catch that. Could you spell your first name for me?";
+    }
+    return "What name should I put the order under?";
   }
 
   private invalidateCartReadCaches(): void {
@@ -1223,7 +1391,7 @@ export class OrderToolExecutor {
       case "needs_name":
         return {
           code: "NAME_REQUIRED",
-          message: "What name should I put the order under?",
+          message: this.namePrompt(),
         };
       case "needs_pickup_time":
         return {
@@ -1299,6 +1467,9 @@ export class OrderToolExecutor {
   ): Promise<ToolExecutionResult> {
     if (context?.turnId !== undefined) {
       this.beginCallerTurn(context.turnId);
+    }
+    if (context?.callerText) {
+      this.noteCallerUtterance(context.callerText);
     }
 
     // Always normalize stringified primitives ("null", "false", "1") into real types or null.
@@ -1403,11 +1574,22 @@ export class OrderToolExecutor {
       this.turnToolResults.set(cacheKey, result);
     }
 
+    if (context?.callerText) this.syncMissedDishes(context.callerText);
     return result;
   }
 
   private handleSearchMenu(toolCallId: string, query: string): ToolExecutionResult {
-    const matches = searchMenu(this.deps.menu, query, 6).map((m) => ({
+    const categoryList =
+      detectBroadCategoryListQuestion(this.deps.menu, query) ??
+      listAvailableItemsInCategory(this.deps.menu, query.trim());
+    const ranked = categoryList
+      ? categoryList.items.map((item) => ({
+          item,
+          categoryName: categoryList.categoryName,
+          score: 100,
+        }))
+      : searchMenu(this.deps.menu, query, 12);
+    const matches = ranked.map((m) => ({
       id: m.item.id,
       name: m.item.name,
       category: m.categoryName,
@@ -1433,6 +1615,8 @@ export class OrderToolExecutor {
         query,
         matches,
         categories: this.deps.menu.categories.map((c) => c.name),
+        listedAllInCategory: Boolean(categoryList),
+        substitutionCaveat: ranked[0] ? packSizeCaveat(query, ranked[0].item) : null,
       },
     };
   }
@@ -1599,13 +1783,37 @@ export class OrderToolExecutor {
         sizeQuery = undefined;
       }
       if (rawMods.length > 0 && allowedGroups.length > 0) {
-        rawMods = rawMods.filter(
-          (m) =>
-            pendingModsLower.has(m.optionQuery.trim().toLowerCase()) ||
-            isModifierMentionedInSpeech(m.optionQuery, speechPool, allowedGroups)
-        );
+        const kept: typeof rawMods = [];
+        for (const m of rawMods) {
+          const low = m.optionQuery.trim().toLowerCase();
+          if (pendingModsLower.has(low) || isModifierMentionedInSpeech(m.optionQuery, speechPool, allowedGroups)) {
+            kept.push(m);
+            continue;
+          }
+          // The caller asked for this earlier (for example "extra cheese" before the item
+          // was in the cart). Keep it only when that earlier sentence was about this item,
+          // not a note that belonged to a different dish.
+          const recent = context?.recentCallerText ?? "";
+          if (
+            isKitchenNotePhrase(m.optionQuery) &&
+            recentNoteTargetsItem(m.optionQuery, recent, targetMenuItem, this.deps.menu)
+          ) {
+            note = mergeKitchenNotes(note, [m.optionQuery]) ?? undefined;
+          }
+        }
+        rawMods = kept;
       }
-      if (note && note.trim().toLowerCase() !== pendingNoteLower && !isNoteMentionedInSpeech(note, speechPool)) {
+      const recent = context?.recentCallerText ?? "";
+      const keptFromEarlierSentence =
+        Boolean(note) &&
+        Boolean(targetMenuItem) &&
+        recentNoteTargetsItem(note!, recent, targetMenuItem, this.deps.menu);
+      if (
+        note &&
+        note.trim().toLowerCase() !== pendingNoteLower &&
+        !isNoteMentionedInSpeech(note, speechPool) &&
+        !keptFromEarlierSentence
+      ) {
         note = undefined;
       }
 
@@ -2291,7 +2499,7 @@ export class OrderToolExecutor {
         if (fb) return fb;
         this.failedNameAttempts++;
       }
-      const msg = "What name should I put the order under?";
+      const msg = this.namePrompt();
       return {
         toolCallId,
         name: "set_name",
@@ -2316,7 +2524,7 @@ export class OrderToolExecutor {
         if (fb) return fb;
         this.failedNameAttempts++;
       }
-      const msg = "What name should I put the order under?";
+      const msg = this.namePrompt();
       return {
         toolCallId,
         name: "set_name",
@@ -2405,6 +2613,43 @@ export class OrderToolExecutor {
       };
     }
 
+    if (this.pendingItemSelection) {
+      const msg = this.pendingItemSelection.missingReason;
+      return {
+        toolCallId,
+        name: "read_back",
+        ok: false,
+        data: { code: "PENDING_CHOICE", message: msg, error: msg },
+      };
+    }
+
+    if (this.queuedItemRequests.length > 0) {
+      const name = this.queuedItemRequests[0]!.itemName;
+      const msg = `Before I read that back, I still need to add the ${name} you asked for.`;
+      return {
+        toolCallId,
+        name: "read_back",
+        ok: false,
+        data: { code: "MISSING_MENTIONED_DISH", message: msg, error: msg, itemName: name },
+      };
+    }
+
+    const missingDish = this.findUnfulfilledDishMention();
+    if (missingDish) {
+      const msg = `Before I read that back, I still need to add the ${missingDish.itemName} you asked for. Want me to add that?`;
+      return {
+        toolCallId,
+        name: "read_back",
+        ok: false,
+        data: {
+          code: "MISSING_MENTIONED_DISH",
+          message: msg,
+          error: msg,
+          itemName: missingDish.itemName,
+        },
+      };
+    }
+
     // If pickup time isn't set yet, auto-resolve immediate pickup if open, or require scheduled time if closed (D7)
     if (!this.cart.pickupAt) {
       const nowUtc = new Date(this.nowMs());
@@ -2444,7 +2689,7 @@ export class OrderToolExecutor {
 
     if (!isValidCustomerFirstName(this.cart.customerFirstName)) {
       this.cart.customerFirstName = null;
-      const msg = "What name should I put the order under?";
+      const msg = this.namePrompt();
       return {
         toolCallId,
         name: "read_back",
@@ -2506,7 +2751,8 @@ export class OrderToolExecutor {
         data: {
           alreadyConfirmed: true,
           order: this.confirmedOrder,
-          message: "You're all set! Anything else I can help with?",
+          message: "You're all set.",
+          alreadyConfirmedNoReask: true,
         },
       };
     }
@@ -2540,7 +2786,7 @@ export class OrderToolExecutor {
     }
 
     if (!this.cart.customerFirstName) {
-      const msg = "What name should I put the order under?";
+      const msg = this.namePrompt();
       return {
         toolCallId,
         name: "confirm_order",

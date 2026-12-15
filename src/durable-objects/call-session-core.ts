@@ -20,13 +20,22 @@ import { AudioRingBuffer } from "../audio/ring-buffer.js";
 import { extractSpokenPickupTime } from "../menu/hours.js";
 import {
   buildMenuQaSystemPrompt,
+  callerExplicitlyNamedItem,
+  detectBroadCategoryListQuestion,
   extractFluxKeyterms,
   normalizeMenuQuerySynonyms,
+  packSizeCaveat,
   searchMenu,
 } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
 import { DeterministicOrderEngine, resolveMenuItem, resolveOptionInGroup } from "../ordering/order-engine.js";
-import { ORDER_TOOL_DEFINITIONS, OrderToolExecutor, type PendingItemSelection } from "../ordering/tools.js";
+import {
+  isExplicitCancelOrHangup,
+  ORDER_TOOL_DEFINITIONS,
+  OrderToolExecutor,
+  type PendingItemSelection,
+} from "../ordering/tools.js";
+import { extractExplicitDishes } from "../ordering/utterance-dishes.js";
 import {
   computeRetentionUntil,
   containsCardLikeDigits,
@@ -801,7 +810,8 @@ function extractOtherDishesFromUtterance(
       matchedItem.available &&
       !matchedItem.is86 &&
       matchedItem.id !== pendingItemId &&
-      !seenIds.has(matchedItem.id)
+      !seenIds.has(matchedItem.id) &&
+      (callerExplicitlyNamedItem(query, matchedItem) || callerExplicitlyNamedItem(rawClause, matchedItem))
     ) {
       seenIds.add(matchedItem.id);
       results.push({ item: matchedItem, clauseText: rawClause });
@@ -826,6 +836,39 @@ const SHORT_CUTOFF_FRAGMENT_PATTERNS: RegExp[] = [
  * "I want to", or "Let me" so we can prompt naturally right away without burning LLM rounds (Fix 4).
  * Never matches real names, menu items, sizes, times, "Yes", "No", "Okay", "Nothing", or "Goodbye".
  */
+const LONE_HELLO_REGEX =
+  /^(?:hi|hello|hey|hi\s+there|hey\s+there|hello\s+there|good\s+(?:morning|afternoon|evening))[.!?\s]*$/i;
+
+/** A bare greeting with no order content. "Hello?" during the opening is one of these. */
+export function isLoneHello(text: string): boolean {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  return LONE_HELLO_REGEX.test(cleaned);
+}
+
+const NAME_INTRO_FRAGMENT_REGEX =
+  /^(?:i'?m|i\s+am|my|my\s+name(?:\s+is)?|it'?s|it\s+is|this\s+is|the\s+name(?:\s+is)?|call\s+me|under|for)$/i;
+
+/** "I'm" / "My" / "It's" with the actual name still to come. */
+export function isNameIntroFragment(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/[.!?,;:\s]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  return NAME_INTRO_FRAGMENT_REGEX.test(cleaned);
+}
+
+const POST_CONFIRM_DONE_REGEX =
+  /\b(that'?ll\s+be\s+all|that\s+will\s+be\s+all|that\s+was\s+(?:it|all)|that\s+is\s+all|that'?s\s+(?:all|it|everything)|nothing\s+else|no\s+more|i'?m\s+(?:good|done|all\s+set)|we'?re\s+(?:good|done|all\s+set)|all\s+set)\b|^\s*(no|nope|nah|nothing)[.!?\s]*(?:thanks|thank\s+you)?[.!?\s]*$/i;
+
+export function isPostConfirmDone(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  if (POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(cleaned)) return true;
+  return POST_CONFIRM_DONE_REGEX.test(cleaned);
+}
+
 export function isShortCutoffFragment(text: string): boolean {
   const cleaned = text
     .trim()
@@ -962,6 +1005,17 @@ export class CallSessionCore {
   private readonly history: LlmMessage[] = [];
   private readonly discussedItemIds: string[] = [];
   private readonly recentCallerUtterances: string[] = [];
+  private greetingAudioSent = false;
+  private greetingPlaybackActive = false;
+  private readonly earlyCallerTurns: Array<{
+    text: string;
+    confidence: number;
+    timestampMs: number;
+    transcriptConfidence?: number;
+  }> = [];
+  private nameFragmentBuffer = "";
+  private nameFragmentTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly NAME_FRAGMENT_HOLD_MS = 1400;
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
   private readonly recordedInboundMulaw: Uint8Array[] = [];
@@ -1141,6 +1195,9 @@ export class CallSessionCore {
           this.activeAgentPlayback = null;
           this.lastActivityMs = this.nowMs();
         }
+        if (evt.name.startsWith("greeting:")) {
+          this.greetingPlaybackActive = false;
+        }
         if (this.pendingCloseDrain && this.pendingCloseDrain.markName === evt.name) {
           this.resolvePendingCloseDrain(true);
         }
@@ -1300,6 +1357,178 @@ export class CallSessionCore {
     }
   }
 
+  private async tryRescuePendingAnswer(
+    callerText: string,
+    callerSeq: number
+  ): Promise<Awaited<ReturnType<OrderToolExecutor["execute"]>> | null> {
+    if (!this.orderTools || !this.activeMenu) return null;
+    const pending = this.orderTools.getPendingItemSelection();
+    const choices = pending ? this.orderTools.matchPendingMissingChoices(callerText) : null;
+    if (pending && choices) {
+      return this.orderTools.applyChoicesToPending(
+        {
+          size: choices.size?.name,
+          modifiers: choices.modifiers.map((m) => ({
+            groupId: m.group.id,
+            optionQuery: m.option.id,
+          })),
+        },
+        callerText,
+        `rescue-pending-${callerSeq}`
+      );
+    }
+    const reply = this.lastSpokenReply.toLowerCase();
+    const mentioned = this.activeMenu.menu.items.filter((i) => reply.includes(i.name.toLowerCase()));
+    if (mentioned.length !== 1) return null;
+    const item = mentioned[0]!;
+    const groups = new Map(this.activeMenu.menu.modifierGroups.map((g) => [g.id, g]));
+    for (const gid of item.modifierGroupIds) {
+      const group = groups.get(gid);
+      if (!group || group.min <= 0) continue;
+      const option = resolveOptionInGroup(group, callerText);
+      if (!option) continue;
+      return this.orderTools.execute(
+        {
+          id: `rescue-offer-${callerSeq}`,
+          name: "add_item",
+          arguments: { item: item.id, modifiers: [option.name] },
+        },
+        {
+          turnId: callerSeq,
+          callerText,
+          recentCallerText: this.recentCallerUtterances.join(" "),
+        }
+      );
+    }
+    return null;
+  }
+
+  private clauseChoosesModifierOf(itemId: string, clause: string): boolean {
+    if (!this.activeMenu) return false;
+    const item = this.activeMenu.menu.items.find((i) => i.id === itemId);
+    if (!item) return false;
+    const groups = new Map(this.activeMenu.menu.modifierGroups.map((g) => [g.id, g]));
+    return item.modifierGroupIds.some((gid) => {
+      const group = groups.get(gid);
+      return Boolean(group && resolveOptionInGroup(group, clause));
+    });
+  }
+
+  private isAwaitingSpokenName(): boolean {
+    return /\b(what name should i put|spell your first name)\b/i.test(this.lastSpokenReply);
+  }
+
+  private extractNameCandidate(text: string): string | null {
+    const intro =
+      /\b(?:my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|it'?s|i'?m|i\s+am|call\s+me|this\s+is)\s+([A-Za-z][A-Za-z'-]{1,25})\b/i.exec(
+        text
+      );
+    const raw = intro?.[1] ?? "";
+    if (raw) {
+      const titled = raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+      return titled;
+    }
+    const lone = text.trim().replace(/[.!?,]+$/g, "");
+    if (/^[A-Za-z][A-Za-z'-]{1,25}$/.test(lone)) {
+      return lone[0]!.toUpperCase() + lone.slice(1);
+    }
+    return null;
+  }
+
+  private async handleNameCaptureTurn(
+    text: string,
+    callerSeq: number
+  ): Promise<{ line: string; toolLog?: Array<Record<string, unknown>> }> {
+    if (!this.orderTools) {
+      return { line: "What name should I put the order under?" };
+    }
+    const candidate = this.extractNameCandidate(text) ?? "unknown";
+    const res = await this.orderTools.execute(
+      { id: `name-${callerSeq}`, name: "set_name", arguments: { first_name: candidate } },
+      {
+        turnId: callerSeq,
+        callerText: text,
+        recentCallerText: this.recentCallerUtterances.join(" "),
+        askedForName: true,
+      }
+    );
+    const toolLog: Array<Record<string, unknown>> = [
+      {
+        name: "set_name",
+        arguments: { first_name: candidate },
+        ok: res.ok,
+        data: res.data,
+      },
+    ];
+    if (!res.ok) {
+      return { line: String(res.data["message"] ?? "What name should I put the order under?"), toolLog };
+    }
+    const name = String(res.data["customerFirstName"] ?? candidate);
+    const state = this.orderTools.getCheckoutState(this.nowMs());
+    if (state === "needs_pickup_time") {
+      const missing = this.orderTools.getMissingCheckoutDetailPrompt(this.nowMs());
+      return { line: `Got it, ${name}. ${missing.message}`, toolLog };
+    }
+    if (state === "needs_readback" || state === "awaiting_confirmation") {
+      const rb = await this.orderTools.execute(
+        { id: `name-rb-${callerSeq}`, name: "read_back", arguments: {} },
+        { turnId: callerSeq, callerText: text }
+      );
+      toolLog.push({ name: "read_back", arguments: {}, ok: rb.ok, data: rb.data });
+      if (rb.ok && rb.mandatorySpokenText) return { line: rb.mandatorySpokenText, toolLog };
+      if (!rb.ok && typeof rb.data["message"] === "string") return { line: rb.data["message"], toolLog };
+    }
+    return { line: `Got it, I have the order under ${name}.`, toolLog };
+  }
+
+  private shouldHoldNameFragment(text: string): boolean {
+    return this.isAwaitingSpokenName() && isNameIntroFragment(text);
+  }
+
+  private clearNameFragmentTimer(): void {
+    if (this.nameFragmentTimer) {
+      clearTimeout(this.nameFragmentTimer);
+      this.nameFragmentTimer = null;
+    }
+  }
+
+  private armNameFragmentTimer(): void {
+    this.clearNameFragmentTimer();
+    this.nameFragmentTimer = setTimeout(() => {
+      this.nameFragmentTimer = null;
+      const held = this.nameFragmentBuffer.trim();
+      this.nameFragmentBuffer = "";
+      if (!held || this.finalized) return;
+      this.pendingTurnPromise = this.pendingTurnPromise
+        .then(() => this.handleCallerTurn(held, 0.5, this.nowMs()))
+        .catch((err) => {
+          logStructured("error", "turn.unhandled_error", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }, CallSessionCore.NAME_FRAGMENT_HOLD_MS);
+  }
+
+  private flushEarlyCallerTurns(): void {
+    const queued = this.earlyCallerTurns.splice(0);
+    for (const turn of queued) {
+      if (isLoneHello(turn.text)) continue;
+      this.pendingTurnPromise = this.pendingTurnPromise
+        .then(() =>
+          this.handleCallerTurn(turn.text, turn.confidence, turn.timestampMs, turn.transcriptConfidence)
+        )
+        .catch((err) => {
+          logStructured("error", "turn.unhandled_error", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
+  }
+
   private async playGreeting(): Promise<void> {
     const greetingText = buildGreetingText(this.ctx.restaurant.name);
     const cacheKey = `${this.ctx.restaurant.id}:greeting:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
@@ -1342,6 +1571,8 @@ export class CallSessionCore {
           callId: this.ctx.callId,
           error: err instanceof Error ? err.message : String(err),
         });
+        this.greetingAudioSent = true;
+        this.flushEarlyCallerTurns();
         return;
       }
     }
@@ -1354,6 +1585,8 @@ export class CallSessionCore {
       Math.round((greetingText.length / ESTIMATED_SPEECH_CHARS_PER_SEC) * 1000)
     );
     this.sendMulawAudio(audio, `greeting:${seq}:end`);
+    this.greetingAudioSent = true;
+    this.greetingPlaybackActive = true;
 
     await this.deps.store.recordCallTurn({
       id: greetingTurnId,
@@ -1384,6 +1617,7 @@ export class CallSessionCore {
       totalAudioDurationMs: audioDurationMs,
       bargeInAtMs: null,
     };
+    this.flushEarlyCallerTurns();
   }
 
   /**
@@ -1485,6 +1719,16 @@ export class CallSessionCore {
       this.callerTurnStartedWhileAgentSpeaking = this.isSpeaking;
       this.bargeInSuppressedForBackchannel = false;
 
+      // A "Hello?" while the disclosure is still going out must not clear it or jump ahead of it.
+      if (
+        event.text &&
+        isLoneHello(event.text) &&
+        ((this.greetingPlaybackActive && this.recentCallerUtterances.length === 0) ||
+          !this.greetingAudioSent)
+      ) {
+        return;
+      }
+
       if (this.pendingCloseDrain?.cancelOnBargeIn) {
         this.resolvePendingCloseDrain(false);
       }
@@ -1525,8 +1769,37 @@ export class CallSessionCore {
       this.callerTurnStartedWhileAgentSpeaking = false;
       this.bargeInSuppressedForBackchannel = false;
 
-      const text = event.text.trim();
+      let text = event.text.trim();
       if (!text) return;
+
+      if (!this.greetingAudioSent) {
+        this.earlyCallerTurns.push({
+          text,
+          confidence: event.confidence,
+          timestampMs: event.timestampMs,
+          transcriptConfidence: event.transcriptConfidence,
+        });
+        return;
+      }
+      if (
+        this.greetingPlaybackActive &&
+        isLoneHello(text) &&
+        this.recentCallerUtterances.length === 0
+      ) {
+        return;
+      }
+      if (this.shouldHoldNameFragment(text)) {
+        this.nameFragmentBuffer = this.nameFragmentBuffer
+          ? `${this.nameFragmentBuffer} ${text}`
+          : text;
+        this.armNameFragmentTimer();
+        return;
+      }
+      if (this.nameFragmentBuffer) {
+        text = `${this.nameFragmentBuffer} ${text}`.trim();
+        this.nameFragmentBuffer = "";
+        this.clearNameFragmentTimer();
+      }
 
       // I-03: Do not answer short backchannels ("mm-hm", "uh-huh", "yeah") uttered while the agent
       // was speaking and not awaiting a read-back confirmation or yes/no answer.
@@ -1852,6 +2125,9 @@ export class CallSessionCore {
 
     const itemNameNorm = normalizeMenuQuerySynonyms(item.name);
     const rawNorm = normalizeMenuQuerySynonyms(rawItem);
+    if (callerExplicitlyNamedItem(combinedCallerText, item) || callerExplicitlyNamedItem(currentCallerText, item)) {
+      return true;
+    }
     if (combinedCallerText.includes(itemNameNorm)) {
       return true;
     }
@@ -2197,7 +2473,7 @@ export class CallSessionCore {
         return;
       }
       const words = redactedText.split(/\s+/).filter(Boolean);
-      if (POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(redactedText) && words.length <= 10) {
+      if (isPostConfirmDone(redactedText) && words.length <= 14) {
         const goodbye = this.pickVariedLine([
           `Thanks so much for calling ${this.ctx.restaurant.name}! Have a great day.`,
           `You're all set — thanks for calling ${this.ctx.restaurant.name}, and have a great day!`,
@@ -2234,6 +2510,18 @@ export class CallSessionCore {
         allowReciprocation: askedHowAboutYou,
       });
       if (smallTalkKind) {
+        const pendingNow = this.orderTools?.getPendingItemSelection();
+        const midOrder =
+          Boolean(pendingNow) ||
+          (this.orderTools?.getCart().items.length ?? 0) > 0 ||
+          (this.orderTools?.getQueuedItemRequests().length ?? 0) > 0;
+        if (smallTalkKind === "greeting" && midOrder) {
+          const nudge = pendingNow
+            ? `I'm right here. ${pendingNow.missingReason}`
+            : "I'm right here. What else can I get for you?";
+          await recordAndSpeakSimpleReply(nudge);
+          return;
+        }
         const reply = this.buildSmallTalkReply(smallTalkKind, false);
         this.smallTalkTurns++;
         await recordAndSpeakSimpleReply(reply);
@@ -2431,6 +2719,80 @@ export class CallSessionCore {
       ]);
       await recordAndSpeakSimpleReply(`${prefix}${opener}`);
       return;
+    }
+
+    // Caller is done adding. Ask only for the missing checkout detail instead of another menu list.
+    if (
+      this.orderTools &&
+      !this.orderTools.getConfirmedOrder() &&
+      !this.orderTools.getPendingItemSelection() &&
+      this.orderTools.getQueuedItemRequests().length === 0 &&
+      /\b(that'?ll be all|that will be all|that'?s (?:all|everything|it)|that is all|that was everything|nothing else|i'?m done|that would be all|that completes|that would complete)\b/i.test(
+        redactedText
+      )
+    ) {
+      const state = this.orderTools.getCheckoutState(this.nowMs());
+      if (state === "needs_name") {
+        await recordAndSpeakSimpleReply("What name should I put the order under?");
+        return;
+      }
+      if (state === "needs_pickup_time") {
+        await recordAndSpeakSimpleReply(this.orderTools.getMissingCheckoutDetailPrompt(this.nowMs()).message);
+        return;
+      }
+      if (state === "needs_readback") {
+        const rb = await this.orderTools.execute(
+          { id: `done-rb-${callerSeq}`, name: "read_back", arguments: {} },
+          { turnId: callerSeq, callerText: redactedText, recentCallerText: this.recentCallerUtterances.join(" ") }
+        );
+        const line = rb.mandatorySpokenText ?? String(rb.data["message"] ?? "");
+        if (line) {
+          await recordAndSpeakSimpleReply(line, [{ name: "read_back", ok: rb.ok, data: rb.data }]);
+          return;
+        }
+      }
+    }
+
+    // Name capture: never answer a fragment or a bad guess with a menu list.
+    if (
+      this.orderTools &&
+      this.isAwaitingSpokenName() &&
+      !isExplicitCancelOrHangup(redactedText) &&
+      !HUMAN_TRANSFER_REGEX.test(redactedText)
+    ) {
+      const nameReply = await this.handleNameCaptureTurn(redactedText, callerSeq);
+      await recordAndSpeakSimpleReply(nameReply.line, nameReply.toolLog);
+      return;
+    }
+
+    // Broad category questions are answered from the menu in code, so the caller hears every item
+    // without a second model round and without items from another category.
+    if (this.activeMenu && !this.orderTools?.getPendingItemSelection()) {
+      const listed = detectBroadCategoryListQuestion(this.activeMenu.menu, redactedText);
+      if (listed) {
+        const names = listed.items.map((i) => i.name);
+        this.rememberDiscussedItemIds(listed.items.map((i) => i.id));
+        const listReply =
+          names.length <= 10
+            ? `Sure thing! For ${listed.categoryName.toLowerCase()}, we have the ${joinNaturalOrList(names)}. Which one sounds good?`
+            : `Sure thing! For ${listed.categoryName.toLowerCase()}, we have the ${joinNaturalOrList(names.slice(0, 8))}, and ${names.length - 8} more. Which one sounds good?`;
+        await recordAndSpeakSimpleReply(listReply);
+        return;
+      }
+    }
+
+    // A pack size we don't sell has to be described as the item we actually have.
+    if (this.activeMenu && /\b(?:two|2)\s*-?\s*lit(?:er|re)s?\b/i.test(redactedText)) {
+      const hits = searchMenu(this.activeMenu.menu, redactedText, 3);
+      const top = hits[0];
+      if (top) {
+        const caveat = packSizeCaveat(redactedText, top.item);
+        if (caveat) {
+          const offer = `We don't have that size. We do have a ${top.item.name}. ${caveat} Would you like that?`;
+          await recordAndSpeakSimpleReply(offer);
+          return;
+        }
+      }
     }
 
     // Standard LLM turn with deterministic tool-calling loop (Section 7 Step 7)
@@ -2632,17 +2994,25 @@ export class CallSessionCore {
             tc.name === "add_item" &&
             !this.isAddItemMentionedOrInContext(tc.arguments ?? {}, redactedText)
           ) {
-            const msg = "Go right ahead, what would you like to order?";
-            result = {
-              toolCallId: tc.id,
-              name: tc.name,
-              ok: false,
-              data: {
-                code: "UNMENTIONED_ITEM",
-                message: msg,
-                error: msg,
-              },
-            };
+            const rescued = await this.tryRescuePendingAnswer(redactedText, callerSeq);
+            if (rescued) {
+              result = rescued;
+            } else {
+              const pendingNow = this.orderTools.getPendingItemSelection();
+              const msg = pendingNow?.missingReason
+                ? pendingNow.missingReason
+                : "What would you like to order?";
+              result = {
+                toolCallId: tc.id,
+                name: tc.name,
+                ok: false,
+                data: {
+                  code: "UNMENTIONED_ITEM",
+                  message: msg,
+                  error: msg,
+                },
+              };
+            }
           } else {
             // Isolate callerText for a different dish in a multi-clause answer+dish utterance
             // (e.g. "Medium, and the wings" -> wings gets "the wings" so "Medium" never leaks!)
@@ -2720,6 +3090,10 @@ export class CallSessionCore {
             this.consecutiveConfirmFailureCount = 0;
             if (controlAction?.type === "end_call") {
               controlAction = undefined;
+            }
+            if (result.data["alreadyConfirmed"] === true && isPostConfirmDone(redactedText)) {
+              mandatorySpeech = `Thanks so much for calling ${this.ctx.restaurant.name}! Have a great day.`;
+              controlAction = { type: "end_call", reason: "caller_done_after_confirm" };
             }
           }
           if (
@@ -2821,6 +3195,56 @@ export class CallSessionCore {
               arguments: { item: other.item.id },
               ok: autoAddRes.ok,
               data: autoAddRes.data,
+            });
+          }
+        }
+
+        // A sentence that names two dishes ("a large pizza and twelve wings") must not stop
+        // after the first one the model added.
+        if (
+          round === 0 &&
+          this.activeMenu &&
+          !mandatorySpeech &&
+          !controlAction &&
+          !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
+          !(/\?/.test(redactedText) ||
+            /\b(does|do you|is there|are there|how much|what|which|can you tell|tell me)\b/i.test(redactedText))
+        ) {
+          const { dishes } = extractExplicitDishes(redactedText, this.activeMenu.menu);
+          for (const dish of dishes) {
+            if (handledItemIdsInRound.has(dish.item.id)) continue;
+            if (this.orderTools.getCart().items.some((l) => l.itemRef === dish.item.id)) continue;
+            if (this.orderTools.getPendingItemSelection()?.itemId === dish.item.id) continue;
+            if (this.orderTools.isItemQueued(dish.item.id)) continue;
+            const anchorIds = [
+              ...handledItemIdsInRound,
+              ...this.orderTools.getCart().items.map((line) => line.itemRef),
+              this.orderTools.getPendingItemSelection()?.itemId ?? "",
+            ];
+            if (anchorIds.some((id) => id && this.clauseChoosesModifierOf(id, dish.clauseText))) {
+              continue;
+            }
+            const autoDish = await this.orderTools.execute(
+              {
+                id: `auto-named-${callerSeq}-${dish.item.id}`,
+                name: "add_item",
+                arguments: { item: dish.item.id, size: dish.sizeQuery },
+              },
+              {
+                turnId: callerSeq,
+                callerText: dish.clauseText,
+                recentCallerText: this.recentCallerUtterances.join(" "),
+              }
+            );
+            roundResults.push(autoDish);
+            handledItemIdsInRound.add(dish.item.id);
+            allCallsDeduplicated = false;
+            executedToolLog.push({
+              id: autoDish.toolCallId,
+              name: autoDish.name,
+              arguments: { item: dish.item.id, size: dish.sizeQuery },
+              ok: autoDish.ok,
+              data: autoDish.data,
             });
           }
         }
@@ -3021,8 +3445,11 @@ export class CallSessionCore {
     let contextualFallback = UNPARSEABLE_TOOL_FALLBACK_SPEECH;
     if (this.orderTools && this.orderTools.getCart().items.length > 0 && !this.orderTools.getConfirmedOrder()) {
       const state = this.orderTools.getCheckoutState(this.nowMs());
-      if (state === "needs_name") {
-        contextualFallback = "What name should I put the order under?";
+      const pendingNow = this.orderTools.getPendingItemSelection();
+      if (pendingNow?.missingReason) {
+        contextualFallback = pendingNow.missingReason;
+      } else if (state === "needs_name") {
+        contextualFallback = this.orderTools.getMissingCheckoutDetailPrompt(this.nowMs()).message;
       } else if (state === "needs_pickup_time") {
         contextualFallback = this.orderTools.getMissingCheckoutDetailPrompt(this.nowMs()).message;
       }
@@ -3091,7 +3518,10 @@ export class CallSessionCore {
 
     if (controlAction?.type === "transfer") {
       await this.closeSocketAfterAudioDrains("transfer", playback, { cancelOnBargeIn: false });
-    } else if (controlAction?.type === "end_call" && !confirmedInThisTurn) {
+    } else if (
+      controlAction?.type === "end_call" &&
+      (!confirmedInThisTurn || controlAction.reason === "caller_done_after_confirm")
+    ) {
       await this.closeSocketAfterAudioDrains("end_call", playback, { cancelOnBargeIn: true });
     }
   }
@@ -3896,7 +4326,7 @@ export class CallSessionCore {
     const confirmed = this.orderTools.getConfirmedOrder();
     switch (state) {
       case "confirmed":
-        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Do NOT repeat the order number unless the caller asks for it. Answer closing remarks like "that sounds good" or "thanks" warmly or ask "Anything else?", and call end_call only if they say goodbye or need nothing else.`;
+        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Do NOT repeat the order number unless the caller asks for it. Do NOT call confirm_order again. On "no thanks", "that'll be all", or "that was it", say one goodbye and call end_call. Do not ask "anything else" again.`;
       case "awaiting_confirmation":
         return "CHECKOUT STATE: awaiting_confirmation (read_back already delivered). If the caller confirms, call confirm_order(caller_confirmed=true) right away and do NOT call end_call. If they want a change, update the cart first.";
       case "needs_readback":

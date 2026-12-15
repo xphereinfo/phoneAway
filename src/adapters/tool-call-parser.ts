@@ -337,6 +337,11 @@ export function sanitizeSpokenReply(
     return { text: fallbackText, wasFallback: true, reason: "tool_json" };
   }
 
+  // Internal guard text must never be spoken as if it were the agent's own reply.
+  if (/go right ahead, what would you like to order\??/i.test(cleaned)) {
+    return { text: fallbackText, wasFallback: true, reason: "meta_reasoning" };
+  }
+
   // Block leaked reasoning / meta text (e.g. "caller's first name, which is unknown at this point, so we'l")
   if (containsMetaOrReasoningText(cleaned)) {
     return { text: fallbackText, wasFallback: true, reason: "meta_reasoning" };

@@ -125,6 +125,181 @@ function tokenize(text: string): string[] {
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
 }
 
+const GENERIC_CATEGORY_WORDS = new Set([
+  "burger",
+  "burgers",
+  "hamburger",
+  "pizza",
+  "pizzas",
+  "salad",
+  "salads",
+  "sandwich",
+  "sandwiches",
+  "wrap",
+  "wraps",
+  "starter",
+  "starters",
+  "appetizer",
+  "appetizers",
+  "entree",
+  "entrees",
+  "side",
+  "sides",
+  "drink",
+  "drinks",
+  "beverage",
+  "beverages",
+  "dessert",
+  "desserts",
+]);
+
+const CATEGORY_QUESTION_FILLER = new Set([
+  ...STOP_WORDS,
+  "kind",
+  "kinds",
+  "type",
+  "types",
+  "option",
+  "options",
+  "different",
+  "guys",
+  "like",
+  "menu",
+  "your",
+  "our",
+  "there",
+  "got",
+  "anything",
+  "something",
+  "list",
+  "tell",
+  "show",
+  "else",
+]);
+
+/**
+ * Light stem so "smashed" matches "smash" and "wings" matches "wing",
+ * while "smashed" does not match "mashed" / "mash".
+ */
+export function stemToken(word: string): string {
+  let w = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (w.length <= 3) return w;
+  if (w.endsWith("ies") && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith("ing") && w.length > 5) return w.slice(0, -3);
+  if (w.endsWith("ed") && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith("es") && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith("s") && !w.endsWith("ss") && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+export function speechTokens(text: string): string[] {
+  return normalizeMenuQuerySynonyms(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** Whole-word phrase match with stemming. "mash" does not match inside "smashed". */
+export function phraseMatchesText(phrase: string, text: string): boolean {
+  const phraseTokens = speechTokens(phrase)
+    .map(stemToken)
+    .filter((t) => t.length >= 2);
+  if (phraseTokens.length === 0) return false;
+  const textTokens = speechTokens(text).map(stemToken);
+  for (let i = 0; i + phraseTokens.length <= textTokens.length; i++) {
+    let ok = true;
+    for (let j = 0; j < phraseTokens.length; j++) {
+      if (textTokens[i + j] !== phraseTokens[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+export function isGenericOnlyPhrase(phrase: string): boolean {
+  const tokens = speechTokens(phrase);
+  return tokens.length > 0 && tokens.every((t) => GENERIC_CATEGORY_WORDS.has(t) || GENERIC_CATEGORY_WORDS.has(stemToken(t)));
+}
+
+/**
+ * Fuzzy typos ("margarita" -> "margherita") are allowed. Stem changes like smash/mash are not.
+ */
+export function allowsFuzzyTokenMatch(a: string, b: string): boolean {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  if (!left || !right) return false;
+  if (stemToken(left) === stemToken(right)) return true;
+  if (left.length >= 3 && right.length >= 3 && left.slice(0, 3) === right.slice(0, 3)) return true;
+  return false;
+}
+
+export function callerExplicitlyNamedItem(
+  text: string,
+  item: Pick<MenuItem, "name" | "spokenNicknames">
+): boolean {
+  if (phraseMatchesText(item.name, text)) return true;
+  for (const nick of item.spokenNicknames) {
+    if (isGenericOnlyPhrase(nick)) continue;
+    if (phraseMatchesText(nick, text)) return true;
+  }
+  const textStems = new Set(speechTokens(text).map(stemToken));
+  const distinctive = speechTokens(item.name)
+    .map(stemToken)
+    .filter((t) => t.length >= 4 && !GENERIC_CATEGORY_WORDS.has(t));
+  return distinctive.some((t) => textStems.has(t));
+}
+
+export function listAvailableItemsInCategory(
+  menu: MenuSnapshotV1,
+  categoryWord: string
+): { categoryId: string; categoryName: string; items: MenuItem[] } | null {
+  const stem = stemToken(categoryWord);
+  if (!stem || stem.length < 3) return null;
+  const cats = menu.categories.filter((c) => {
+    const words = c.name.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    return words.some((w) => stemToken(w) === stem);
+  });
+  if (cats.length !== 1) return null;
+  const cat = cats[0]!;
+  const items = menu.items.filter((i) => i.categoryId === cat.id && i.available && !i.is86);
+  if (items.length === 0) return null;
+  return { categoryId: cat.id, categoryName: cat.name, items };
+}
+
+/**
+ * "What burgers do you have?" / "do you guys have different burgers" — a whole category,
+ * not a named dish and not "do you have an elk burger?".
+ */
+export function detectBroadCategoryListQuestion(
+  menu: MenuSnapshotV1,
+  text: string
+): { categoryId: string; categoryName: string; items: MenuItem[] } | null {
+  if (!/\b(what|which|kinds?|options|do you have|tell me|list|different)\b/i.test(text)) return null;
+  if (/\b(how much|price|cost|allerg|ingredient|calories)\b/i.test(text)) return null;
+  const tokens = speechTokens(text).filter((t) => !CATEGORY_QUESTION_FILLER.has(t) && !CATEGORY_QUESTION_FILLER.has(stemToken(t)));
+  const categoryHits = tokens
+    .map((t) => ({ token: t, listed: listAvailableItemsInCategory(menu, t) }))
+    .filter((h) => h.listed);
+  if (categoryHits.length !== 1) return null;
+  const extra = tokens.filter((t) => stemToken(t) !== stemToken(categoryHits[0]!.token));
+  if (extra.length > 0) return null;
+  return categoryHits[0]!.listed;
+}
+
+/**
+ * When a caller asks for a pack size the menu item doesn't come in, describe the real item.
+ */
+export function packSizeCaveat(query: string, item: MenuItem): string | null {
+  if (!/\b(?:two|2)\s*-?\s*lit(?:er|re)s?\b/i.test(query)) return null;
+  const sizes = item.sizes ?? [];
+  const hasTwoLiter = sizes.some((s) => /\blit(?:er|re)/i.test(s.name) && /\b(?:2|two)\b/i.test(s.name));
+  if (hasTwoLiter) return null;
+  return `${item.name} is a single bottle, not a two-liter.`;
+}
+
 /**
  * Deterministic menu search (Section 8.2 & 9):
  * Finds only the menu items relevant to the caller's utterance so the LLM prompt stays compact.
@@ -153,19 +328,16 @@ export function searchMenu(
 
     let score = 0;
 
-    // Exact or substring match on item name or spoken nickname
+    // Exact or whole-word (stemmed) match. Substring checks are intentionally not used:
+    // "mash" must not score inside "smashed", and "cheese" must not score inside "cheeseburger".
     if (nameLower === normalizedQuery || nicknamesLower.includes(normalizedQuery)) {
       score += 100;
+    } else if (phraseMatchesText(item.name, normalizedQuery)) {
+      score += 95;
     } else if (
-      normalizedQuery.includes(nameLower) ||
-      nicknamesLower.some((nick) => nick.length >= 4 && normalizedQuery.includes(nick))
+      nicknamesLower.some((nick) => !isGenericOnlyPhrase(nick) && phraseMatchesText(nick, normalizedQuery))
     ) {
-      score += 75;
-    } else if (
-      nameLower.includes(normalizedQuery) ||
-      nicknamesLower.some((nick) => nick.includes(normalizedQuery))
-    ) {
-      score += 60;
+      score += 95;
     }
 
     // Category match (e.g. "what burgers do you have?", "barbecue burger")
@@ -183,16 +355,20 @@ export function searchMenu(
       score += 35;
     }
 
-    // Token-level overlap across name, nicknames, dietary tags, and description
+    // Token-level overlap on stems, never raw substrings ("smash" != "mashed").
+    const nameStems = new Set(speechTokens(nameLower).map(stemToken));
+    const nickStems = new Set(nicknamesLower.flatMap((n) => speechTokens(n).map(stemToken)));
+    const descStems = new Set(speechTokens(descLower).map(stemToken));
+    const dietStems = new Set(dietaryLower.flatMap((d) => speechTokens(d).map(stemToken)));
     for (const token of meaningfulTokens) {
-      const singular = token.endsWith("s") && token.length > 3 ? token.slice(0, -1) : token;
-      if (nameLower.includes(token) || nameLower.includes(singular)) {
+      const stem = stemToken(token);
+      if (nameStems.has(stem)) {
         score += 20;
-      } else if (nicknamesLower.some((n) => n.includes(token) || n.includes(singular))) {
+      } else if (nickStems.has(stem)) {
         score += 18;
-      } else if (dietaryLower.some((d) => d.includes(token) || d.includes(singular))) {
+      } else if (dietStems.has(stem)) {
         score += 15;
-      } else if (descLower.includes(token) || descLower.includes(singular)) {
+      } else if (descStems.has(stem)) {
         score += 8;
       }
     }
@@ -417,7 +593,7 @@ export function buildMenuQaSystemPrompt(
     `Friendly counter staff for ${restaurant.name}. Keep a warm, natural tone all call ("Sure thing", "You got it"), varied 1–2 sentence replies with contractions; no JSON, markdown, reasoning, or placeholders.`,
     `Small talk: reply warmly in 1 sentence to greetings, "how are you", weather, compliments, or jokes, reciprocate, then ease into ordering; never invent weather/events/names or call tools.`,
     `Hours: ${openLine} Categories: ${categoryList}.`,
-    `Ordering steps: (1) Ask what they'd like (don't offer menu unprompted; no unmentioned items; for a broad category like "burger", list options and ask); (2) add items and ask missing required choices — never guess cook temp, side, or note; save "extra sauce"/"no onions" via change_item(note); (3) set_name only if spoken; (4) set_pickup_time; (5) read_back once name is known; (6) confirm_order only after yes; (7) after confirm, warm goodbye on "no, thank you" (no order number unless asked); never end_call on unconfirmed draft unless they cancel.`,
+    `Ordering steps: (1) Ask what they'd like; list a whole category fully or say there are more; never add an item they didn't name. (2) Ask missing choices; never guess cook temp or side; save "extra cheese"/"no onions" as a note and say so. (3) set_name only if spoken. (4) set_pickup_time. (5) read_back once the name is known and every requested dish is in the cart. (6) confirm_order once, only after yes. (7) After confirm, one goodbye and end_call on "no thanks" or "that's all"; do not ask "anything else" again. Never end_call on an unconfirmed draft unless they cancel.`,
     `Rules: Use only MENU CONTEXT items/prices (spoken as written, no math). Never claim tool success unless ok:true. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup. Allergies: read listed text + "${ALLERGY_POLICY_LINE}"`,
     `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,
