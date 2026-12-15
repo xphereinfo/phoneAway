@@ -377,24 +377,27 @@ describe("Friendly counter-staff tone, small talk, and Dec 11 test-call fixes (2
   });
 
   // ─── Section 2: Call 277602f1 fixes (a - i) ───────────────────────────────
-  it("Fix 2a (277602f1): opening overlap 'Hi.' during greeting then 'Hello?' gets warm varied hellos", async () => {
+  it("Fix 2a: Hello during the opening disclosure does not jump ahead of it", async () => {
     let llmCalls = 0;
     const h = await createToneHarness({
       llm: makeNoCallLlm(() => llmCalls++),
       echoGreetingMark: false, // greeting still playing!
     });
 
-    // Caller says "Hi." at 3.6s while greeting is still playing
+    const spokenBefore = h.spokenCalls.length;
+    const disclosure = h.spokenCalls[spokenBefore - 1]?.text ?? "";
+    expect(disclosure.toLowerCase()).toContain("recorded");
+
+    // Caller says "Hi." while the disclosure is still playing
     h.advanceMs(3600);
     h.flux.emit({ type: "turnStart", text: "Hi.", timestampMs: Date.now() });
     const r1 = await h.say("Hi.");
-    expect(r1.toLowerCase()).toMatch(/hi there|hey there|hello/);
-    expect(r1).not.toBe("What can I get for you?");
+    expect(h.spokenCalls.length).toBe(spokenBefore);
+    expect(r1.toLowerCase()).toContain("recorded");
 
-    // Caller says "Hello?" at 5.5s
     const r2 = await h.say("Hello?");
-    expect(r2.toLowerCase()).toMatch(/hi there|hey there|hello/);
-    expect(r2).not.toBe(r1);
+    expect(h.spokenCalls.length).toBe(spokenBefore);
+    expect(r2).toBe(r1);
     expect(llmCalls).toBe(0);
 
     h.store.close();

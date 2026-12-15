@@ -3,7 +3,7 @@ import type {
   ItemValidationResult,
   OrderingEngineAdapter,
 } from "../adapters/ordering-engine.js";
-import { normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
+import { allowsFuzzyTokenMatch, normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
 import type {
   Cart,
@@ -283,19 +283,22 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
         .filter((t) => t.length >= 5),
     ];
     let bestDist = Infinity;
-    for (const phrase of targetPhrases) {
-      const fullMaxLen = Math.max(qNorm.length, phrase.length);
-      const fullLimit = fullMaxLen >= 7 ? 2 : fullMaxLen >= 5 ? 1 : 0;
-      const fullDist = editDistance(qNorm, phrase);
-      if (fullDist <= fullLimit && fullDist < bestDist) bestDist = fullDist;
+      for (const phrase of targetPhrases) {
+        const fullMaxLen = Math.max(qNorm.length, phrase.length);
+        const fullLimit = fullMaxLen >= 7 ? 2 : fullMaxLen >= 5 ? 1 : 0;
+        if (allowsFuzzyTokenMatch(qNorm, phrase)) {
+          const fullDist = editDistance(qNorm, phrase);
+          if (fullDist <= fullLimit && fullDist < bestDist) bestDist = fullDist;
+        }
 
-      for (const qt of qTokens) {
-        const tokMaxLen = Math.max(qt.length, phrase.length);
-        const tokLimit = tokMaxLen >= 7 ? 2 : tokMaxLen >= 5 ? 1 : 0;
-        const tokDist = editDistance(qt, phrase);
-        if (tokDist <= tokLimit && tokDist < bestDist) bestDist = tokDist;
+        for (const qt of qTokens) {
+          if (!allowsFuzzyTokenMatch(qt, phrase)) continue;
+          const tokMaxLen = Math.max(qt.length, phrase.length);
+          const tokLimit = tokMaxLen >= 7 ? 2 : tokMaxLen >= 5 ? 1 : 0;
+          const tokDist = editDistance(qt, phrase);
+          if (tokDist <= tokLimit && tokDist < bestDist) bestDist = tokDist;
+        }
       }
-    }
     if (bestDist <= 2) {
       fuzzyHits.push({ item, dist: bestDist });
     }
@@ -890,12 +893,13 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
     const modifiers = allowedGroups.flatMap((g) => selectionsByGroup.get(g.id)!);
     const modDesc =
       modifiers.length > 0 ? ` with ${joinSpokenList(modifiers.map((m) => m.nameCopy), "and")}` : "";
+    const noteDesc = cleanNote ? `, and I noted ${cleanNote} for the kitchen` : "";
     const qtyPrefix = qty === 1 ? "a" : `${qty}`;
 
     return {
       ok: true,
       resolvedItem: resolvedItemRef,
-      message: `Got it, I added ${qtyPrefix} ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}${modDesc}.`,
+      message: `Got it, I added ${qtyPrefix} ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}${modDesc}${noteDesc}.`,
       item: {
         lineId: existingLineId ?? crypto.randomUUID(),
         itemRef: item.id,

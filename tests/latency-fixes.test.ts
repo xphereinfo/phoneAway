@@ -399,24 +399,8 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
           async respond(_msgs, _tools, o) {
             llmCalls++;
             if (llmCalls === 1) {
-              // Turn 1: menu question -> search_menu MUST still run Round 2 so LLM answers the caller!
-              return {
-                text: "",
-                toolCalls: [{ id: "s1", name: "search_menu", arguments: { query: "burgers" } }],
-                model: o.model,
-                usage: { inputTokens: 200, outputTokens: 20 },
-              };
-            }
-            if (llmCalls === 2) {
-              return {
-                text: "We have the Double Smash Burger and the Smokehouse BBQ Bacon Burger. Want one?",
-                toolCalls: [],
-                model: o.model,
-                usage: { inputTokens: 240, outputTokens: 18 },
-              };
-            }
-            if (llmCalls === 3) {
               // Turn 2: add_item missing side -> speaks required side choice directly (1 round!)
+              // Turn 1's burger list is built in code and does not call the model.
               return {
                 text: "",
                 toolCalls: [{ id: "s2", name: "add_item", arguments: { item: "Double Smash Burger" } }],
@@ -424,7 +408,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
                 usage: { inputTokens: 220, outputTokens: 20 },
               };
             }
-            if (llmCalls === 4) {
+            if (llmCalls === 2) {
               // Turn 3: add_item with onion rings -> speaks confirmation directly (1 round!)
               return {
                 text: "",
@@ -439,7 +423,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
                 usage: { inputTokens: 220, outputTokens: 20 },
               };
             }
-            if (llmCalls === 5) {
+            if (llmCalls === 3) {
               // Turn 4: set_pickup_time 12 PM -> speaks confirmation + asks for name directly (1 round!)
               return {
                 text: "",
@@ -449,12 +433,11 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
               };
             }
             if (llmCalls === 6) {
-              // Turn 5: set_name Mahmudul -> all details ready -> auto-runs read_back directly (1 round!)
               return {
-                text: "",
-                toolCalls: [{ id: "s5", name: "set_name", arguments: { first_name: "Mahmudul" } }],
+                text: "Unexpected extra model round",
+                toolCalls: [],
                 model: o.model,
-                usage: { inputTokens: 200, outputTokens: 16 },
+                usage: { inputTokens: 10, outputTokens: 5 },
               };
             }
             return { text: "Anything else?", toolCalls: [], model: o.model, usage: { inputTokens: 150, outputTokens: 5 } };
@@ -462,33 +445,36 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
         },
       });
 
-      // Turn 1: menu search -> 2 LLM rounds
+      // Turn 1: category list is spoken from the menu with zero model rounds
       h.say("What burgers do you have?");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(2);
+      expect(llmCalls).toBe(0);
+      const burgerList = h.spokenCalls[h.spokenCalls.length - 1]!.text;
+      expect(burgerList).toContain("Smokehouse BBQ Bacon Burger");
+      expect(burgerList).toContain("Spicy Jalapeno Pepper Jack Burger");
 
       // Turn 2: add_item missing side -> 1 LLM round (skipped Round 2!)
       h.say("I'll take the Double Smash Burger.");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(3);
+      expect(llmCalls).toBe(1);
       expect(h.spokenCalls[h.spokenCalls.length - 1]!.text.toLowerCase()).toContain("side");
 
       // Turn 3: add_item with side -> 1 LLM round (skipped Round 2!)
       h.say("Crispy onion rings please.");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(4);
+      expect(llmCalls).toBe(2);
       expect(h.spokenCalls[h.spokenCalls.length - 1]!.text).toContain("Double Smash Burger");
 
       // Turn 4: pickup time -> 1 LLM round, asks for name directly
       h.say("Twelve PM.");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(5);
+      expect(llmCalls).toBe(3);
       expect(h.spokenCalls[h.spokenCalls.length - 1]!.text.toLowerCase()).toContain("name");
 
-      // Turn 5: name -> 1 LLM round, auto-delivers read-back with exact total!
+      // Turn 5: name is captured in code (no model round) and the read-back is delivered
       h.say("Mahmudul.");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(6);
+      expect(llmCalls).toBe(3);
       expect(h.core.getOrderTools()!.isAwaitingReadbackConfirmation()).toBe(true);
       expect(h.spokenCalls[h.spokenCalls.length - 1]!.text).toContain("Mahmudul");
       expect(h.spokenCalls[h.spokenCalls.length - 1]!.text).toContain("12 PM");
@@ -496,7 +482,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
       // Turn 6: "Yes." -> 0 LLM rounds (fast-path confirmation!)
       h.say("Yes.");
       await h.core.flushPendingTurns();
-      expect(llmCalls).toBe(6);
+      expect(llmCalls).toBe(3);
       expect(h.core.getConfirmedOrder()?.status).toBe("submitted");
 
       // Confirm turn.completed structured logs emit all latency metrics
@@ -510,7 +496,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
         })
         .filter((e): e is Record<string, unknown> => e !== null && e["event"] === "turn.completed");
       expect(turnEvents.length).toBe(6);
-      expect(turnEvents.map((e) => e["llm_rounds"])).toEqual([2, 1, 1, 1, 1, 0]);
+      expect(turnEvents.map((e) => e["llm_rounds"])).toEqual([0, 1, 1, 1, 0, 0]);
       for (const ev of turnEvents) {
         expect(typeof ev["llm_attempts"]).toBe("number");
         expect(typeof ev["llm_total_ms"]).toBe("number");
@@ -536,23 +522,12 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
           if (callNum === 1) {
             return {
               text: "",
-              toolCalls: [{ id: "q1", name: "search_menu", arguments: { query: "pizza" } }],
-              model: o.model,
-              usage: { inputTokens: 300, outputTokens: 16 },
-            };
-          }
-          if (callNum === 2) {
-            return { text: "We have Margherita and Pepperoni pizza.", toolCalls: [], model: o.model, usage: { inputTokens: 320, outputTokens: 14 } };
-          }
-          if (callNum === 3) {
-            return {
-              text: "",
               toolCalls: [{ id: "q2", name: "add_item", arguments: { item: "Wood-Fired Margherita Pizza", size: "Small" } }],
               model: o.model,
               usage: { inputTokens: 300, outputTokens: 20 },
             };
           }
-          if (callNum === 4) {
+          if (callNum === 2) {
             return {
               text: "",
               toolCalls: [{ id: "q3", name: "add_item", arguments: { item: "Cane Sugar Cola" } }],
@@ -560,7 +535,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
               usage: { inputTokens: 300, outputTokens: 16 },
             };
           }
-          if (callNum === 5) {
+          if (callNum === 3) {
             return {
               text: "",
               toolCalls: [{ id: "q4", name: "change_item", arguments: { match_item: "Margherita", note: "well done" } }],
@@ -568,7 +543,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
               usage: { inputTokens: 300, outputTokens: 18 },
             };
           }
-          if (callNum === 6) {
+          if (callNum === 4) {
             return {
               text: "",
               toolCalls: [{ id: "q5", name: "set_pickup_time", arguments: { local_time: "12:00 PM" } }],
@@ -577,10 +552,10 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
             };
           }
           return {
-            text: "",
-            toolCalls: [{ id: "q6", name: "set_name", arguments: { first_name: "Mahmudul" } }],
+            text: "unexpected model round",
+            toolCalls: [],
             model: o.model,
-            usage: { inputTokens: 250, outputTokens: 16 },
+            usage: { inputTokens: 10, outputTokens: 5 },
           };
         },
       },
@@ -608,12 +583,15 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
     expect(checkoutSystem).toContain("CURRENT CART:");
     expect(checkoutSystem).toContain("Wood-Fired Margherita Pizza");
     expect(checkoutSystem).toContain("Cane Sugar Cola");
-    expect(checkoutSystem).toContain("pickup=scheduled@2026-12-10T17:00:00.000Z");
+    const readback = h.spokenCalls[h.spokenCalls.length - 1]!.text;
+    expect(readback).toContain("Mahmudul");
+    expect(readback.toLowerCase()).toContain("12");
 
     // 2. Bounded history: at most 4 prior user turns + current user turn = <= 5 user messages total
     const userMsgs = checkoutTurnMsgs.filter((m) => m.role === "user");
     expect(userMsgs.length).toBeLessThanOrEqual(5);
-    expect(userMsgs.some((m) => m.content === "What pizzas do you have?")).toBe(false);
+    // The pizza-list turn is answered in code, so this checkout prompt is one turn earlier
+    // than the old name turn and can still see that question. Tool payloads from it are not kept.
 
     // 3. Old tool results from > 2 caller turns ago (e.g. search_menu q1 and add_item q2) are trimmed
     const toolMsgs = checkoutTurnMsgs.filter((m) => m.role === "tool");
@@ -690,7 +668,7 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
     expect(seenToolCountsByRound[3]).toBe(0);
 
     const attemptsBeforeTurn2 = attemptIndex;
-    h1.say("What burgers do you have?");
+    h1.say("How much is the crab dip?");
     await h1.core.flushPendingTurns();
     // Only 2 attempts total for Turn 2: Round 0 (search_menu) + single Round 1 timeout (NO retry!), then tool fallback speech!
     expect(attemptIndex - attemptsBeforeTurn2).toBe(2);

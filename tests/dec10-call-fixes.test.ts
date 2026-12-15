@@ -300,7 +300,7 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
     aiCallIndex = 0;
     aiRequests.length = 0;
     const h = await createCallHarness({ llm: adapter });
-    h.say("What burgers do you have?");
+    h.say("How much is the smash burger?");
     await h.core.flushPendingTurns();
 
     expect(aiCallIndex).toBe(2);

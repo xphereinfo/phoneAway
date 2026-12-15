@@ -360,7 +360,7 @@ describe("Section 10 failure cases (Phase 2)", () => {
         },
       },
     });
-    hQuota.flux.emit({ type: "turnEnd", text: "What pizzas do you have?", confidence: 0.95, timestampMs: hQuota.getClockMs() });
+    hQuota.flux.emit({ type: "turnEnd", text: "What time do you close?", confidence: 0.95, timestampMs: hQuota.getClockMs() });
     await hQuota.core.flushPendingTurns();
     expect(hQuota.core.getOutcome()).toBe("transfer");
     expect(hQuota.core.getTransferReason()).toBe("workers_ai_quota_exhausted");

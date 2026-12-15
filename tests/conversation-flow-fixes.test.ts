@@ -599,7 +599,7 @@ describe("Natural conversation flow & turn-taking fixes (call 388375cb + review 
     const spokenBefore = h.spokenCalls.length;
 
     // Start a slow turn (LLM is generating, audio is NOT playing yet!)
-    h.say("What sides do you have?");
+    h.say("How much is the crab dip?");
     await new Promise((r) => setTimeout(r, 25));
 
     // Caller starts talking while LLM is still generating -> MUST cancel pending reply!
@@ -808,7 +808,7 @@ describe("Natural conversation flow & turn-taking fixes (call 388375cb + review 
     });
     await h.finishPlayback();
 
-    h.say("What entrees do you have?");
+    h.say("How much is the chicken parmesan?");
     await h.core.flushPendingTurns();
 
     // Advance clock 2000 ms into the 6000 ms reply, then caller interrupts (barge-in)!

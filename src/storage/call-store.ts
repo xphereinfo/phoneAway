@@ -10,6 +10,7 @@ import type {
   Restaurant,
   WeeklyHours,
 } from "../types/domain.js";
+import { base64ToBytes, bytesToBase64 } from "../audio/mulaw.js";
 import type { CallMetricsSummary } from "../telemetry/metrics.js";
 
 export interface RestaurantLookupResult {
@@ -561,21 +562,18 @@ export class D1KvCallStore implements CallStore {
   }
 
   async getCachedGreetingAudio(cacheKey: string): Promise<Uint8Array | null> {
-    if (!this.r2) {
+    // Greeting audio lives in KV. R2 is optional and is not required for the disclosure to start quickly.
+    const raw = await this.kv.get(`greeting-audio:${cacheKey}`);
+    if (!raw) return null;
+    try {
+      return base64ToBytes(raw);
+    } catch {
       return null;
     }
-    const obj = await this.r2.get(cacheKey);
-    if (!obj) return null;
-    return new Uint8Array(await obj.arrayBuffer());
   }
 
   async putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void> {
-    if (!this.r2) {
-      return;
-    }
-    await this.r2.put(cacheKey, mulawAudio, {
-      httpMetadata: { contentType: "audio/basic" },
-    });
+    await this.kv.put(`greeting-audio:${cacheKey}`, bytesToBase64(mulawAudio));
   }
 
   async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {
