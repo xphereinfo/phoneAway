@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DRAFT_ORDER_NUMBER_BASE } from "../../src/storage/call-store.js";
 import type {
   BenchmarkUsageDelta,
   CallFinalizationUpdate,
@@ -449,15 +450,45 @@ export class SqliteCallStore implements CallStore {
     this.greetingCache.set(cacheKey, mulawAudio);
   }
 
-  async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {
+  async getNextDailyOrderNumber(
+    restaurantId: string,
+    utcDate: string,
+    purpose: "confirmed" | "draft" = "confirmed"
+  ): Promise<number> {
+    if (purpose === "draft") {
+      const row = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(order_number), ?) AS max_num
+           FROM "order"
+           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number >= ?`
+        )
+        .get(DRAFT_ORDER_NUMBER_BASE - 1, restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE) as
+        | { max_num: number }
+        | undefined;
+      return (row?.max_num ?? DRAFT_ORDER_NUMBER_BASE - 1) + 1;
+    }
+
     const row = this.db
       .prepare(
         `SELECT COALESCE(MAX(order_number), 0) AS max_num
          FROM "order"
-         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?`
+         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?
+           AND status != 'draft' AND order_number < ?`
       )
-      .get(restaurantId, utcDate) as { max_num: number } | undefined;
-    return (row?.max_num ?? 0) + 1;
+      .get(restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE) as { max_num: number } | undefined;
+    let next = (row?.max_num ?? 0) + 1;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const taken = this.db
+        .prepare(
+          `SELECT 1 AS hit FROM "order"
+           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number = ?
+           LIMIT 1`
+        )
+        .get(restaurantId, utcDate, next) as { hit: number } | undefined;
+      if (!taken) return next;
+      next++;
+    }
+    return next;
   }
 
   async saveOrderIdempotent(

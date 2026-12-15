@@ -452,6 +452,46 @@ export function extractFluxKeyterms(menu: MenuSnapshotV1, maxKeyterms = 50): str
 }
 
 /**
+ * First names that showed up misheard on the staging line, plus a short set of common ones.
+ * Appended after menu names so a binding that keeps only the first 50 still boosts the menu.
+ * Workers AI Flux already accepts `keyterm` on the session open (no secret or wrangler change).
+ */
+export const COMMON_FIRST_NAME_KEYTERMS = [
+  "Muhammad",
+  "Ali",
+  "Rehab",
+  "Sam",
+  "Indy",
+  "James",
+  "Maria",
+  "Sarah",
+  "David",
+  "Michael",
+  "Jennifer",
+  "Chris",
+  "Alex",
+  "Omar",
+  "Sofia",
+  "Ahmed",
+  "Fatima",
+  "Wei",
+  "Jose",
+  "Olivia",
+];
+
+export function buildFluxKeyterms(menu: MenuSnapshotV1, maxMenu = 50, maxTotal = 70): string[] {
+  const keyterms = extractFluxKeyterms(menu, maxMenu);
+  const seen = new Set(keyterms.map((term) => term.toLowerCase()));
+  for (const name of COMMON_FIRST_NAME_KEYTERMS) {
+    if (keyterms.length >= maxTotal) break;
+    if (seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    keyterms.push(name);
+  }
+  return keyterms;
+}
+
+/**
  * Formats a single menu item with deterministic spoken prices and required choices for compact LLM context.
  */
 export function formatMenuItemForPrompt(

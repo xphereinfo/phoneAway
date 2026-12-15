@@ -339,7 +339,7 @@ describe("December 14 call failures", () => {
         name: "add_item",
         arguments: { item: "Smoky BBQ Chicken Pizza", size: "Large" },
       },
-      { callerText: "I want a large pizza and twelve wings." }
+      { callerText: "I want a large smoky barbecue chicken pizza and twelve wings." }
     );
     const read = await executor.execute(
       { id: "rb", name: "read_back", arguments: {} },

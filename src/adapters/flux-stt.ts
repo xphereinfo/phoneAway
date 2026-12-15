@@ -173,8 +173,11 @@ export class FluxSttAdapter implements SttAdapter {
       params["eager_eot_threshold"] = String(options.eagerEotThreshold);
     }
     if (options.keyterms && options.keyterms.length > 0) {
-      // Limit keyterms to top 50 menu phrases to keep Flux handshake compact
-      params["keyterm"] = options.keyterms.slice(0, 50);
+      // Menu names fill the first 50. Common first names follow, up to 70.
+      // `keyterm` is already a Flux session parameter (Workers AI model docs). No secret,
+      // binding, or wrangler change is required for these to be sent. If the binding
+      // silently keeps only 50, the menu names stay and the names are what get dropped.
+      params["keyterm"] = options.keyterms.slice(0, 70);
     }
 
     const res = (await this.ai.run(options.model, params, { websocket: true })) as Response & {

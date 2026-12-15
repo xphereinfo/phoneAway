@@ -13,6 +13,9 @@ import type {
 import { base64ToBytes, bytesToBase64 } from "../audio/mulaw.js";
 import type { CallMetricsSummary } from "../telemetry/metrics.js";
 
+/** Kitchen ticket numbers stay below this. Drafts use this band and are never spoken. */
+export const DRAFT_ORDER_NUMBER_BASE = 1_000_000;
+
 export interface RestaurantLookupResult {
   restaurant: Restaurant;
   phoneNumber: PhoneNumberMapping;
@@ -90,7 +93,11 @@ export interface CallStore {
   putCachedGreetingAudio(cacheKey: string, mulawAudio: Uint8Array): Promise<void>;
 
   // Phase 2: Multi-tenant order persistence & reviewer tickets (Section 13, PA-008)
-  getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number>;
+  getNextDailyOrderNumber(
+    restaurantId: string,
+    utcDate: string,
+    purpose?: "confirmed" | "draft"
+  ): Promise<number>;
   saveOrderIdempotent(order: ConfirmedOrder): Promise<{ order: ConfirmedOrder; created: boolean }>;
   markOrderSubmitted(
     orderId: string,
@@ -576,16 +583,51 @@ export class D1KvCallStore implements CallStore {
     await this.kv.put(`greeting-audio:${cacheKey}`, bytesToBase64(mulawAudio));
   }
 
-  async getNextDailyOrderNumber(restaurantId: string, utcDate: string): Promise<number> {
+  async getNextDailyOrderNumber(
+    restaurantId: string,
+    utcDate: string,
+    purpose: "confirmed" | "draft" = "confirmed"
+  ): Promise<number> {
+    if (purpose === "draft") {
+      const row = await this.db
+        .prepare(
+          `SELECT COALESCE(MAX(order_number), ?) AS max_num
+           FROM "order"
+           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number >= ?`
+        )
+        .bind(
+          DRAFT_ORDER_NUMBER_BASE - 1,
+          restaurantId,
+          utcDate,
+          DRAFT_ORDER_NUMBER_BASE
+        )
+        .first<{ max_num: number }>();
+      return (row?.max_num ?? DRAFT_ORDER_NUMBER_BASE - 1) + 1;
+    }
+
     const row = await this.db
       .prepare(
         `SELECT COALESCE(MAX(order_number), 0) AS max_num
          FROM "order"
-         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?`
+         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?
+           AND status != 'draft' AND order_number < ?`
       )
-      .bind(restaurantId, utcDate)
+      .bind(restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE)
       .first<{ max_num: number }>();
-    return (row?.max_num ?? 0) + 1;
+    let next = (row?.max_num ?? 0) + 1;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const taken = await this.db
+        .prepare(
+          `SELECT 1 AS hit FROM "order"
+           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number = ?
+           LIMIT 1`
+        )
+        .bind(restaurantId, utcDate, next)
+        .first<{ hit: number }>();
+      if (!taken) return next;
+      next++;
+    }
+    return next;
   }
 
   async saveOrderIdempotent(

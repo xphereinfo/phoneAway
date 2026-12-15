@@ -3,8 +3,14 @@ import type {
   ItemValidationResult,
   OrderingEngineAdapter,
 } from "../adapters/ordering-engine.js";
-import { allowsFuzzyTokenMatch, normalizeMenuQuerySynonyms, searchMenu } from "../menu/menu-search.js";
+import {
+  allowsFuzzyTokenMatch,
+  callerExplicitlyNamedItem,
+  normalizeMenuQuerySynonyms,
+  searchMenu,
+} from "../menu/menu-search.js";
 import { formatPriceSpoken } from "../menu/spoken-format.js";
+import { speakOrderDetails } from "./spoken-order.js";
 import type {
   Cart,
   CartItem,
@@ -55,6 +61,7 @@ export interface AddOrChangeItemOutcome {
     | "MISSING_REQUIRED_MODIFIER"
     | "MODIFIER_MAX_EXCEEDED"
     | "MODIFIER_INVALID"
+    | "MODIFIER_AMBIGUOUS"
     | "MODIFIER_UNAVAILABLE"
     | "NOTES_NOT_ALLOWED"
     | "INVALID_QUANTITY"
@@ -170,8 +177,20 @@ const GENERIC_CATEGORY_ALIASES: Record<string, string[]> = {
   desserts: ["desserts"],
 };
 
+const SIZE_ONLY_WORDS = new Set(["small", "medium", "large", "regular", "half", "full"]);
+
+/** "a large pizza" is still just "pizza". A named pizza keeps its other words. */
+export function stripSizeWords(qNorm: string): string {
+  return qNorm
+    .replace(/^(?:a|an|the|one|some|any)\s+/, "")
+    .split(" ")
+    .filter((word) => word && !SIZE_ONLY_WORDS.has(word) && !/^\d+$/.test(word))
+    .join(" ")
+    .trim();
+}
+
 function findGenericCategoryCandidates(menu: MenuSnapshotV1, qNorm: string): MenuItem[] {
-  const bare = qNorm.replace(/^(?:a|an|the|one|some|any)\s+/, "").trim();
+  const bare = stripSizeWords(qNorm);
   if (!bare || bare.includes(" ")) return [];
   const aliasTargets = GENERIC_CATEGORY_ALIASES[bare];
   const bareSingular = singularizeWord(bare);
@@ -243,6 +262,7 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
 
   // 2. Generic category word matching >= 2 available items (Fix 2b: "I want to order a burger" must
   //    ask which burger instead of silently picking Cedar Classic Cheeseburger via its "burger" nickname).
+  //    "a large pizza" is the same kind of guess: large is a size, not a pizza name.
   const categoryCandidates = findGenericCategoryCandidates(menu, qNorm);
   if (categoryCandidates.length >= 2) {
     return { kind: "ambiguous", candidates: categoryCandidates };
@@ -379,10 +399,241 @@ export function mergeKitchenNotes(
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
+const OPTION_QUERY_FILLERS = new Set([
+  "please",
+  "thanks",
+  "thank",
+  "with",
+  "and",
+  "the",
+  "side",
+  "for",
+  "just",
+  "get",
+  "want",
+  "like",
+  "medium",
+  "rare",
+  "well",
+  "done",
+  "confirm",
+  "order",
+  "burger",
+  "smash",
+  "double",
+  "plus",
+  "instead",
+  "note",
+  "allergy",
+  "please",
+]);
+
+/**
+ * A short nickname such as "fries" matches "fries" or "fries please".
+ * It does not match "seasoned fries": the extra word is a qualifier neither option owns.
+ */
+function optionLooseMatch(queryNorm: string, querySing: string, option: ModifierOption): boolean {
+  const names = [option.name, ...(option.spokenNicknames ?? [])];
+  const allowed = new Set<string>();
+  for (const raw of names) {
+    for (const word of norm(raw).split(" ")) {
+      if (word) allowed.add(word);
+    }
+  }
+  for (const raw of names) {
+    const n = norm(raw);
+    const nSing = singularizePhrase(raw);
+    if (!n) continue;
+    if (queryNorm === n || querySing === nSing) return true;
+    if ((n.includes(queryNorm) && queryNorm.length >= 4) || (nSing.includes(querySing) && querySing.length >= 4)) {
+      return true;
+    }
+    if (queryNorm.includes(n) || querySing.includes(nSing)) {
+      const extras = queryNorm
+        .split(" ")
+        .filter((word) => word.length >= 4 && !allowed.has(word) && !OPTION_QUERY_FILLERS.has(word));
+      if (extras.length === 0) return true;
+    }
+  }
+  return false;
+}
+
+const WEAK_MODIFIER_WORDS = new Set([
+  "fries",
+  "fry",
+  "side",
+  "sides",
+  "rings",
+  "ring",
+  "salad",
+  "sauce",
+  "house",
+  "crispy",
+  "sea",
+  "salt",
+  "choice",
+  "style",
+  "classic",
+]);
+
+/**
+ * Options in one group that the caller's words could mean.
+ * One strong match (sweet potato, onion) is a choice. Two fries and only the word "fries" is a question.
+ */
+function phraseAppears(speechNorm: string, phrase: string): boolean {
+  const normalized = norm(phrase);
+  if (!normalized) return false;
+  return ` ${speechNorm} `.includes(` ${normalized} `);
+}
+
+export function modifierOptionsFittingSpeech(
+  group: ModifierGroup,
+  speech: string,
+  menu?: MenuSnapshotV1
+): ModifierOption[] {
+  const speechNorm = norm(speech);
+  if (!speechNorm) return [];
+  const speechWords = new Set(speechNorm.split(" ").filter((word) => word.length >= 3));
+  const available = group.options.filter((option) => option.available && !option.is86);
+
+  const phraseHits = available.filter((option) => {
+    const phrases = [option.name, ...(option.spokenNicknames ?? [])].filter((phrase) => {
+      const words = norm(phrase).split(" ").filter(Boolean);
+      if (words.length >= 2) return true;
+      return words.length === 1 && !WEAK_MODIFIER_WORDS.has(words[0]!);
+    });
+    return phrases.some((phrase) => phraseAppears(speechNorm, phrase));
+  });
+  if (phraseHits.length === 1) return phraseHits;
+  // Several options were each named on purpose ("buffalo, honey bbq, and garlic").
+  // That is a max-choice problem, not an ambiguous guess.
+  if (phraseHits.length > 1) return [];
+
+  const otherItemWords = new Set<string>();
+  const otherGroupWords = new Set<string>();
+  if (menu) {
+    for (const item of menu.items) {
+      for (const nickname of item.spokenNicknames) {
+        const normalized = norm(nickname);
+        if (normalized && !normalized.includes(" ")) otherItemWords.add(normalized);
+      }
+    }
+    for (const other of menu.modifierGroups) {
+      if (other.id === group.id) continue;
+      for (const option of other.options) {
+        for (const word of norm(option.name).split(" ")) {
+          if (word.length >= 4) otherGroupWords.add(word);
+        }
+      }
+    }
+  }
+  const bareNickname = available.filter((option) =>
+    (option.spokenNicknames ?? []).some((nickname) => {
+      const nick = norm(nickname);
+      if (!nick || !phraseAppears(speechNorm, nick)) return false;
+      const allowed = new Set(norm(option.name).split(" ").concat(nick.split(" ")));
+      const words = speechNorm.split(" ");
+      const nickWords = nick.split(" ");
+      let windowWords = words;
+      for (let i = 0; i <= words.length - nickWords.length; i++) {
+        if (nickWords.every((word, offset) => words[i + offset] === word)) {
+          windowWords = words.slice(Math.max(0, i - 2), i + nickWords.length + 1);
+          break;
+        }
+      }
+      const extras = windowWords.filter(
+        (word) =>
+          word.length >= 4 &&
+          !allowed.has(word) &&
+          !OPTION_QUERY_FILLERS.has(word) &&
+          !otherItemWords.has(word) &&
+          !otherGroupWords.has(word)
+      );
+      return extras.length === 0;
+    })
+  );
+  if (bareNickname.length === 1) return bareNickname;
+
+  const scored = available
+    .map((option) => {
+      const words = norm(option.name)
+        .split(" ")
+        .filter((word) => word.length >= 3);
+      const optionWordSet = new Set(words);
+      const speechList = speechNorm.split(" ");
+      const strong: string[] = [];
+      for (let index = 0; index < speechList.length; index++) {
+        const word = speechList[index]!;
+        if (!optionWordSet.has(word) || WEAK_MODIFIER_WORDS.has(word) || word.length < 4) continue;
+        const prev = speechList[index - 1];
+        const next = speechList[index + 1];
+        const stuckToAnotherPhrase =
+          (prev && prev.length >= 3 && !optionWordSet.has(prev) && !OPTION_QUERY_FILLERS.has(prev)) ||
+          (next && next.length >= 3 && !optionWordSet.has(next) && !OPTION_QUERY_FILLERS.has(next));
+        if (stuckToAnotherPhrase) continue;
+        strong.push(word);
+      }
+      const weak = words.filter((word) => speechWords.has(word));
+      return { option, strong: strong.length, weak: weak.length };
+    })
+    .filter((entry) => entry.strong > 0 || entry.weak > 0);
+
+  const bestStrong = scored.reduce((max, entry) => Math.max(max, entry.strong), 0);
+  if (bestStrong > 0) {
+    return scored.filter((entry) => entry.strong === bestStrong).map((entry) => entry.option);
+  }
+  const weakHits = scored.filter((entry) => entry.weak > 0);
+  if (weakHits.length >= 2) return weakHits.map((entry) => entry.option);
+  if (weakHits.length === 1) return [weakHits[0]!.option];
+  return [];
+}
+
+/**
+ * The caller's words fit more than one item, and they did not actually name `chosen`.
+ * Returns those items so the agent asks instead of keeping the model's guess.
+ */
+export function unnamedAmbiguousTarget(
+  menu: MenuSnapshotV1,
+  callerText: string,
+  chosen: MenuItem
+): MenuItem[] | null {
+  if (!callerText.trim()) return null;
+  if (callerExplicitlyNamedItem(callerText, chosen)) return null;
+  const clauses = callerText
+    .split(/(?:[.;!?]+|,\s*(?:and|plus|also)\b|\band\b|\bplus\b)/i)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length >= 3);
+  const pieces = clauses.length > 0 ? clauses : [callerText];
+  for (const piece of pieces) {
+    const focused = stripSizeWords(norm(piece))
+      .split(" ")
+      .filter(
+        (word) =>
+          word &&
+          !OPTION_QUERY_FILLERS.has(word) &&
+          !["i", "id", "wed", "want", "like", "order", "get", "have", "can", "could", "please", "just", "me"].includes(
+            word
+          )
+      )
+      .join(" ");
+    const resolved = resolveMenuItem(menu, focused || piece);
+    if (resolved.kind !== "ambiguous") continue;
+    if (!resolved.candidates.some((candidate) => candidate.id === chosen.id)) continue;
+    const named = resolved.candidates.filter(
+      (candidate) =>
+        callerExplicitlyNamedItem(piece, candidate) || callerExplicitlyNamedItem(callerText, candidate)
+    );
+    if (named.length === 1) continue;
+    return resolved.candidates;
+  }
+  return null;
+}
+
 export function resolveOptionInGroup(
   group: ModifierGroup,
   optionQuery: string
 ): ModifierOption | null {
+  if (typeof optionQuery !== "string") return null;
   const trimmed = optionQuery.trim();
   if (!trimmed) return null;
   const byId = group.options.find((o) => o.id === trimmed);
@@ -403,20 +654,7 @@ export function resolveOptionInGroup(
   );
   if (exactSing) return exactSing;
 
-  const partial = group.options.filter(
-    (o) =>
-      norm(o.name).includes(q) ||
-      q.includes(norm(o.name)) ||
-      singularizePhrase(o.name).includes(qSing) ||
-      qSing.includes(singularizePhrase(o.name)) ||
-      (o.spokenNicknames ?? []).some(
-        (n) =>
-          norm(n).includes(q) ||
-          q.includes(norm(n)) ||
-          singularizePhrase(n).includes(qSing) ||
-          qSing.includes(singularizePhrase(n))
-      )
-  );
+  const partial = group.options.filter((o) => optionLooseMatch(q, qSing, o));
   if (partial.length === 1) return partial[0]!;
 
   // Multi-word overlap fallback (e.g. "Beer-Battered Onion Rings" -> "Crispy Onion Rings")
@@ -440,27 +678,26 @@ export function resolveOptionInGroup(
   return null;
 }
 
-function findClosestModifierOption(
+function rankModifierOverlaps(
   groups: ModifierGroup[],
   optionQuery: string
-): { group: ModifierGroup; option: ModifierOption } | null {
+): Array<{ group: ModifierGroup; option: ModifierOption; score: number }> {
   const qTokens = singularizePhrase(optionQuery)
     .split(" ")
-    .filter((w) => w.length >= 3 && !["with", "the", "and", "for", "side"].includes(w));
-  if (qTokens.length === 0) return null;
+    .filter((w) => w.length >= 3 && !["with", "the", "and", "for", "side", "please"].includes(w));
+  if (qTokens.length === 0) return [];
 
-  let best: { group: ModifierGroup; option: ModifierOption; score: number } | null = null;
+  const ranked: Array<{ group: ModifierGroup; option: ModifierOption; score: number }> = [];
   for (const group of groups) {
     for (const opt of group.options) {
       if (!opt.available || opt.is86) continue;
       const optTokens = new Set(singularizePhrase(opt.name).split(" ").filter((w) => w.length >= 3));
       const overlap = qTokens.filter((t) => optTokens.has(t)).length;
-      if (overlap > 0 && (!best || overlap > best.score)) {
-        best = { group, option: opt, score: overlap };
-      }
+      if (overlap > 0) ranked.push({ group, option: opt, score: overlap });
     }
   }
-  return best ? { group: best.group, option: best.option } : null;
+  ranked.sort((a, b) => b.score - a.score || a.option.name.localeCompare(b.option.name));
+  return ranked;
 }
 
 function spokenPriceOfItem(item: MenuItem): string {
@@ -786,7 +1023,20 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
           demotedKitchenNotes.push(reqMod.optionQuery.trim().toLowerCase());
           continue;
         }
-        const closest = findClosestModifierOption(allowedGroups, reqMod.optionQuery);
+        const ranked = rankModifierOverlaps(allowedGroups, reqMod.optionQuery);
+        const bestScore = ranked[0]?.score ?? 0;
+        const tied = ranked.filter((entry) => entry.score === bestScore && entry.group.id === ranked[0]?.group.id);
+        if (tied.length >= 2) {
+          const names = tied.map((entry) => entry.option.name);
+          return {
+            ok: false,
+            code: "MODIFIER_AMBIGUOUS",
+            resolvedItem: resolvedItemRef,
+            message: `Did you mean ${joinSpokenList(names, "or")}?`,
+            candidates: names.map((name) => ({ id: name, name })),
+          };
+        }
+        const closest = tied[0];
         const suggestion = closest
           ? `We don't have ${reqMod.optionQuery}, but we do have ${closest.option.name}${
               closest.group.name.toLowerCase().includes("side") ? " as a side" : ""
@@ -891,15 +1141,15 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
     }
 
     const modifiers = allowedGroups.flatMap((g) => selectionsByGroup.get(g.id)!);
-    const modDesc =
-      modifiers.length > 0 ? ` with ${joinSpokenList(modifiers.map((m) => m.nameCopy), "and")}` : "";
-    const noteDesc = cleanNote ? `, and I noted ${cleanNote} for the kitchen` : "";
+    const detailPhrase = speakOrderDetails(modifiers, cleanNote);
     const qtyPrefix = qty === 1 ? "a" : `${qty}`;
 
     return {
       ok: true,
       resolvedItem: resolvedItemRef,
-      message: `Got it, I added ${qtyPrefix} ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}${modDesc}${noteDesc}.`,
+      message: `Got it, I added ${qtyPrefix} ${sizeCopy ? `${sizeCopy} ` : ""}${item.name}${
+        detailPhrase ? `, ${detailPhrase}` : ""
+      }.`,
       item: {
         lineId: existingLineId ?? crypto.randomUUID(),
         itemRef: item.id,
