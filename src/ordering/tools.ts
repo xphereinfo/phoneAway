@@ -26,10 +26,13 @@ import {
   DeterministicOrderEngine,
   isKitchenNotePhrase,
   mergeKitchenNotes,
+  modifierOptionsFittingSpeech,
   resolveMenuItem,
   resolveOptionInGroup,
+  unnamedAmbiguousTarget,
 } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
+import { confirmationLine, nameQuestionVariant, speakOrderDetails } from "./spoken-order.js";
 import { extractExplicitDishes } from "./utterance-dishes.js";
 
 const INVALID_NAME_PLACEHOLDERS = new Set([
@@ -850,6 +853,7 @@ export class OrderToolExecutor {
   private queuedItemRequests: QueuedItemRequest[] = [];
   private pendingChangeSpeechWindow: { lineId: string; utterances: string[] } | null = null;
   private failedNameAttempts = 0;
+  private namePromptShift = 0;
   private readonly callerUtteranceLog: string[] = [];
   private currentTurnId: string | number = 0;
   private readonly turnAddedSignatures = new Map<string, string>();
@@ -952,10 +956,19 @@ export class OrderToolExecutor {
   }
 
   private namePrompt(): string {
-    if (this.failedNameAttempts >= 2) {
-      return "Sorry, I didn't catch that. Could you spell your first name for me?";
-    }
-    return "What name should I put the order under?";
+    return nameQuestionVariant(this.deps.callId, this.namePromptShift, this.failedNameAttempts);
+  }
+
+  /** The name question for this call, without moving to the next wording. */
+  peekNameQuestion(): string {
+    return this.namePrompt();
+  }
+
+  /** Spoken name question. Each ask moves to the next wording; the facts stay the same. */
+  askForName(): string {
+    const line = this.namePrompt();
+    if (this.failedNameAttempts < 2) this.namePromptShift++;
+    return line;
   }
 
   private invalidateCartReadCaches(): void {
@@ -1896,6 +1909,94 @@ export class OrderToolExecutor {
       }
     }
 
+    if (context?.callerText && targetMenuItem && !isContinuingPending && !appliedToPending) {
+      const competitors = unnamedAmbiguousTarget(this.deps.menu, context.callerText, targetMenuItem);
+      if (competitors && competitors.length >= 2) {
+        const names = competitors.map((candidate) => candidate.name);
+        const shown = names.slice(0, 4);
+        const message =
+          names.length > 4
+            ? `Sure! A few favorites are the ${shown.join(", ")} — which one sounds good, or want to hear the rest?`
+            : `Did you mean ${shown.length === 2 ? `${shown[0]} or ${shown[1]}` : `${shown.slice(0, -1).join(", ")}, or ${shown[shown.length - 1]}`}?`;
+        return {
+          toolCallId,
+          name: "add_item",
+          ok: false,
+          data: {
+            code: "ITEM_AMBIGUOUS",
+            message,
+            error: message,
+            candidates: competitors.slice(0, 8).map((candidate) => ({ id: candidate.id, name: candidate.name })),
+          },
+        };
+      }
+    }
+
+    if (context?.callerText && targetMenuItem) {
+      const groupsByIdForAmbiguity = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
+      const choiceGroups = targetMenuItem.modifierGroupIds
+        .map((gid) => groupsByIdForAmbiguity.get(gid))
+        .filter((g): g is ModifierGroup => Boolean(g));
+      for (const group of choiceGroups) {
+        const fits = modifierOptionsFittingSpeech(group, context.callerText, this.deps.menu);
+        if (fits.length === 1) {
+          const spoken = fits[0]!;
+          const speechNorm = context.callerText.toLowerCase();
+          rawMods = rawMods.map((mod) => {
+            const resolved = resolveOptionInGroup(group, mod.optionQuery);
+            if (!resolved || resolved.id === spoken.id) return mod;
+            const callerNamedModelChoice =
+              speechNorm.includes(resolved.name.toLowerCase()) ||
+              (resolved.spokenNicknames ?? []).some((nickname) =>
+                nickname.length >= 3 && speechNorm.includes(nickname.toLowerCase())
+              );
+            if (callerNamedModelChoice) return mod;
+            return { groupId: group.id, optionQuery: spoken.id };
+          });
+          continue;
+        }
+        if (fits.length < 2) continue;
+        const pickedIndex = rawMods.findIndex((mod) => {
+          const resolved = resolveOptionInGroup(group, mod.optionQuery);
+          return Boolean(resolved && fits.some((option) => option.id === resolved.id));
+        });
+        if (pickedIndex < 0) continue;
+        const keptMods = rawMods.filter((_, index) => index !== pickedIndex);
+        const fitNames = fits.map((option) => option.name);
+        const message = `Did you mean ${
+          fitNames.length === 2
+            ? `${fitNames[0]} or ${fitNames[1]}`
+            : `${fitNames.slice(0, -1).join(", ")}, or ${fitNames[fitNames.length - 1]}`
+        }?`;
+        const priorWindow = this.pendingItemSelection?.itemId === targetMenuItem.id
+          ? (this.pendingItemSelection.itemSpeechWindow ?? [])
+          : [];
+        this.pendingItemSelection = {
+          itemId: targetMenuItem.id,
+          itemName: targetMenuItem.name,
+          missingReason: message,
+          missingGroupName: group.name,
+          missingOptions: fitNames,
+          sizeSoFar: sizeQuery,
+          modifiersSoFar: keptMods.map((mod) => mod.optionQuery),
+          qty,
+          note: note ?? null,
+          itemSpeechWindow: context.callerText ? [...priorWindow, context.callerText] : priorWindow,
+        };
+        return {
+          toolCallId,
+          name: "add_item",
+          ok: false,
+          data: {
+            code: "MODIFIER_AMBIGUOUS",
+            message,
+            error: message,
+            candidates: fits.map((option) => ({ id: option.id, name: option.name })),
+          },
+        };
+      }
+    }
+
     // Never silently fill missing required choices with menu defaults; always ask the caller.
     const outcome = this.deps.engine.buildValidatedCartItem(
       {
@@ -2321,13 +2422,16 @@ export class OrderToolExecutor {
         .join(" and ");
       message = `Sure thing, I updated your ${outcome.item.nameCopy} with ${modNames}.`;
     } else {
-      const modSuffix =
-        outcome.item.modifiers.length > 0
-          ? ` with ${outcome.item.modifiers.map((m) => m.nameCopy).join(" and ")}`
-          : "";
+      const detailPhrase = speakOrderDetails(outcome.item.modifiers, outcome.item.note);
       message = `Updated to ${outcome.item.qty === 1 ? "a" : outcome.item.qty} ${
         outcome.item.sizeCopy ? `${outcome.item.sizeCopy} ` : ""
-      }${outcome.item.nameCopy}${modSuffix}.`;
+      }${outcome.item.nameCopy}${detailPhrase ? `, ${detailPhrase}` : ""}.`;
+    }
+    if (outcome.item.note) {
+      const noteSpoken = speakOrderDetails([], outcome.item.note);
+      if (noteSpoken && !message.toLowerCase().includes(noteSpoken.toLowerCase())) {
+        message = `${message.replace(/\.+$/, "")}, ${noteSpoken}.`;
+      }
     }
 
     return {
@@ -2499,7 +2603,7 @@ export class OrderToolExecutor {
         if (fb) return fb;
         this.failedNameAttempts++;
       }
-      const msg = this.namePrompt();
+      const msg = this.askForName();
       return {
         toolCallId,
         name: "set_name",
@@ -2524,7 +2628,7 @@ export class OrderToolExecutor {
         if (fb) return fb;
         this.failedNameAttempts++;
       }
-      const msg = this.namePrompt();
+      const msg = this.askForName();
       return {
         toolCallId,
         name: "set_name",
@@ -2722,7 +2826,8 @@ export class OrderToolExecutor {
       this.cart,
       limitCheck.quote,
       this.deps.restaurant,
-      this.spokenPickupTime
+      this.spokenPickupTime,
+      this.deps.callId
     );
     this.lastReadbackFingerprint = rb.cartFingerprint;
 
@@ -2948,7 +3053,13 @@ export class OrderToolExecutor {
         externalRef: saved.externalRef,
         message: `You're all set, ${saved.customerFirstName}! Order number ${saved.orderNumber} is confirmed, ${pickupPhrase}, and you'll pay at pickup.`,
       },
-      mandatorySpokenText: `You're all set, ${saved.customerFirstName}. Your order number is ${saved.orderNumber}, ${pickupPhrase}, and you'll pay ${formatPriceSpoken(saved.totalCents)} at pickup. Is there anything else I can help you with?`,
+      mandatorySpokenText: confirmationLine({
+        customerFirstName: saved.customerFirstName,
+        orderNumber: saved.orderNumber,
+        pickupPhrase,
+        totalSpoken: formatPriceSpoken(saved.totalCents),
+        seed: this.deps.callId,
+      }),
     };
   }
 
@@ -2968,7 +3079,8 @@ export class OrderToolExecutor {
     const utcDate = nowIso.slice(0, 10);
     const orderNumber = await this.deps.store.getNextDailyOrderNumber(
       this.deps.restaurant.id,
-      utcDate
+      utcDate,
+      "draft"
     );
 
     const draft: ConfirmedOrder = {

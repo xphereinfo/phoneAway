@@ -284,8 +284,10 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
     expect(h.core.getOutcome()).toBe("order");
     // Must NOT hang up at confirmation!
     expect(h.getClosedReason()).toBeNull();
+    const confirmedSpeech = h.spokenCalls.map((s) => s.text);
     expect(
-      h.spokenCalls.some((s) => s.text.includes("You're all set, Mahmudul") && s.text.includes("anything else"))
+      confirmedSpeech.some((text) => text.includes("You're all set, Mahmudul") && text.includes("anything else")),
+      confirmedSpeech.join("\n---\n")
     ).toBe(true);
 
     h.store.close();
@@ -466,7 +468,7 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
 
     const beforeSpeakCount = h.spokenCalls.length;
     const beforeMediaCount = h.sentFrames.filter((f) => f["event"] === "media").length;
-    h.say("Small pizza please.");
+    h.say("Do you validate parking?");
     await h.core.flushPendingTurns();
 
     const newSpeaks = h.spokenCalls.slice(beforeSpeakCount);

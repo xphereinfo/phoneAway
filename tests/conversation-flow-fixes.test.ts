@@ -445,7 +445,7 @@ describe("Natural conversation flow & turn-taking fixes (call 388375cb + review 
     h.say("Go ahead.");
     await h.core.flushPendingTurns();
     const afterDirectLeak = h.spokenCalls[h.spokenCalls.length - 1]!.text;
-    expect(afterDirectLeak).toBe("What name should I put the order under?");
+    expect(afterDirectLeak.toLowerCase()).toMatch(/name/);
     expect(afterDirectLeak).not.toContain("so we'l");
 
     h.store.close();

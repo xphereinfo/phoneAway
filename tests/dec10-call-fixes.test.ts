@@ -382,7 +382,7 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
     h.say("Medium with fries, confirm it.");
     await h.core.flushPendingTurns();
     const afterNameErr = h.spokenCalls[h.spokenCalls.length - 1]!.text;
-    expect(afterNameErr).toContain("What name should I put the order under?");
+    expect(afterNameErr.toLowerCase()).toMatch(/name/);
     expect(afterNameErr).not.toContain("Got it. What else");
 
     // 3. read_back while closed -> tells caller opening time & asks pickup time, NEVER "Got it..."
@@ -693,7 +693,8 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
     // Verify filler was 1 speak call and the entire multi-sentence read-back was ONE single TTS call!
     const newSpeaks = h1.spokenCalls.slice(speaksBeforeTurn);
     expect(newSpeaks.length).toBe(2); // [filler, full read-back]
-    expect(newSpeaks[1]!.text).toContain("Okay, let me read that back for Mahmudul");
+    expect(newSpeaks[1]!.text).toMatch(/Mahmudul/);
+    expect(newSpeaks[1]!.text.toLowerCase()).toMatch(/read that back|here'?s what i have|got this right|run through the order/);
     expect(newSpeaks[1]!.text).toContain("Does everything sound right?");
 
     // 3. Stale `filler:...:end` mark arrives AFTER the read-back was queued -> MUST NOT clear isSpeaking or trigger "Are you still there?"!

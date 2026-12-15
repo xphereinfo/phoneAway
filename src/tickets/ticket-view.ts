@@ -1,3 +1,4 @@
+import { DRAFT_ORDER_NUMBER_BASE } from "../storage/call-store.js";
 import type { ConfirmedOrder, Restaurant } from "../types/domain.js";
 
 function escapeHtml(value: string): string {
@@ -11,6 +12,18 @@ function escapeHtml(value: string): string {
 
 export function formatMoneyUsd(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
+}
+
+function isUnnumberedDraft(order: Pick<ConfirmedOrder, "status" | "orderNumber">): boolean {
+  return order.status === "draft" || order.orderNumber >= DRAFT_ORDER_NUMBER_BASE;
+}
+
+function ticketHeading(order: Pick<ConfirmedOrder, "status" | "orderNumber">): string {
+  return isUnnumberedDraft(order) ? "Draft" : `Ticket #${order.orderNumber}`;
+}
+
+function ticketListLabel(order: Pick<ConfirmedOrder, "status" | "orderNumber">): string {
+  return isUnnumberedDraft(order) ? "Draft" : `#${order.orderNumber}`;
 }
 
 /**
@@ -60,7 +73,7 @@ export function renderOrderTicketHtml(
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Ticket #${order.orderNumber} — ${escapeHtml(restaurant.name)}</title>
+  <title>${escapeHtml(ticketHeading(order))} — ${escapeHtml(restaurant.name)}</title>
   <style>
     body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 440px; margin: 24px auto; padding: 16px; color: #111; }
     .ticket { border: 2px solid #111; padding: 16px; }
@@ -81,7 +94,7 @@ export function renderOrderTicketHtml(
 </head>
 <body>
   <div class="ticket">
-    <h1>${escapeHtml(restaurant.name)} — Ticket #${order.orderNumber}</h1>
+    <h1>${escapeHtml(restaurant.name)} — ${escapeHtml(ticketHeading(order))}</h1>
     ${scheduledBadge}
     <div class="meta">
       <div><strong>Status:</strong> ${escapeHtml(order.status.toUpperCase())}</div>
@@ -124,7 +137,7 @@ export function renderTicketListHtml(
               .map(
                 (o) =>
                   `<tr>
-                    <td><a href="/tickets/${encodeURIComponent(o.id)}?restaurantId=${encodeURIComponent(restaurant.id)}">#${o.orderNumber}</a></td>
+                    <td><a href="/tickets/${encodeURIComponent(o.id)}?restaurantId=${encodeURIComponent(restaurant.id)}">${escapeHtml(ticketListLabel(o))}</a></td>
                     <td>${escapeHtml(o.status)}</td>
                     <td>${escapeHtml(o.customerFirstName)}</td>
                     <td>${o.isScheduled ? "SCHEDULED" : "ASAP"}</td>

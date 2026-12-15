@@ -276,7 +276,7 @@ describe("Confirmation loop fixes after 248b7c0 (call 4aa60b8c)", () => {
       });
       expect(res.ok, `badName="${badName}"`).toBe(false);
       expect(res.data["code"]).toBe("NAME_REQUIRED");
-      expect(res.data["message"]).toBe("What name should I put the order under?");
+      expect(String(res.data["message"]).toLowerCase()).toMatch(/name/);
       expect(tools.getCart().customerFirstName).toBeNull();
     }
 

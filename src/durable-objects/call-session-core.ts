@@ -22,19 +22,25 @@ import {
   buildMenuQaSystemPrompt,
   callerExplicitlyNamedItem,
   detectBroadCategoryListQuestion,
-  extractFluxKeyterms,
+  buildFluxKeyterms,
   normalizeMenuQuerySynonyms,
   packSizeCaveat,
   searchMenu,
 } from "../menu/menu-search.js";
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
-import { DeterministicOrderEngine, resolveMenuItem, resolveOptionInGroup } from "../ordering/order-engine.js";
+import {
+  DeterministicOrderEngine,
+  modifierOptionsFittingSpeech,
+  resolveMenuItem,
+  resolveOptionInGroup,
+} from "../ordering/order-engine.js";
 import {
   isExplicitCancelOrHangup,
   ORDER_TOOL_DEFINITIONS,
   OrderToolExecutor,
   type PendingItemSelection,
 } from "../ordering/tools.js";
+import { speakItemPhrase } from "../ordering/spoken-order.js";
 import { extractExplicitDishes } from "../ordering/utterance-dishes.js";
 import {
   computeRetentionUntil,
@@ -292,6 +298,10 @@ const GENERIC_ORDER_FILLER_WORDS = new Set([
   "the",
   "one",
   "some",
+  "small",
+  "medium",
+  "large",
+  "regular",
   "any",
   "for",
   "pickup",
@@ -436,15 +446,54 @@ function formatSpokenCartLine(line: {
   nameCopy?: string;
   sizeCopy?: string | null;
   modifiers?: Array<{ nameCopy: string }>;
+  note?: string | null;
 }): string {
-  const qty = line.qty ?? 1;
-  const qtyPrefix = qty === 1 ? "a" : String(qty);
-  const sizePrefix = line.sizeCopy ? `${line.sizeCopy} ` : "";
-  const mods =
-    line.modifiers && line.modifiers.length > 0
-      ? ` with ${line.modifiers.map((m) => m.nameCopy).join(" and ")}`
-      : "";
-  return `${qtyPrefix} ${sizePrefix}${line.nameCopy ?? ""}${mods}`.trim();
+  return speakItemPhrase(line, "a");
+}
+
+const CALLER_HOLD_REQUEST_REGEX =
+  /^(?:(?:one|a)\s+moment|hold on|hang on|just a (?:sec|second|moment|minute)|give me a (?:sec|second|moment|minute)|wait a (?:sec|second|moment))(?:\s+please)?[.!?\s]*$/i;
+
+/**
+ * The caller may still be finishing the sentence. Wait briefly before answering.
+ * A finished sentence starts the reply immediately.
+ */
+export function utteranceMayContinue(text: string): boolean {
+  if (isNameIntroFragment(text)) return true;
+  const cleaned = text
+    .trim()
+    .replace(/[.!?,]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  if (/^(?:uh+|um+|er+|hmm+)$/i.test(cleaned)) return true;
+  return /\b(?:the|a|an|and|with|to|for|my|i'm|i\s+am|it's|its|uh+|um+)\s*$/i.test(cleaned);
+}
+
+/** The caller asked us to wait. Do not advance checkout. */
+export function isCallerHoldRequest(text: string): boolean {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  return CALLER_HOLD_REQUEST_REGEX.test(cleaned);
+}
+
+const UNHEARD_REPLAY_FILLER =
+  /^(?:uh+|um+|hmm+|er+|hello|hi|hey|wait|sorry|what|huh|ok|okay)$/i;
+
+/**
+ * A reply that never played should be said again when the interruption was only a fragment.
+ * A real answer, including a name, is handled on its own.
+ */
+export function shouldReplayUnheardReply(text: string): boolean {
+  if (isCallerHoldRequest(text)) return false;
+  const cleaned = text
+    .trim()
+    .replace(/[.!?,]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return false;
+  const words = cleaned.split(" ");
+  if (words.length > 2) return false;
+  if (words.length === 1) return UNHEARD_REPLAY_FILLER.test(words[0]!) || isLoneHello(text);
+  return /^(?:oh|uh|um|hey|hi|hello)\b/i.test(cleaned);
 }
 
 const CATEGORY_FOOD_HEAD_NOUNS = new Set([
@@ -1013,9 +1062,20 @@ export class CallSessionCore {
     timestampMs: number;
     transcriptConfidence?: number;
   }> = [];
-  private nameFragmentBuffer = "";
-  private nameFragmentTimer: ReturnType<typeof setTimeout> | null = null;
   private static readonly NAME_FRAGMENT_HOLD_MS = 1400;
+  /** Short pause after the caller stops, so a trailing word can still arrive before we talk. */
+  private static readonly REPLY_START_HOLD_MS = 420;
+  private replyHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  private replyHoldParts: Array<{
+    text: string;
+    confidence: number;
+    timestampMs: number;
+    transcriptConfidence?: number;
+    startedWhileSpeaking?: boolean;
+    suppressedBackchannel?: boolean;
+  }> = [];
+  private unheardReplyText: string | null = null;
+  private callerHoldUntilMs = 0;
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
   private readonly recordedInboundMulaw: Uint8Array[] = [];
@@ -1080,6 +1140,11 @@ export class CallSessionCore {
     this.closeMarkGraceMs = Math.max(0, deps.closeMarkGraceMs ?? DEFAULT_CLOSE_MARK_GRACE_MS);
     // 2 seconds of linear16 PCM at configured sample rate (2 bytes/sample)
     this.audioRingBuffer = new AudioRingBuffer(deps.config.sttSampleRate * 2 * 2);
+    let rotation = 0;
+    for (let i = 0; i < ctx.callId.length; i++) {
+      rotation = (Math.imul(rotation, 33) + ctx.callId.charCodeAt(i)) >>> 0;
+    }
+    this.fallbackRotation = rotation;
   }
 
   /**
@@ -1291,7 +1356,7 @@ export class CallSessionCore {
       const greetingPromise = this.playGreeting();
       const menuAndFluxPromise = (async () => {
         this.activeMenu = await this.deps.menuSource.activeSnapshot(restaurant.id);
-        this.fluxKeyterms = this.activeMenu ? extractFluxKeyterms(this.activeMenu.menu, 50) : [];
+        this.fluxKeyterms = this.activeMenu ? buildFluxKeyterms(this.activeMenu.menu) : [];
 
         if (this.activeMenu) {
           this.orderTools = new OrderToolExecutor({
@@ -1410,12 +1475,16 @@ export class CallSessionCore {
     const groups = new Map(this.activeMenu.menu.modifierGroups.map((g) => [g.id, g]));
     return item.modifierGroupIds.some((gid) => {
       const group = groups.get(gid);
-      return Boolean(group && resolveOptionInGroup(group, clause));
+      if (!group) return false;
+      if (resolveOptionInGroup(group, clause)) return true;
+      return modifierOptionsFittingSpeech(group, clause, this.activeMenu?.menu).length > 0;
     });
   }
 
   private isAwaitingSpokenName(): boolean {
-    return /\b(what name should i put|spell your first name)\b/i.test(this.lastSpokenReply);
+    return /\b(name should i put|name can i put|name for the order|spell your first name)\b/i.test(
+      this.lastSpokenReply
+    );
   }
 
   private extractNameCandidate(text: string): string | null {
@@ -1461,7 +1530,7 @@ export class CallSessionCore {
       },
     ];
     if (!res.ok) {
-      return { line: String(res.data["message"] ?? "What name should I put the order under?"), toolLog };
+      return { line: String(res.data["message"] ?? this.orderTools.peekNameQuestion()), toolLog };
     }
     const name = String(res.data["customerFirstName"] ?? candidate);
     const state = this.orderTools.getCheckoutState(this.nowMs());
@@ -1485,30 +1554,84 @@ export class CallSessionCore {
     return this.isAwaitingSpokenName() && isNameIntroFragment(text);
   }
 
-  private clearNameFragmentTimer(): void {
-    if (this.nameFragmentTimer) {
-      clearTimeout(this.nameFragmentTimer);
-      this.nameFragmentTimer = null;
-    }
+  private queueCallerUtterance(part: {
+    text: string;
+    confidence: number;
+    timestampMs: number;
+    transcriptConfidence?: number;
+    startedWhileSpeaking?: boolean;
+    suppressedBackchannel?: boolean;
+  }): void {
+    this.callerHoldUntilMs = 0;
+    this.replyHoldParts.push(part);
+    this.armReplyHold();
   }
 
-  private armNameFragmentTimer(): void {
-    this.clearNameFragmentTimer();
-    this.nameFragmentTimer = setTimeout(() => {
-      this.nameFragmentTimer = null;
-      const held = this.nameFragmentBuffer.trim();
-      this.nameFragmentBuffer = "";
-      if (!held || this.finalized) return;
-      this.pendingTurnPromise = this.pendingTurnPromise
-        .then(() => this.handleCallerTurn(held, 0.5, this.nowMs()))
-        .catch((err) => {
-          logStructured("error", "turn.unhandled_error", {
-            restaurantId: this.ctx.restaurant.id,
-            callId: this.ctx.callId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+  private armReplyHold(): void {
+    if (this.replyHoldTimer) clearTimeout(this.replyHoldTimer);
+    const combined = this.replyHoldParts
+      .map((part) => part.text)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const delay = this.shouldHoldNameFragment(combined)
+      ? CallSessionCore.NAME_FRAGMENT_HOLD_MS
+      : utteranceMayContinue(combined)
+        ? CallSessionCore.REPLY_START_HOLD_MS
+        : 0;
+    this.replyHoldTimer = setTimeout(() => {
+      this.replyHoldTimer = null;
+      this.flushReplyHold();
+    }, delay);
+  }
+
+  private flushReplyHold(): void {
+    if (this.replyHoldTimer) {
+      clearTimeout(this.replyHoldTimer);
+      this.replyHoldTimer = null;
+    }
+    const parts = this.replyHoldParts.splice(0);
+    if (parts.length === 0 || this.finalized) return;
+    const text = parts
+      .map((part) => part.text)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text) return;
+    const startedWhileSpeaking = parts.some((part) => part.startedWhileSpeaking);
+    const suppressedBackchannel = parts.some((part) => part.suppressedBackchannel);
+    const backchannelsOnly =
+      parts.length > 0 && parts.every((part) => isBackchannelUtterance(part.text));
+    if (
+      (isBackchannelUtterance(text) || backchannelsOnly) &&
+      (this.isSpeaking || startedWhileSpeaking || suppressedBackchannel) &&
+      !this.isAwaitingYesNoOrConfirmation()
+    ) {
+      logStructured("info", "call.backchannel_ignored", {
+        restaurantId: this.ctx.restaurant.id,
+        callId: this.ctx.callId,
+        text,
+      });
+      return;
+    }
+    const confidence = Math.min(...parts.map((part) => part.confidence));
+    const transcriptConfidence = [...parts].reverse().find((part) => part.transcriptConfidence !== undefined)
+      ?.transcriptConfidence;
+    const timestampMs = parts[parts.length - 1]!.timestampMs;
+    this.activeTurnCount++;
+    this.pendingTurnPromise = this.pendingTurnPromise
+      .then(() => this.handleCallerTurn(text, confidence, timestampMs, transcriptConfidence))
+      .catch((err) => {
+        logStructured("error", "turn.unhandled_error", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          error: err instanceof Error ? err.message : String(err),
         });
-    }, CallSessionCore.NAME_FRAGMENT_HOLD_MS);
+      })
+      .finally(() => {
+        this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+        this.lastActivityMs = this.nowMs();
+      });
   }
 
   private flushEarlyCallerTurns(): void {
@@ -1736,6 +1859,12 @@ export class CallSessionCore {
       const wasSpeaking = this.isSpeaking;
       const wasGenerating = Boolean(this.currentTurnAbort && !this.currentTurnAbort.signal.aborted);
 
+      if (this.replyHoldTimer && !wasSpeaking && !wasGenerating) {
+        clearTimeout(this.replyHoldTimer);
+        this.replyHoldTimer = null;
+        return;
+      }
+
       if (wasSpeaking || wasGenerating) {
         // Step 9 & I-02: Cancel active playback OR pending generation before audio starts playing,
         // keeping the cart completely intact.
@@ -1748,7 +1877,7 @@ export class CallSessionCore {
         if (wasGenerating) {
           this.currentTurnAbort?.abort();
         }
-        this.metrics.recordBargeIn(false);
+        this.metrics.recordBargeIn(!wasSpeaking);
 
         logStructured("info", "call.barge_in", {
           restaurantId: this.ctx.restaurant.id,
@@ -1788,50 +1917,14 @@ export class CallSessionCore {
       ) {
         return;
       }
-      if (this.shouldHoldNameFragment(text)) {
-        this.nameFragmentBuffer = this.nameFragmentBuffer
-          ? `${this.nameFragmentBuffer} ${text}`
-          : text;
-        this.armNameFragmentTimer();
-        return;
-      }
-      if (this.nameFragmentBuffer) {
-        text = `${this.nameFragmentBuffer} ${text}`.trim();
-        this.nameFragmentBuffer = "";
-        this.clearNameFragmentTimer();
-      }
-
-      // I-03: Do not answer short backchannels ("mm-hm", "uh-huh", "yeah") uttered while the agent
-      // was speaking and not awaiting a read-back confirmation or yes/no answer.
-      if (
-        isBackchannelUtterance(text) &&
-        (this.isSpeaking || startedWhileSpeaking || suppressedBackchannel) &&
-        !this.isAwaitingYesNoOrConfirmation()
-      ) {
-        logStructured("info", "call.backchannel_ignored", {
-          restaurantId: this.ctx.restaurant.id,
-          callId: this.ctx.callId,
-          text,
-        });
-        return;
-      }
-
-      this.activeTurnCount++;
-      this.pendingTurnPromise = this.pendingTurnPromise
-        .then(() =>
-          this.handleCallerTurn(text, event.confidence, event.timestampMs, event.transcriptConfidence)
-        )
-        .catch((err) => {
-          logStructured("error", "turn.unhandled_error", {
-            restaurantId: this.ctx.restaurant.id,
-            callId: this.ctx.callId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        })
-        .finally(() => {
-          this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
-          this.lastActivityMs = this.nowMs();
-        });
+      this.queueCallerUtterance({
+        text,
+        confidence: event.confidence,
+        timestampMs: event.timestampMs,
+        transcriptConfidence: event.transcriptConfidence,
+        startedWhileSpeaking,
+        suppressedBackchannel,
+      });
       return;
     }
 
@@ -1913,7 +2006,9 @@ export class CallSessionCore {
       this.activeTurnCount > 0 ||
       this.isSpeaking ||
       callerActivelySpeaking ||
-      this.isSilencePromptInFlight
+      this.isSilencePromptInFlight ||
+      now < this.callerHoldUntilMs ||
+      this.replyHoldTimer !== null
     ) {
       return "none";
     }
@@ -1962,6 +2057,7 @@ export class CallSessionCore {
   }
 
   async flushPendingTurns(): Promise<void> {
+    this.flushReplyHold();
     await this.pendingTurnPromise;
   }
 
@@ -2218,11 +2314,13 @@ export class CallSessionCore {
           "Hey there! I'm right here — what can I get started for you today?",
           "Hello! What can I get for you today?",
         ]);
-      case "how_are_you":
+        case "how_are_you":
         if (turnIndex === 0) {
           return this.pickVariedLine([
             "I'm doing great, thanks for asking! How about you?",
             "Doing great today, thanks for asking! How's your day going?",
+            "I'm good, thanks for asking! How are you doing?",
+            "Pretty good, thanks! How's your day going?",
           ]);
         }
         return this.pickVariedLine([
@@ -2330,6 +2428,24 @@ export class CallSessionCore {
       }
       return playback;
     };
+
+    if (isCallerHoldRequest(redactedText)) {
+      this.callerHoldUntilMs = this.nowMs() + 20_000;
+      const line = this.pickVariedLine([
+        "Sure, take your time.",
+        "No rush, I'll be right here.",
+        "Of course, just let me know when you're ready.",
+      ]);
+      await recordAndSpeakSimpleReply(line);
+      return;
+    }
+    if (this.unheardReplyText && shouldReplayUnheardReply(redactedText)) {
+      const replay = this.unheardReplyText;
+      this.unheardReplyText = null;
+      await recordAndSpeakSimpleReply(replay);
+      return;
+    }
+    this.unheardReplyText = null;
 
     // Policy fast-path 1: Card number spoken (Section 9 & 10, S14)
     if (hasCardDigits) {
@@ -2733,7 +2849,7 @@ export class CallSessionCore {
     ) {
       const state = this.orderTools.getCheckoutState(this.nowMs());
       if (state === "needs_name") {
-        await recordAndSpeakSimpleReply("What name should I put the order under?");
+        await recordAndSpeakSimpleReply(this.orderTools.askForName());
         return;
       }
       if (state === "needs_pickup_time") {
@@ -3322,7 +3438,7 @@ export class CallSessionCore {
             this.consecutiveConfirmFailureCount = 0;
             const nextState = this.orderTools.getCheckoutState(this.nowMs());
             if (nextState === "needs_name") {
-              finalReplyText = `${String(autoPickup.data["message"] ?? "Got your pickup time.")} What name should I put the order under?`;
+              finalReplyText = `${String(autoPickup.data["message"] ?? "Got your pickup time.")} ${this.orderTools.peekNameQuestion()}`;
             } else if (nextState === "needs_readback") {
               sawReadbackRequired = true;
             }
@@ -3464,8 +3580,6 @@ export class CallSessionCore {
     }
     finalReplyText = sanitized.text;
     if (!finalReplyText) return;
-
-    if (abortController.signal.aborted) return;
 
     if (controlAction?.type === "transfer") {
       this.outcome = "transfer";
@@ -3867,7 +3981,7 @@ export class CallSessionCore {
           typeof pickupRes.data["spokenPickupTime"] === "string"
             ? `Got it, pickup is set for ${pickupRes.data["spokenPickupTime"]}.`
             : "Got your pickup time.";
-        return `${spokenPickup} What name should I put the order under?`;
+        return `${spokenPickup} ${this.orderTools.peekNameQuestion()}`;
       }
       if (hasSetName && state === "needs_pickup_time") {
         const missing = this.orderTools.getMissingCheckoutDetailPrompt(nowMs);
@@ -4026,7 +4140,7 @@ export class CallSessionCore {
     const lastName = latestOf("set_name");
     if (lastName && !lastName["ok"] && !cart.customerFirstName) {
       if (FALSE_NAME_CLAIM_REGEX.test(replyText) || !/\bname\b/i.test(replyText)) {
-        return "What name should I put the order under?";
+        return this.orderTools?.peekNameQuestion() ?? "What name should I put the order under?";
       }
     }
 
@@ -4088,7 +4202,9 @@ export class CallSessionCore {
     if (!lastOk) {
       if (rawMsg) return rawMsg;
       const code = String(data["code"] ?? "");
-      if (code === "NAME_REQUIRED") return "What name should I put the order under?";
+      if (code === "NAME_REQUIRED") {
+        return this.orderTools?.peekNameQuestion() ?? "What name should I put the order under?";
+      }
       if (code === "SCHEDULED_TIME_REQUIRED") {
         return "We're closed right now. What time during our open hours would you like to pick up?";
       }
@@ -4160,11 +4276,13 @@ export class CallSessionCore {
     breakdown: TurnLatencyBreakdown,
     hasExecutedTools = false
   ): Promise<LlmResponse> {
-    const modelsToTry = hasExecutedTools
-      ? [this.deps.config.llmModel]
-      : [this.deps.config.llmModel, this.deps.config.llmModel];
+    const modelsToTry = hasExecutedTools ? [this.deps.config.llmModel] : [this.deps.config.llmModel, this.deps.config.llmModel];
     if (!hasExecutedTools && this.deps.config.llmFallbackModel) {
       modelsToTry.push(this.deps.config.llmFallbackModel);
+    } else if (!hasExecutedTools) {
+      // One more quiet try before we ask the caller to repeat. A configured fallback
+      // model already is that extra try, so we don't add another one in front of it.
+      modelsToTry.push(this.deps.config.llmModel);
     }
 
     let lastError: unknown;
@@ -4667,6 +4785,7 @@ export class CallSessionCore {
       } else {
         heardUntilMs = 0;
         heardText = "";
+        this.unheardReplyText = replyText;
       }
       if (this.activeAgentPlayback?.turnId === agentTurnId) {
         this.activeAgentPlayback = null;
