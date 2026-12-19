@@ -23,8 +23,11 @@ export interface Env {
   ENVIRONMENT: string;
   CONFIG_VERSION: string;
   STT_MODEL: string;
+  TTS_PROVIDER?: string;
   TTS_MODEL: string;
   TTS_VOICE: string;
+  /** Aura-2 speaker used when Cartesia falls back to Workers AI. Defaults to `luna`. */
+  TTS_FALLBACK_VOICE?: string;
   LLM_PROVIDER?: string;
   LLM_MODEL: string;
   LLM_FALLBACK_MODEL?: string;
@@ -37,6 +40,8 @@ export interface Env {
   LLM_API_KEY?: string;
   /** Secret for Gemini. Set with `wrangler secret put`, never as a var. */
   GEMINI_API_KEY?: string;
+  /** Secret for Cartesia Sonic TTS. Set with `wrangler secret put`, never as a var. */
+  CARTESIA_API_KEY?: string;
   /** Optional Gemini 3 thinkingLevel override (`minimal` | `low` | `medium` | `high`). */
   GEMINI_THINKING_LEVEL?: string;
   DAILY_NEURON_BUDGET: string;
@@ -59,6 +64,7 @@ export interface Env {
 }
 
 export type LlmProviderId = "workers-ai" | "gemini" | "openai-compat";
+export type TtsProviderId = "workers-ai" | "cartesia";
 
 /** Workers AI Llama 3.3 70B. Used when no external provider is configured, and as the fallback. */
 export const WORKERS_AI_DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -69,12 +75,21 @@ export const GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-lite";
 /** Default chat model for an OpenAI-compatible endpoint when `LLM_MODEL` still names a Workers AI model. */
 export const OPENAI_COMPAT_DEFAULT_MODEL = "llama-3.3-70b-versatile";
 
+export const WORKERS_AI_AURA2_MODEL = "@cf/deepgram/aura-2-en";
+export const WORKERS_AI_AURA2_VOICE = "helena";
+export const WORKERS_AI_TTS_FALLBACK_VOICE = "luna";
+export const CARTESIA_DEFAULT_MODEL = "sonic-3.6";
+/** Katie, a commonly used English Cartesia voice. Override with `TTS_VOICE`. */
+export const CARTESIA_DEFAULT_VOICE = "f786b574-daa5-4673-aa0c-cbe3e8534c02";
+
 export interface RuntimeConfig {
   environment: string;
   configVersion: string;
   sttModel: string;
+  ttsProvider: TtsProviderId;
   ttsModel: string;
   ttsVoice: string;
+  ttsFallbackVoice: string;
   llmProvider: LlmProviderId;
   llmModel: string;
   llmFallbackModel?: string;
@@ -110,6 +125,70 @@ function workersFallbackModel(env: Partial<Env>): string {
   if (isWorkersModel(env.LLM_FALLBACK_MODEL)) return env.LLM_FALLBACK_MODEL!;
   if (isWorkersModel(env.LLM_MODEL)) return env.LLM_MODEL!;
   return WORKERS_AI_DEFAULT_MODEL;
+}
+
+const CARTESIA_VOICE_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isCartesiaModel(model: string | undefined): boolean {
+  return !!model && (model.startsWith("sonic-") || model === "sonic-latest");
+}
+
+function isWorkersTtsModel(model: string | undefined): boolean {
+  return !!model && model.startsWith("@cf/");
+}
+
+function isCartesiaVoice(voice: string | undefined): boolean {
+  return !!voice && CARTESIA_VOICE_UUID.test(voice.trim());
+}
+
+function requestedTtsProvider(raw: string | undefined): TtsProviderId | "invalid" {
+  const value = (raw ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (!value || value === "workers-ai" || value === "workersai" || value === "aura" || value === "aura-2") {
+    return "workers-ai";
+  }
+  if (value === "cartesia" || value === "sonic") return "cartesia";
+  return "invalid";
+}
+
+/**
+ * Resolves the active TTS provider. An unset provider, an unknown provider, or a
+ * missing Cartesia API key stays on Workers AI Aura-2 so existing deployments
+ * keep working and live calls never drop.
+ */
+export function resolveTtsSelection(env: Partial<Env>): {
+  provider: TtsProviderId;
+  model: string;
+  voice: string;
+  fallbackVoice: string;
+} {
+  const requested = requestedTtsProvider(env.TTS_PROVIDER);
+  const cartesiaReady = Boolean(env.CARTESIA_API_KEY?.trim());
+  const fallbackVoice = env.TTS_FALLBACK_VOICE?.trim() || WORKERS_AI_TTS_FALLBACK_VOICE;
+
+  if (requested === "cartesia" && cartesiaReady) {
+    return {
+      provider: "cartesia",
+      model: isCartesiaModel(env.TTS_MODEL) ? env.TTS_MODEL! : CARTESIA_DEFAULT_MODEL,
+      voice: isCartesiaVoice(env.TTS_VOICE) ? env.TTS_VOICE!.trim() : CARTESIA_DEFAULT_VOICE,
+      fallbackVoice,
+    };
+  }
+
+  return {
+    provider: "workers-ai",
+    model: isWorkersTtsModel(env.TTS_MODEL) ? env.TTS_MODEL! : WORKERS_AI_AURA2_MODEL,
+    voice:
+      env.TTS_VOICE && !isCartesiaVoice(env.TTS_VOICE) ? env.TTS_VOICE : WORKERS_AI_AURA2_VOICE,
+    fallbackVoice,
+  };
+}
+
+/** Isolate/KV cache identity so Aura-2 and Cartesia audio never collide. */
+export function ttsCacheFingerprint(
+  config: Pick<RuntimeConfig, "ttsProvider" | "ttsModel" | "ttsVoice">
+): string {
+  return `${config.ttsProvider}:${config.ttsModel}:${config.ttsVoice}`;
 }
 
 function requestedProvider(raw: string | undefined): LlmProviderId | "invalid" {
@@ -165,13 +244,16 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
   const sttSampleRate: 8000 | 16000 = sampleRateNum === 16000 ? 16000 : 8000;
   const llmTimeoutMs = positiveMs(env.LLM_TIMEOUT_MS, 4000);
   const llm = resolveLlmSelection(env);
+  const tts = resolveTtsSelection(env);
 
   return {
     environment: env.ENVIRONMENT ?? "development",
     configVersion: env.CONFIG_VERSION ?? "v0.1-phase2",
     sttModel: env.STT_MODEL ?? "@cf/deepgram/flux",
-    ttsModel: env.TTS_MODEL ?? "@cf/deepgram/aura-2-en",
-    ttsVoice: env.TTS_VOICE ?? "helena",
+    ttsProvider: tts.provider,
+    ttsModel: tts.model,
+    ttsVoice: tts.voice,
+    ttsFallbackVoice: tts.fallbackVoice,
     llmProvider: llm.provider,
     llmModel: llm.model,
     llmFallbackModel: llm.fallbackModel,

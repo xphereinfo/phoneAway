@@ -49,9 +49,16 @@
     "ENVIRONMENT": "staging",
     "CONFIG_VERSION": "v0.1-phase2",
     "STT_MODEL": "@cf/deepgram/flux",
+    // Leave TTS_PROVIDER unset (or "workers-ai") to keep Aura-2. Set TTS_PROVIDER=cartesia
+    // plus secret CARTESIA_API_KEY to use Cartesia Sonic. Missing key, 402/429, 5xx, network,
+    // or timeout before audio falls back to Aura-2 so live calls never drop.
+    // "TTS_PROVIDER": "workers-ai",
     "TTS_MODEL": "@cf/deepgram/aura-2-en",
     // Warm, conversational Aura-2 speaker ("Caring, Natural, Positive, Friendly") vs legacy advertising "asteria".
+    // When TTS_PROVIDER=cartesia, set TTS_VOICE to a Cartesia voice UUID (defaults to Katie).
     "TTS_VOICE": "helena",
+    // Aura-2 speaker used only when Cartesia falls back to Workers AI.
+    "TTS_FALLBACK_VOICE": "luna",
     // Benchmark winner from staging Week 1 benchmark (PA-004: 5/5 menu Q&A, tool call passed twice).
     // Leave LLM_PROVIDER unset to keep this Workers AI model. External providers are opt-in:
     //   LLM_PROVIDER=gemini and secret GEMINI_API_KEY (default gemini-3.1-flash-lite; gemini-3.5-flash-lite also works. gemini-2.5-flash-lite is legacy.)

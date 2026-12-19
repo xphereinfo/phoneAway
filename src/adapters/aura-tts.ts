@@ -55,6 +55,8 @@ export class AuraTtsAdapter implements TtsAdapter {
         model: options.model,
         voice: options.voice,
         streamed: false,
+        provider: "workers-ai",
+        fallbackUsed: false,
       };
     }
 
@@ -99,6 +101,8 @@ export class AuraTtsAdapter implements TtsAdapter {
       model: options.model,
       voice: options.voice,
       streamed: false,
+      provider: "workers-ai",
+      fallbackUsed: false,
     };
   }
 
@@ -197,6 +201,8 @@ export class AuraTtsAdapter implements TtsAdapter {
       model: options.model,
       voice: options.voice,
       streamed: true,
+      provider: "workers-ai",
+      fallbackUsed: false,
     };
   }
 }

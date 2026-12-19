@@ -58,7 +58,7 @@ import {
   type CallMetricsSummary,
 } from "../telemetry/metrics.js";
 import type { CallOutcome, Cart, CartItem, ConfirmedOrder, Restaurant } from "../types/domain.js";
-import type { RuntimeConfig } from "../types/env.js";
+import { ttsCacheFingerprint, type RuntimeConfig } from "../types/env.js";
 import type { MenuItem, MenuSnapshotV1 } from "../types/menu.js";
 import {
   groupSentencesForTts,
@@ -1744,7 +1744,7 @@ export class CallSessionCore {
 
   private async playGreeting(): Promise<void> {
     const greetingText = buildGreetingText(this.ctx.restaurant.name);
-    const cacheKey = `${this.ctx.restaurant.id}:greeting:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
+    const cacheKey = `${this.ctx.restaurant.id}:greeting:${ttsCacheFingerprint(this.deps.config)}:v1`;
     const startedMs = this.nowMs() - this.startedAtMs;
 
     let audio: Uint8Array | null = this.deps.greetingAudioCache?.get(cacheKey) ?? null;
@@ -1767,8 +1767,8 @@ export class CallSessionCore {
           rate: 8000,
         });
         audio = synthesized.audio;
-        this.metrics.addTtsChars(synthesized.characters);
-        if (audio.byteLength > 0) {
+        this.recordTtsUsage(synthesized);
+        if (audio.byteLength > 0 && !synthesized.fallbackUsed) {
           if (this.deps.greetingAudioCache) {
             if (this.deps.greetingAudioCache.size >= 32) {
               const oldest = this.deps.greetingAudioCache.keys().next().value;
@@ -4571,7 +4571,12 @@ export class CallSessionCore {
   }
 
   private getFillerCacheKey(): string {
-    return `filler:${this.deps.config.ttsModel}:${this.deps.config.ttsVoice}:v1`;
+    return `filler:${ttsCacheFingerprint(this.deps.config)}:v1`;
+  }
+
+  private recordTtsUsage(result: TtsResult): void {
+    const provider = result.provider === "cartesia" && !result.fallbackUsed ? "cartesia" : "workers-ai";
+    this.metrics.addTtsChars(result.characters, provider);
   }
 
   private async prewarmFillerAudio(): Promise<void> {
@@ -4588,10 +4593,10 @@ export class CallSessionCore {
         format: "mulaw",
         rate: 8000,
       });
-      this.metrics.addTtsChars(ttsRes.characters);
+      this.recordTtsUsage(ttsRes);
       if (ttsRes.audio.byteLength > 0) {
         this.cachedFillerAudio = ttsRes.audio;
-        if (this.deps.fillerAudioCache) {
+        if (!ttsRes.fallbackUsed && this.deps.fillerAudioCache) {
           if (this.deps.fillerAudioCache.size >= 16) {
             const oldest = this.deps.fillerAudioCache.keys().next().value;
             if (oldest) this.deps.fillerAudioCache.delete(oldest);
@@ -4631,11 +4636,11 @@ export class CallSessionCore {
           rate: 8000,
           signal,
         });
-        this.metrics.addTtsChars(ttsRes.characters);
+        this.recordTtsUsage(ttsRes);
         audio = ttsRes.audio;
         if (audio.byteLength > 0) {
           this.cachedFillerAudio = audio;
-          if (this.deps.fillerAudioCache) {
+          if (!ttsRes.fallbackUsed && this.deps.fillerAudioCache) {
             if (this.deps.fillerAudioCache.size >= 16) {
               const oldest = this.deps.fillerAudioCache.keys().next().value;
               if (oldest) this.deps.fillerAudioCache.delete(oldest);
@@ -4995,7 +5000,7 @@ export class CallSessionCore {
         this.ttsSupportsStreaming = false;
       }
 
-      this.metrics.addTtsChars(outcome.result.characters);
+      this.recordTtsUsage(outcome.result);
 
       // Forward buffered audio when this chunk wasn't already streamed incrementally via onAudioChunk
       if (!outcome.streamedToCallback && outcome.result.audio.byteLength > 0) {
@@ -5197,6 +5202,10 @@ export class CallSessionCore {
       latency_p50_ms: summary.latencyP50Ms,
       latency_p95_ms: summary.latencyP95Ms,
       neurons_used: summary.totalNeurons,
+      tts_chars: summary.ttsChars,
+      cartesia_tts_chars: summary.cartesiaTtsChars,
+      tts_neurons: summary.ttsNeurons,
+      cartesia_est_cost_microusd: summary.cartesiaEstCostMicrousd,
       est_cost_microusd: summary.estCostMicrousd,
     });
 
