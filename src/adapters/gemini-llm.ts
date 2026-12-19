@@ -11,9 +11,35 @@ import { extractToolCallsFromText } from "./tool-call-parser.js";
 import { normalizeToolArguments } from "./workers-ai-llm.js";
 
 const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models";
+const GEMINI3_MAX_OUTPUT_TOKENS_FLOOR = 512;
+const GEMINI3_DEFAULT_THINKING_LEVEL = "minimal";
+const GEMINI_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high"]);
 
 function approximateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function isGemini3Model(model: string): boolean {
+  return model.startsWith("gemini-3");
+}
+
+function normalizeThinkingLevel(raw: string | undefined): string | undefined {
+  const value = raw?.trim().toLowerCase();
+  return value && GEMINI_THINKING_LEVELS.has(value) ? value : undefined;
+}
+
+function resolveThinkingLevel(model: string, override?: string): string | undefined {
+  if (!isGemini3Model(model)) return undefined;
+  return (
+    normalizeThinkingLevel(override) ??
+    normalizeThinkingLevel(typeof process !== "undefined" ? process.env["GEMINI_THINKING_LEVEL"] : undefined) ??
+    GEMINI3_DEFAULT_THINKING_LEVEL
+  );
+}
+
+function resolveMaxOutputTokens(model: string, requested: number | undefined): number {
+  const tokens = requested ?? 180;
+  return isGemini3Model(model) ? Math.max(tokens, GEMINI3_MAX_OUTPUT_TOKENS_FLOOR) : tokens;
 }
 
 function stripSchema(value: unknown): unknown {
@@ -101,7 +127,10 @@ function toGeminiContents(messages: LlmMessage[]): {
 export class GeminiLlmAdapter implements LlmAdapter {
   readonly name = "gemini-llm";
 
-  constructor(private readonly apiKey: string) {}
+  constructor(
+    private readonly apiKey: string,
+    private readonly adapterOptions: { thinkingLevel?: string } = {}
+  ) {}
 
   async respond(
     messages: LlmMessage[],
@@ -111,12 +140,15 @@ export class GeminiLlmAdapter implements LlmAdapter {
     const model = options.model;
     const url = `${GEMINI_ENDPOINT}/${encodeURIComponent(model)}:generateContent`;
     const { system, contents } = toGeminiContents(messages);
+    const generationConfig: Record<string, unknown> = {
+      temperature: options.temperature ?? 0.2,
+      maxOutputTokens: resolveMaxOutputTokens(model, options.maxTokens),
+    };
+    const thinkingLevel = resolveThinkingLevel(model, this.adapterOptions.thinkingLevel);
+    if (thinkingLevel) generationConfig["thinkingConfig"] = { thinkingLevel };
     const body: Record<string, unknown> = {
       contents: contents.length > 0 ? contents : [{ role: "user", parts: [{ text: " " }] }],
-      generationConfig: {
-        temperature: options.temperature ?? 0.2,
-        maxOutputTokens: options.maxTokens ?? 180,
-      },
+      generationConfig,
     };
     if (system) body["systemInstruction"] = { parts: [{ text: system }] };
     if (tools.length > 0) {
@@ -148,6 +180,7 @@ export class GeminiLlmAdapter implements LlmAdapter {
     const textParts: string[] = [];
     const toolCalls: LlmToolCall[] = [];
     for (const part of parts) {
+      if (part["thought"] === true) continue;
       if (typeof part["text"] === "string" && part["text"].trim()) textParts.push(part["text"].trim());
       const call = part["functionCall"] as Record<string, unknown> | undefined;
       if (call && typeof call["name"] === "string") {
@@ -177,10 +210,11 @@ export class GeminiLlmAdapter implements LlmAdapter {
     const promptText = messages.map((message) => message.content).join("\n");
     const inputTokens =
       typeof usage["promptTokenCount"] === "number" ? usage["promptTokenCount"] : approximateTokens(promptText);
+    const thoughtTokens = typeof usage["thoughtsTokenCount"] === "number" ? usage["thoughtsTokenCount"] : 0;
     const outputTokens =
       typeof usage["candidatesTokenCount"] === "number"
-        ? usage["candidatesTokenCount"]
-        : approximateTokens(text);
+        ? usage["candidatesTokenCount"] + thoughtTokens
+        : approximateTokens(text) + thoughtTokens;
 
     return {
       text,

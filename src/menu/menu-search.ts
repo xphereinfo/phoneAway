@@ -744,6 +744,7 @@ export function buildMenuQaSystemPrompt(
     `Small talk: reply warmly in 1 sentence to greetings, "how are you", weather, compliments, or jokes, reciprocate, then ease into ordering; never invent weather/events/names or call tools.`,
     `Hours: ${openLine} Categories: ${categoryList}.`,
     `Ordering steps: (1) Ask what they'd like; list a whole category fully or say there are more; never add an item they didn't name. (2) Ask missing choices; never guess cook temp or side; save "extra cheese"/"no onions" as a note and say so. (3) set_name only if spoken. (4) set_pickup_time. (5) read_back once the name is known and every requested dish is in the cart. (6) confirm_order once, only after yes. (7) After confirm, one goodbye and end_call on "no thanks" or "that's all"; do not ask "anything else" again. Never end_call on an unconfirmed draft unless they cancel.`,
+    `Tools: Named dish to order → call add_item (one per dish; skip search_menu). Use search_menu to browse, for menu/price questions, or vague asks like "I want a burger" or "what pizzas do you have?". Name given → call set_name in that turn.`,
     `Rules: Use only MENU CONTEXT items/prices (spoken as written, no math). Never claim tool success unless ok:true. Offer alternatives for [UNAVAILABLE / 86 TODAY]. Pay at pickup. Allergies: read listed text + "${ALLERGY_POLICY_LINE}"`,
     `MENU CONTEXT (v${menu.version}):`,
     matchedBlock,

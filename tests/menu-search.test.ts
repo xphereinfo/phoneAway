@@ -121,6 +121,6 @@ describe("menu search, Flux keyterms, and compact Q&A prompt (Section 8.2)", () 
     expect(systemPrompt).toContain("twelve ninety-nine");
     expect(systemPrompt).toContain("nineteen ninety-nine");
     // Compact prompt: far smaller than full 70-item JSON
-    expect(systemPrompt.length).toBeLessThan(3500);
+    expect(systemPrompt.length).toBeLessThan(3800);
   });
 });
