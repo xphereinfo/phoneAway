@@ -37,6 +37,8 @@ export interface Env {
   LLM_API_KEY?: string;
   /** Secret for Gemini. Set with `wrangler secret put`, never as a var. */
   GEMINI_API_KEY?: string;
+  /** Optional Gemini 3 thinkingLevel override (`minimal` | `low` | `medium` | `high`). */
+  GEMINI_THINKING_LEVEL?: string;
   DAILY_NEURON_BUDGET: string;
   STT_SAMPLE_RATE?: string;
   FLUX_EOT_THRESHOLD?: string;

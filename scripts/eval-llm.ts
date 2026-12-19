@@ -78,7 +78,11 @@ function providersFromEnv(): ProviderRun[] {
     ? process.env["LLM_MODEL"]!
     : GEMINI_DEFAULT_MODEL;
   if (wanted("gemini") && geminiKey) {
-    runs.push({ provider: "gemini", model: geminiModel, adapter: new GeminiLlmAdapter(geminiKey) });
+    runs.push({
+      provider: "gemini",
+      model: geminiModel,
+      adapter: new GeminiLlmAdapter(geminiKey, { thinkingLevel: process.env["GEMINI_THINKING_LEVEL"] }),
+    });
   }
 
   const baseUrl = process.env["LLM_BASE_URL"]?.trim();

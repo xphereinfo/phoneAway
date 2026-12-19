@@ -105,7 +105,7 @@ export function createConfiguredLlmAdapter(env: Partial<Env>, ai: WorkersAiRunne
       return workers;
     }
     return new FallbackLlmAdapter(
-      new GeminiLlmAdapter(apiKey),
+      new GeminiLlmAdapter(apiKey, { thinkingLevel: env.GEMINI_THINKING_LEVEL }),
       workers,
       "gemini",
       config.llmModel,

@@ -13,6 +13,10 @@ import {
  * - gemini-3.5-flash-lite: $0.30 input / $2.50 output (cached input $0.03)
  * - gemini-2.5-flash-lite: legacy keys only; Google returns 404 for new users
  *
+ * Gemini Flash (Google list prices):
+ * - gemini-3-flash-preview / gemini-3.5-flash: $0.50 input / $3.00 output (cached input $0.05)
+ * - gemini-3.6-flash / gemini-3.7-flash / gemini-3.8-flash: $0.75 input / $3.75 output (cached input $0.075)
+ *
  * Recommended Gemini models: gemini-3.1-flash-lite and gemini-3.5-flash-lite.
  * Groq Llama 3.3 70B is the OpenAI-compatible default ($0.59 / $0.79 per 1M).
  * Workers AI uses the neuron rate already in phoneAway telemetry.
@@ -20,6 +24,11 @@ import {
 export const USD_PER_MILLION: Record<string, { input: number; output: number; cachedInput?: number }> = {
   "gemini-3.1-flash-lite": { input: 0.25, output: 1.5, cachedInput: 0.025 },
   "gemini-3.5-flash-lite": { input: 0.3, output: 2.5, cachedInput: 0.03 },
+  "gemini-3-flash-preview": { input: 0.5, output: 3.0, cachedInput: 0.05 },
+  "gemini-3.5-flash": { input: 0.5, output: 3.0, cachedInput: 0.05 },
+  "gemini-3.6-flash": { input: 0.75, output: 3.75, cachedInput: 0.075 },
+  "gemini-3.7-flash": { input: 0.75, output: 3.75, cachedInput: 0.075 },
+  "gemini-3.8-flash": { input: 0.75, output: 3.75, cachedInput: 0.075 },
   "gemini-2.5-flash-lite": { input: 0.1, output: 0.4 },
   "gemini-2.0-flash-lite": { input: 0.075, output: 0.3 },
   "llama-3.3-70b-versatile": { input: 0.59, output: 0.79 },

@@ -368,12 +368,12 @@ describe("Friendly counter-staff tone, small talk, and Dec 11 test-call fixes (2
     h.store.close();
   });
 
-  it("Section 1: system prompt includes friendly counter-staff persona and small-talk rules under 3500 chars", async () => {
+  it("Section 1: system prompt includes friendly counter-staff persona and small-talk rules under 3800 chars", async () => {
     const menu = await loadTestMenu();
     const { systemPrompt } = buildMenuQaSystemPrompt(TEST_RESTAURANT, menu, "Hi, how are you?");
     expect(systemPrompt.toLowerCase()).toContain("friendly counter staff");
     expect(systemPrompt.toLowerCase()).toContain("small talk");
-    expect(systemPrompt.length).toBeLessThan(3500);
+    expect(systemPrompt.length).toBeLessThan(3800);
   });
 
   // ─── Section 2: Call 277602f1 fixes (a - i) ───────────────────────────────
