@@ -32,7 +32,7 @@ import {
   unnamedAmbiguousTarget,
 } from "./order-engine.js";
 import { buildReadbackScript, computeCartFingerprint } from "./readback.js";
-import { confirmationLine, nameQuestionVariant, speakOrderDetails } from "./spoken-order.js";
+import { confirmationLine, nameQuestionVariant, speakItemPhrase, speakOrderDetails } from "./spoken-order.js";
 import { extractExplicitDishes } from "./utterance-dishes.js";
 
 const INVALID_NAME_PLACEHOLDERS = new Set([
@@ -137,12 +137,29 @@ const COMMON_NON_NAME_WORDS = new Set([
 const OBVIOUS_NON_NAMES = new Set([
   "i",
   "im",
+  "i'm",
   "my",
   "me",
   "it",
   "its",
+  "it's",
+  "that",
+  "thats",
+  "that's",
   "this",
   "the",
+  "uh",
+  "um",
+  "er",
+  "hmm",
+  "well",
+  "sure",
+  "please",
+  "actually",
+  "under",
+  "for",
+  "put",
+  "call",
   "mild",
   "medium",
   "rare",
@@ -173,6 +190,8 @@ const OBVIOUS_NON_NAMES = new Set([
   "side",
   "drink",
   "name",
+  "name's",
+  "names",
   "none",
   "unknown",
 ]);
@@ -182,16 +201,117 @@ export function isValidCustomerFirstName(raw: string | null | undefined): boolea
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length < 2 || trimmed.length > 30) return false;
   const lower = trimmed.toLowerCase();
-  if (INVALID_NAME_PLACEHOLDERS.has(lower) || OBVIOUS_NON_NAMES.has(lower)) return false;
+  const lowerNoApos = lower.replace(/'/g, "");
+  if (
+    INVALID_NAME_PLACEHOLDERS.has(lower) ||
+    INVALID_NAME_PLACEHOLDERS.has(lowerNoApos) ||
+    OBVIOUS_NON_NAMES.has(lower) ||
+    OBVIOUS_NON_NAMES.has(lowerNoApos)
+  ) {
+    return false;
+  }
   if (META_NAME_REGEX.test(trimmed)) return false;
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length === 0 || words.length > 3) return false;
   const first = words[0]!.toLowerCase().replace(/[^a-z']/g, "");
-  if (!first || first.length < 2 || OBVIOUS_NON_NAMES.has(first) || COMMON_NON_NAME_WORDS.has(first)) {
+  const firstNoApos = first.replace(/'/g, "");
+  if (
+    !first ||
+    firstNoApos.length < 2 ||
+    OBVIOUS_NON_NAMES.has(first) ||
+    OBVIOUS_NON_NAMES.has(firstNoApos) ||
+    COMMON_NON_NAME_WORDS.has(first) ||
+    COMMON_NON_NAME_WORDS.has(firstNoApos)
+  ) {
     return false;
   }
   if (!/[a-zA-Z]/.test(trimmed)) return false;
   return true;
+}
+
+const NAME_INTRO_STRIP_REGEX =
+  /^(?:(?:uh+|um+|er+|oh|well|yeah|yes|yep|sure|okay|ok|hi|hey|hello|actually|so)[,\s]+)*(?:(?:my\s+name\s+is|name(?:'s|\s+is)|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|for|it'?s|its|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?)+/i;
+
+const NAME_TRAILING_POLITE_REGEX =
+  /(?:[,\s]+(?:please|thanks|thank\s+you|here|speaking|for\s+pickup|is\s+my\s+name))+[.!?\s]*$/i;
+
+function titleCaseName(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) =>
+      word.length > 0 ? word[0]!.toUpperCase() + word.slice(1).toLowerCase() : word
+    )
+    .join(" ");
+}
+
+/**
+ * Strips leading conversational fillers / intro phrases ("I'm", "It's", "My name is", "This is",
+ * "Under", "For") and trailing polite words ("please", "thanks") from a name candidate.
+ */
+export function stripNameIntroFillers(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[.!?,]+$/g, "")
+    .replace(NAME_INTRO_STRIP_REGEX, "")
+    .replace(NAME_TRAILING_POLITE_REGEX, "")
+    .replace(/[.!?,]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned;
+}
+
+/**
+ * Extracts a clean customer name from spoken caller text ("I'm Alex", "It's Alex", "My name is Alex",
+ * "This is Alex", "Alex", "Alex Smith", "A-N-D-R-E-W"), never returning fillers like "I'm" or "It's".
+ */
+export function extractSpokenCustomerName(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const collapsed = collapseSpelledLetters(trimmed);
+
+  // 1. Explicit intro phrase anywhere in the utterance ("Yeah, I'm Alex", "Put it under Alex Smith")
+  const introRegex =
+    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|it'?s|this\s+is|i'?m|i\s+am|call\s+me|for)\s+(?:just\s+)?([A-Za-z][A-Za-z'-]{1,25}(?:\s+[A-Za-z][A-Za-z'-]{1,25})?)\b/gi;
+  for (const source of [collapsed, trimmed]) {
+    introRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = introRegex.exec(source)) !== null) {
+      const rawTail = (match[1] ?? "")
+        .replace(NAME_TRAILING_POLITE_REGEX, "")
+        .trim();
+      const tokens = rawTail.split(/\s+/).filter(Boolean);
+      const validTokens: string[] = [];
+      for (const tok of tokens) {
+        const cleanTok = tok.replace(/[^A-Za-z'-]/g, "");
+        if (!cleanTok || !isValidCustomerFirstName(cleanTok)) break;
+        validTokens.push(cleanTok);
+      }
+      if (validTokens.length > 0) {
+        const candidate = titleCaseName(validTokens.slice(0, 2).join(" "));
+        if (isValidCustomerFirstName(candidate)) return candidate;
+      }
+    }
+  }
+
+  // 2. Concise direct answer after stripping fillers ("Alex", "Uh, Alex please", "Alex Smith", "A-N-D-R-E-W")
+  const stripped = stripNameIntroFillers(collapsed);
+  if (!stripped) return null;
+  const words = stripped
+    .replace(/[^A-Za-z\s'-]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 1 && words.length <= 2) {
+    const first = words[0]!;
+    if (first.toLowerCase() === "may" && /\bmay\s+(i|we|you)\b/i.test(trimmed)) {
+      return null;
+    }
+    if (words.every((w) => isValidCustomerFirstName(w))) {
+      const candidate = titleCaseName(words.join(" "));
+      if (isValidCustomerFirstName(candidate)) return candidate;
+    }
+  }
+  return null;
 }
 
 function nameEditDistance(a: string, b: string): number {
@@ -1541,19 +1661,7 @@ export class OrderToolExecutor {
         result = await this.handleConfirmOrder(call.id, this.parseCallerConfirmed(args));
         break;
       case "transfer":
-        result = {
-          toolCallId: call.id,
-          name: "transfer",
-          ok: true,
-          data: {
-            transferring: true,
-            reason: typeof args["reason"] === "string" ? args["reason"] : "requested",
-          },
-          controlAction: {
-            type: "transfer",
-            reason: typeof args["reason"] === "string" ? args["reason"] : "requested",
-          },
-        };
+        result = this.handleTransfer(call.id, args, context);
         break;
       case "end_call":
         result = this.handleEndCall(call.id, args, context?.callerText);
@@ -1933,6 +2041,20 @@ export class OrderToolExecutor {
     }
 
     if (context?.callerText && targetMenuItem) {
+      // If continuing a pending item and the model omitted the size the caller just answered
+      // (e.g. "Bowl" for Roasted Tomato Basil Soup), apply the spoken size so we never re-ask.
+      if (
+        isContinuingPending &&
+        !sizeQuery &&
+        targetMenuItem.sizes &&
+        targetMenuItem.sizes.length > 0
+      ) {
+        const spokenSize = matchSizeInSpeech(context.callerText, targetMenuItem.sizes);
+        if (spokenSize) {
+          sizeQuery = spokenSize.size.name;
+        }
+      }
+
       const groupsByIdForAmbiguity = new Map(this.deps.menu.modifierGroups.map((g) => [g.id, g]));
       const choiceGroups = targetMenuItem.modifierGroupIds
         .map((gid) => groupsByIdForAmbiguity.get(gid))
@@ -1942,9 +2064,22 @@ export class OrderToolExecutor {
         if (fits.length === 1) {
           const spoken = fits[0]!;
           const speechNorm = context.callerText.toLowerCase();
+          let groupAlreadyHasChoice = false;
           rawMods = rawMods.map((mod) => {
             const resolved = resolveOptionInGroup(group, mod.optionQuery);
-            if (!resolved || resolved.id === spoken.id) return mod;
+            if (!resolved) {
+              // If the model passed a mismatched option (e.g. "Grilled Top Sirloin" when caller
+              // said "grilled chicken") that belongs to NO group on this item, replace it with
+              // the exact spoken option.
+              const belongsAnywhere = choiceGroups.some((g) => Boolean(resolveOptionInGroup(g, mod.optionQuery)));
+              if (!belongsAnywhere && !isKitchenNotePhrase(mod.optionQuery)) {
+                groupAlreadyHasChoice = true;
+                return { groupId: group.id, optionQuery: spoken.id };
+              }
+              return mod;
+            }
+            groupAlreadyHasChoice = true;
+            if (resolved.id === spoken.id) return mod;
             const callerNamedModelChoice =
               speechNorm.includes(resolved.name.toLowerCase()) ||
               (resolved.spokenNicknames ?? []).some((nickname) =>
@@ -1953,6 +2088,11 @@ export class OrderToolExecutor {
             if (callerNamedModelChoice) return mod;
             return { groupId: group.id, optionQuery: spoken.id };
           });
+          // If the caller explicitly answered a pending required choice or named a protein/modifier
+          // for this item and the model omitted it from `modifiers`, include it directly.
+          if (!groupAlreadyHasChoice && (isContinuingPending || group.min > 0 || /protein|dressing/i.test(group.name))) {
+            rawMods.push({ groupId: group.id, optionQuery: spoken.id });
+          }
           continue;
         }
         if (fits.length < 2) continue;
@@ -2067,6 +2207,26 @@ export class OrderToolExecutor {
           this.seenAddIdempotencyKeys.set(idempotencyKey, existingLine.lineId);
         }
         return this.buildDeduplicatedAddResponse(toolCallId, "duplicate_in_turn", existingLine);
+      }
+    }
+
+    // Cross-turn accidental duplicate guard: when the model re-calls add_item on a later turn
+    // for an identical item already in the cart without the caller asking for another/more/qty,
+    // return the existing cart line instead of duplicating the item in read-back & total.
+    if (
+      context?.callerText !== undefined &&
+      !/\b(another|one\s+more|second|additional|extra|more|again|two|2|three|3|four|4)\b/i.test(
+        context.callerText
+      )
+    ) {
+      const existingCartLine = this.cart.items.find(
+        (l) => computeAddItemSignature(l) === signature
+      );
+      if (existingCartLine) {
+        if (idempotencyKey) {
+          this.seenAddIdempotencyKeys.set(idempotencyKey, existingCartLine.lineId);
+        }
+        return this.buildDeduplicatedAddResponse(toolCallId, "duplicate_in_turn", existingCartLine);
       }
     }
 
@@ -2257,14 +2417,76 @@ export class OrderToolExecutor {
       }
     }
 
+    // Issue 3: Match modifiers/proteins/dressings to the exact option the caller named in
+    // change_item (never substitute a different protein; clarify if ambiguous).
+    if (context?.callerText && targetAllowedGroups.length > 0) {
+      const speechNorm = context.callerText.toLowerCase();
+      for (const group of targetAllowedGroups) {
+        const fits = modifierOptionsFittingSpeech(group, context.callerText, this.deps.menu);
+        if (fits.length === 1) {
+          const spoken = fits[0]!;
+          let groupMatchedInExplicit = false;
+          rawExplicitModifiers = rawExplicitModifiers.map((mod) => {
+            const resolved = resolveOptionInGroup(group, mod);
+            if (!resolved) return mod;
+            groupMatchedInExplicit = true;
+            if (resolved.id === spoken.id) return mod;
+            const callerNamedModelChoice =
+              speechNorm.includes(resolved.name.toLowerCase()) ||
+              (resolved.spokenNicknames ?? []).some(
+                (nickname) => nickname.length >= 3 && speechNorm.includes(nickname.toLowerCase())
+              );
+            return callerNamedModelChoice ? mod : spoken.name;
+          });
+          if (
+            !groupMatchedInExplicit &&
+            !isSwappingItem &&
+            (/protein|dressing/i.test(group.name) ||
+              (Array.isArray(args["modifiers"]) && (args["modifiers"] as unknown[]).length > 0))
+          ) {
+            rawExplicitModifiers.push(spoken.name);
+          }
+          continue;
+        }
+        if (fits.length >= 2) {
+          const pickedIndex = rawExplicitModifiers.findIndex((mod) => {
+            const resolved = resolveOptionInGroup(group, mod);
+            return Boolean(resolved && fits.some((option) => option.id === resolved.id));
+          });
+          if (pickedIndex >= 0) {
+            const fitNames = fits.map((option) => option.name);
+            const message = `Did you mean ${
+              fitNames.length === 2
+                ? `${fitNames[0]} or ${fitNames[1]}`
+                : `${fitNames.slice(0, -1).join(", ")}, or ${fitNames[fitNames.length - 1]}`
+            }?`;
+            return {
+              toolCallId,
+              name: "change_item",
+              ok: false,
+              data: {
+                code: "MODIFIER_AMBIGUOUS",
+                message,
+                error: message,
+                candidates: fits.map((option) => ({ id: option.id, name: option.name })),
+              },
+            };
+          }
+        }
+      }
+    }
+
     const notePhrasesFromModifiers: string[] = [];
     const realModifierQueries: string[] = [];
     for (const m of rawExplicitModifiers) {
       const normM = m.toLowerCase();
+      const matchesAllowedGroupOption =
+        allowedOptionNamesLower.has(normM) ||
+        existingAllowedGroups.some((g) => Boolean(resolveOptionInGroup(g, m)));
       if (
         !isSwappingItem &&
         existingMenuItem?.allowNotes &&
-        !allowedOptionNamesLower.has(normM) &&
+        !matchesAllowedGroupOption &&
         isKitchenNotePhrase(m)
       ) {
         notePhrasesFromModifiers.push(m.toLowerCase());
@@ -2499,12 +2721,74 @@ export class OrderToolExecutor {
     };
   }
 
+  /**
+   * Builds a spoken read-back of the caller's current order (completed cart items + any pending
+   * item still awaiting a required choice + any queued items). When a required choice is open,
+   * the question follows AFTER reading back what is on the order (Issue 2).
+   */
+  buildCurrentOrderSummary(): string {
+    const parts: string[] = [];
+    for (const item of this.cart.items) {
+      parts.push(speakItemPhrase(item, "one"));
+    }
+
+    const pending = this.pendingItemSelection;
+    const queued = this.queuedItemRequests;
+
+    if (parts.length === 0 && !pending && queued.length === 0) {
+      return "You don't have anything on your order yet. What can I get started for you?";
+    }
+
+    const joinList = (entries: string[]): string => {
+      if (entries.length <= 1) return entries[0] ?? "";
+      if (entries.length === 2) return `${entries[0]} and ${entries[1]}`;
+      return `${entries.slice(0, -1).join(", ")}, and ${entries[entries.length - 1]}`;
+    };
+
+    const summaryChunks: string[] = [];
+    if (parts.length > 0) {
+      const quote = this.deps.engine.quote(
+        this.cart,
+        this.deps.menu,
+        this.deps.restaurant.taxRateBps
+      );
+      summaryChunks.push(
+        `Right now on your order you have ${joinList(parts)}, with a subtotal of ${formatPriceSpoken(quote.subtotalCents)}.`
+      );
+    }
+    if (pending) {
+      const pendingDesc = pending.sizeSoFar
+        ? `${pending.sizeSoFar} ${pending.itemName}`
+        : pending.itemName;
+      summaryChunks.push(
+        parts.length > 0
+          ? `We're also finishing up a ${pendingDesc}.`
+          : `Right now we're working on a ${pendingDesc}.`
+      );
+    }
+    if (queued.length > 0) {
+      const qNames = queued.map((q) => q.itemName);
+      summaryChunks.push(`I also have ${joinList(qNames)} lined up next.`);
+    }
+
+    if (pending && pending.missingReason) {
+      summaryChunks.push(pending.missingReason);
+    } else if (this.confirmedOrder) {
+      summaryChunks.push("Your order is already confirmed. Anything else I can help with?");
+    } else {
+      summaryChunks.push("Would you like to add or change anything?");
+    }
+
+    return summaryChunks.join(" ");
+  }
+
   private handleGetCart(toolCallId: string): ToolExecutionResult {
     const quote = this.deps.engine.quote(
       this.cart,
       this.deps.menu,
       this.deps.restaurant.taxRateBps
     );
+    const spokenSummary = this.buildCurrentOrderSummary();
     return {
       toolCallId,
       name: "get_cart",
@@ -2519,6 +2803,66 @@ export class OrderToolExecutor {
         spokenSubtotal: formatPriceSpoken(quote.subtotalCents),
         spokenTax: formatPriceSpoken(quote.taxCents),
         spokenTotal: formatPriceSpoken(quote.totalCents),
+        spokenSummary,
+        message: spokenSummary,
+      },
+    };
+  }
+
+  private handleTransfer(
+    toolCallId: string,
+    args: Record<string, unknown>,
+    context?: { callerText?: string; recentCallerText?: string }
+  ): ToolExecutionResult {
+    const reason = cleanOptionalString(args["reason"]) ?? "requested";
+    const systemTransferReasons = new Set([
+      "order_limit_exceeded",
+      "severe_allergy",
+      "repeated_misunderstanding",
+      "llm_failure",
+      "stt_failure",
+      "tts_failure",
+      "caller_requested_human",
+    ]);
+    const callerText = context?.callerText;
+    const callerAskedForHumanOrAllergy =
+      callerText === undefined ||
+      /\b(talk to a person|speak to a person|speak with someone|human|representative|real person|manager|staff|someone there|transfer me|put me through)\b/i.test(
+        callerText
+      ) ||
+      /\b(anaphylactic|anaphylaxis|epipen|epi-pen|severe\s+\w*\s*allerg|life[- ]threatening)\b/i.test(
+        callerText
+      );
+
+    // Issue 1: When the caller says the order is wrong (e.g. "You got it completely wrong."),
+    // stay on the call and fix the order with them instead of transferring right away.
+    if (!systemTransferReasons.has(reason) && !callerAskedForHumanOrAllergy) {
+      const msg =
+        "Sorry about that — let's fix your order right now. What should I take off or change?";
+      return {
+        toolCallId,
+        name: "transfer",
+        ok: false,
+        data: {
+          code: "FIX_ORDER_FIRST",
+          message: msg,
+          error:
+            "Do not transfer when the caller says the order is wrong; help fix their order first.",
+        },
+      };
+    }
+
+    return {
+      toolCallId,
+      name: "transfer",
+      ok: true,
+      data: {
+        transferring: true,
+        reason,
+      },
+      controlAction: {
+        type: "transfer",
+        reason,
       },
     };
   }
@@ -2571,7 +2915,16 @@ export class OrderToolExecutor {
     firstName: string,
     context?: { callerText?: string; recentCallerText?: string; askedForName?: boolean }
   ): ToolExecutionResult {
-    const cleaned = firstName.trim();
+    // Issue 5: Strip intro fillers ("I'm Alex" -> "Alex", "It's Alex" -> "Alex", "My name is Alex" -> "Alex")
+    // and never store a filler like "I'm" as the customer's name. If the model passed a filler
+    // while the caller actually stated a clear name, recover the spoken name directly.
+    let cleaned = stripNameIntroFillers(firstName);
+    if (!isValidCustomerFirstName(cleaned) && context?.callerText) {
+      const recovered = extractSpokenCustomerName(context.callerText);
+      if (recovered && isValidCustomerFirstName(recovered)) {
+        cleaned = recovered;
+      }
+    }
     const saveAcceptedName = (acceptedName: string): ToolExecutionResult => {
       this.failedNameAttempts = 0;
       this.cart.customerFirstName = acceptedName;

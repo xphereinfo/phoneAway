@@ -361,12 +361,12 @@ function resolveSize(item: MenuItem, sizeQuery: string): MenuItemSize | null {
 }
 
 const KITCHEN_NOTE_PHRASE_REGEX =
-  /^(extra|more|light|less|easy|heavy|double|no|without|hold(\s+the)?|skip(\s+the)?|drop(\s+the)?|forget(\s+the)?|scratch(\s+the)?|leave\s+off(\s+the)?|add\s+extra|add\s+more|lots?\s+of)\s+[a-z][a-z\s'-]{1,40}$|\b(on\s+the\s+side|well\s+done|extra\s+crispy|crispy|cut\s+in\s+half|sliced|no\s+ice|light\s+ice|allergy|allergic)\b/i;
+  /^(extra|more|light|less|easy|heavy|double|no|without|hold(\s+the)?|skip(\s+the)?|drop(\s+the)?|forget(\s+the)?|scratch(\s+the)?|leave\s+off(\s+the)?|add\s+extra|add\s+more|lots?\s+of)\s+[a-z][a-z\s'-]{1,40}$|\b(on\s+the\s+side|well\s+done|extra\s+crispy|crispy|cut\s+in\s+half|sliced|no\s+ice|light\s+ice|allergy|allergic)\b|\b(?:creamy(?:\s+caesar)?|caesar|ranch|balsamic|italian|blue\s+cheese|thousand\s+island|honey\s+mustard|oil\s+and\s+vinegar|lemon\s+herb|house|side)\s+dressing\b|\bdressing\s+on\s+the\s+side\b/i;
 
 /**
  * Recognizes kitchen/preparation requests like "extra sauce", "more sauce", "no onions",
- * "light mayo", or "sauce on the side" that should be saved as a kitchen note on the item
- * rather than rejected as a missing paid modifier option (Fix 2).
+ * "light mayo", "sauce on the side", or "creamy dressing" (when no dressing modifier group exists)
+ * that should be saved as a kitchen note on the item rather than rejected as a missing paid option.
  */
 export function isKitchenNotePhrase(phrase: string): boolean {
   const cleaned = phrase.trim();
@@ -428,6 +428,19 @@ const OPTION_QUERY_FILLERS = new Set([
   "please",
 ]);
 
+const WEAK_PREP_ONLY_WORDS = new Set([
+  "grilled",
+  "seared",
+  "herb",
+  "crispy",
+  "dressing",
+  "protein",
+  "add",
+  "choice",
+  "style",
+  "classic",
+]);
+
 /**
  * A short nickname such as "fries" matches "fries" or "fries please".
  * It does not match "seasoned fries": the extra word is a qualifier neither option owns.
@@ -440,12 +453,19 @@ function optionLooseMatch(queryNorm: string, querySing: string, option: Modifier
       if (word) allowed.add(word);
     }
   }
+  const queryHasNonPrepWord = queryNorm
+    .split(" ")
+    .some((w) => w.length >= 3 && !WEAK_PREP_ONLY_WORDS.has(w));
   for (const raw of names) {
     const n = norm(raw);
     const nSing = singularizePhrase(raw);
     if (!n) continue;
     if (queryNorm === n || querySing === nSing) return true;
-    if ((n.includes(queryNorm) && queryNorm.length >= 4) || (nSing.includes(querySing) && querySing.length >= 4)) {
+    if (
+      queryHasNonPrepWord &&
+      ((n.includes(queryNorm) && queryNorm.length >= 4) ||
+        (nSing.includes(querySing) && querySing.length >= 4))
+    ) {
       return true;
     }
     if (queryNorm.includes(n) || querySing.includes(nSing)) {
@@ -474,6 +494,12 @@ const WEAK_MODIFIER_WORDS = new Set([
   "choice",
   "style",
   "classic",
+  "grilled",
+  "seared",
+  "herb",
+  "dressing",
+  "protein",
+  "add",
 ]);
 
 /**
@@ -573,7 +599,7 @@ export function modifierOptionsFittingSpeech(
         if (stuckToAnotherPhrase) continue;
         strong.push(word);
       }
-      const weak = words.filter((word) => speechWords.has(word));
+      const weak = words.filter((word) => speechWords.has(word) && !WEAK_PREP_ONLY_WORDS.has(word));
       return { option, strong: strong.length, weak: weak.length };
     })
     .filter((entry) => entry.strong > 0 || entry.weak > 0);

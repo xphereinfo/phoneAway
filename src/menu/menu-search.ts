@@ -97,6 +97,7 @@ export function normalizeMenuQuerySynonyms(text: string): string {
     .replace(/\b(?:barbeque|barbecue|bar-b-q|bar\s+b\s+q)\b/gi, "bbq")
     .replace(/\bsmokey\b/gi, "smoky")
     .replace(/\bspooky(?=\s+(?:bbq|burger|chicken|bacon|pizza|wings|sauce))/gi, "smoky")
+    .replace(/\bcaesar'?s?(?=\s+(?:classic\s+)?(?:cheese)?burger|\s+supreme|\s+plank|\s+spice)/gi, "cedar")
     .replace(/\b(mushroom\s+)switch\b/gi, "$1swiss")
     .replace(/\bswitch(?=\s+(?:burger|cheese|melt|patty))/gi, "swiss")
     .replace(/\bchickn\b/gi, "chicken")
@@ -236,6 +237,98 @@ export function allowsFuzzyTokenMatch(a: string, b: string): boolean {
   return false;
 }
 
+/**
+ * Shared culinary descriptors, containers, and broad protein/category words that appear across
+ * many unrelated dishes and must NEVER prove on their own that a caller named a specific item
+ * (e.g. "grilled" in "grilled chicken" must not match "10 oz Grilled Top Sirloin", "classic" in
+ * "classic cheeseburger" must not match "Classic Romaine Caesar", and "bowl"/"soup" must not
+ * match unrelated bowls/soups).
+ */
+const SHARED_NON_DISTINCTIVE_ITEM_WORDS = new Set([
+  "classic",
+  "grill",
+  "grilled",
+  "crispy",
+  "fresh",
+  "warm",
+  "house",
+  "roast",
+  "roasted",
+  "smoky",
+  "smok",
+  "spic",
+  "spiced",
+  "spicy",
+  "herb",
+  "sear",
+  "seared",
+  "toast",
+  "toasted",
+  "cheese",
+  "creamy",
+  "garden",
+  "honey",
+  "garlic",
+  "lemon",
+  "sugar",
+  "cane",
+  "sweet",
+  "doubl",
+  "double",
+  "slic",
+  "sliced",
+  "black",
+  "white",
+  "bread",
+  "breaded",
+  "season",
+  "seasoned",
+  "craft",
+  "plain",
+  "bake",
+  "baked",
+  "fried",
+  "buttermilk",
+  "three",
+  "style",
+  "cedar",
+  "top",
+  "half",
+  "full",
+  "hand",
+  "small",
+  "medium",
+  "large",
+  "regular",
+  "soup",
+  "soups",
+  "bowl",
+  "bowls",
+  "cup",
+  "cups",
+  "plate",
+  "platter",
+  "pasta",
+  "rice",
+  "chicken",
+  "fries",
+  "fry",
+  "sauce",
+  "dressing",
+]);
+
+export function isNonDistinctiveItemWord(word: string): boolean {
+  const lower = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!lower) return true;
+  const stemmed = stemToken(lower);
+  return (
+    GENERIC_CATEGORY_WORDS.has(lower) ||
+    GENERIC_CATEGORY_WORDS.has(stemmed) ||
+    SHARED_NON_DISTINCTIVE_ITEM_WORDS.has(lower) ||
+    SHARED_NON_DISTINCTIVE_ITEM_WORDS.has(stemmed)
+  );
+}
+
 export function callerExplicitlyNamedItem(
   text: string,
   item: Pick<MenuItem, "name" | "spokenNicknames">
@@ -248,7 +341,7 @@ export function callerExplicitlyNamedItem(
   const textStems = new Set(speechTokens(text).map(stemToken));
   const distinctive = speechTokens(item.name)
     .map(stemToken)
-    .filter((t) => t.length >= 4 && !GENERIC_CATEGORY_WORDS.has(t));
+    .filter((t) => t.length >= 4 && !isNonDistinctiveItemWord(t));
   return distinctive.some((t) => textStems.has(t));
 }
 
