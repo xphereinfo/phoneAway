@@ -175,6 +175,7 @@ async function seedTranscriptFixture() {
       latencyP95Ms: 1480,
       sttMinutes: 1.4,
       ttsChars: 120,
+      cartesiaTtsChars: 0,
       llmInputTokens: 300,
       llmOutputTokens: 60,
       bargeIns: 0,
@@ -183,6 +184,7 @@ async function seedTranscriptFixture() {
       ttsNeurons: 50,
       llmNeurons: 200,
       totalNeurons: 350,
+      cartesiaEstCostMicrousd: 0,
       estCostMicrousd: 3850,
     },
   });
@@ -244,6 +246,7 @@ async function seedTranscriptFixture() {
       latencyP95Ms: 2150,
       sttMinutes: 0.7,
       ttsChars: 90,
+      cartesiaTtsChars: 0,
       llmInputTokens: 200,
       llmOutputTokens: 50,
       bargeIns: 0,
@@ -252,6 +255,7 @@ async function seedTranscriptFixture() {
       ttsNeurons: 30,
       llmNeurons: 150,
       totalNeurons: 230,
+      cartesiaEstCostMicrousd: 0,
       estCostMicrousd: 2530,
     },
   });
@@ -276,6 +280,7 @@ async function seedTranscriptFixture() {
       latencyP95Ms: null,
       sttMinutes: 0,
       ttsChars: 0,
+      cartesiaTtsChars: 0,
       llmInputTokens: 0,
       llmOutputTokens: 0,
       bargeIns: 0,
@@ -284,6 +289,7 @@ async function seedTranscriptFixture() {
       ttsNeurons: 0,
       llmNeurons: 0,
       totalNeurons: 0,
+      cartesiaEstCostMicrousd: 0,
       estCostMicrousd: 0,
     },
   });

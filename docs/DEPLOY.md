@@ -72,6 +72,8 @@ npx wrangler secret put STREAM_TOKEN_SECRET
 npx wrangler secret put CALLER_HASH_SALT
 npx wrangler secret put ADMIN_TOKEN
 npx wrangler secret put TWILIO_AUTH_TOKEN
+# Optional: only needed when flipping TTS_PROVIDER=cartesia
+npx wrangler secret put CARTESIA_API_KEY
 ```
 
 Notes:
@@ -79,6 +81,7 @@ Notes:
 - `CALLER_HASH_SALT`: salts per-restaurant SHA-256 caller phone hashes.
 - `ADMIN_TOKEN`: protects `/tickets`, `/tickets/:orderId`, and `POST /admin/benchmark` via `Authorization: Bearer <token>` (constant-time compare, `401` otherwise, never logged). For browser review of `/tickets`, sign in at `/tickets/login` to receive a 12-hour `HttpOnly`, `Secure`, `SameSite=Strict` HMAC-signed cookie.
 - `TWILIO_AUTH_TOKEN`: verifies `X-Twilio-Signature` on Twilio webhooks. Set once Mahmudul upgrades Twilio (D2); if not yet available, you may omit it until Twilio is connected (note `/webhooks/twilio/voice` will skip signature validation only when `TWILIO_AUTH_TOKEN` is unset, and rejects unknown numbers with `<Hangup/>`).
+- `CARTESIA_API_KEY`: optional Cartesia Sonic TTS secret. Leave unset to keep Workers AI Aura-2. To flip staging TTS, set this secret, then set `TTS_PROVIDER=cartesia` (and optionally `TTS_MODEL=sonic-3.6`, `TTS_VOICE=<cartesia-voice-uuid>`, `TTS_FALLBACK_VOICE=luna`). Missing key or Cartesia errors fall back to Aura-2.
 
 ---
 
