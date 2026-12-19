@@ -1,7 +1,7 @@
 import type { WorkersAiRunner } from "./adapters/flux-stt.js";
 import { KvD1MenuSourceAdapter } from "./adapters/kv-menu-source.js";
 import { TwilioTelephonyAdapter } from "./adapters/twilio-telephony.js";
-import { WorkersAiLlmAdapter } from "./adapters/workers-ai-llm.js";
+import { createConfiguredLlmAdapter } from "./adapters/llm-router.js";
 import { D1KvCallStore } from "./storage/call-store.js";
 import { parseRuntimeConfig, type Env } from "./types/env.js";
 import { handleWorkerFetch } from "./worker-router.js";
@@ -20,7 +20,7 @@ export default {
     const telephony = new TwilioTelephonyAdapter();
     const store = new D1KvCallStore(env.DB, env.KV, env.R2);
     const menuSource = new KvD1MenuSourceAdapter(env.KV, env.DB, env.R2);
-    const llm = new WorkersAiLlmAdapter(env.AI as unknown as WorkersAiRunner);
+    const llm = createConfiguredLlmAdapter(env, env.AI as unknown as WorkersAiRunner);
 
     const streamTokenSecret = env.STREAM_TOKEN_SECRET ?? "";
     const callerHashSalt = env.CALLER_HASH_SALT ?? "";

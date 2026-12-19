@@ -3,7 +3,7 @@ import { FluxSttAdapter, type WorkersAiRunner } from "../adapters/flux-stt.js";
 import { KvD1MenuSourceAdapter } from "../adapters/kv-menu-source.js";
 import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
 import { TwilioTelephonyAdapter } from "../adapters/twilio-telephony.js";
-import { WorkersAiLlmAdapter } from "../adapters/workers-ai-llm.js";
+import { createConfiguredLlmAdapter } from "../adapters/llm-router.js";
 import { DeterministicOrderEngine } from "../ordering/order-engine.js";
 import { D1KvCallStore } from "../storage/call-store.js";
 import { parseRuntimeConfig, type Env } from "../types/env.js";
@@ -87,7 +87,7 @@ export class CallSession implements DurableObject {
       {
         telephony: new TwilioTelephonyAdapter(),
         stt: new FluxSttAdapter(aiRunner),
-        llm: new WorkersAiLlmAdapter(aiRunner),
+        llm: createConfiguredLlmAdapter(this.env, aiRunner),
         tts: new AuraTtsAdapter(aiRunner),
         menuSource: new KvD1MenuSourceAdapter(this.env.KV, this.env.DB, this.env.R2),
         store,

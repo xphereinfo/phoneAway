@@ -53,6 +53,10 @@
     // Warm, conversational Aura-2 speaker ("Caring, Natural, Positive, Friendly") vs legacy advertising "asteria".
     "TTS_VOICE": "helena",
     // Benchmark winner from staging Week 1 benchmark (PA-004: 5/5 menu Q&A, tool call passed twice).
+    // Leave LLM_PROVIDER unset to keep this Workers AI model. External providers are opt-in:
+    //   LLM_PROVIDER=gemini and secret GEMINI_API_KEY (default gemini-3.1-flash-lite; gemini-3.5-flash-lite also works. gemini-2.5-flash-lite is legacy.)
+    //   LLM_PROVIDER=openai-compat plus secrets LLM_BASE_URL and LLM_API_KEY
+    // A timeout (LLM_PRIMARY_TIMEOUT_MS, default 2500) or 429/5xx falls back to this Llama model.
     "LLM_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     // Raised from 1500 ms after staging benchmark measured ~2.2 s tool-call and menu Q&A replies.
     "LLM_TIMEOUT_MS": "4000",

@@ -4540,6 +4540,8 @@ export class CallSessionCore {
           maxTokens: attemptMaxTokens,
           timeoutMs: attemptTimeoutMs,
           signal,
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
         });
       } catch (err) {
         if (signal.aborted || err instanceof WorkersAiQuotaError) {
