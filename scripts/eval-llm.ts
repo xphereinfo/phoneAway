@@ -5,7 +5,12 @@ import { GeminiLlmAdapter } from "../src/adapters/gemini-llm.js";
 import type { LlmAdapter } from "../src/adapters/llm.js";
 import { OpenAiCompatLlmAdapter } from "../src/adapters/openai-compat-llm.js";
 import { WorkersAiLlmAdapter } from "../src/adapters/workers-ai-llm.js";
-import { formatComparisonTable, runLiveScenarios, summarizeProviderRun } from "../src/eval/live-llm-benchmark.js";
+import {
+  formatComparisonTable,
+  parseEvalPaceMs,
+  runLiveScenarios,
+  summarizeProviderRun,
+} from "../src/eval/live-llm-benchmark.js";
 import { GEMINI_DEFAULT_MODEL, OPENAI_COMPAT_DEFAULT_MODEL, WORKERS_AI_DEFAULT_MODEL } from "../src/types/env.js";
 import type { MenuSnapshotV1 } from "../src/types/menu.js";
 
@@ -14,6 +19,10 @@ import type { MenuSnapshotV1 } from "../src/types/menu.js";
  *
  * One provider:
  *   GEMINI_API_KEY=... LLM_PROVIDER=gemini LLM_MODEL=gemini-3.1-flash-lite npm run eval:llm
+ *   GEMINI_API_KEY=... LLM_PROVIDER=gemini LLM_MODEL=gemini-3.5-flash-lite npm run eval:llm
+ *
+ * Free-tier Gemini keys are about 15 requests per minute. Pace them:
+ *   EVAL_PACE_MS=4500 GEMINI_API_KEY=... LLM_PROVIDER=gemini npm run eval:llm
  *
  * Groq (or any OpenAI-compatible chat endpoint):
  *   LLM_PROVIDER=openai-compat LLM_BASE_URL=https://api.groq.com/openai/v1 LLM_API_KEY=... LLM_MODEL=llama-3.3-70b-versatile npm run eval:llm
@@ -116,16 +125,17 @@ async function main(): Promise<void> {
     await readFile(resolve(process.cwd(), "data/menus/test-restaurant-menu.v1.json"), "utf8")
   ) as MenuSnapshotV1;
 
+  const paceMs = parseEvalPaceMs(process.env["EVAL_PACE_MS"]);
   const summaries = [];
   for (const run of runs) {
-    console.error(`Running ${run.provider} (${run.model})...`);
-    const results = await runLiveScenarios(run.adapter, run.model, menu);
+    console.error(`Running ${run.provider} (${run.model})${paceMs > 0 ? ` with ${paceMs} ms pacing` : ""}...`);
+    const results = await runLiveScenarios(run.adapter, run.model, menu, undefined, 20000, { paceMs });
     summaries.push(summarizeProviderRun(run.provider, run.model, results));
   }
 
   console.log(formatComparisonTable(summaries));
   console.log(
-    "\n$/3min scales the measured per-turn token average to 8 LLM turns. Gemini Flash-Lite estimate is $0.10 / $0.40 per 1M tokens. Workers AI uses the neuron rate in src/telemetry/metrics.ts."
+    "\nLatency percentiles exclude failed turns (404/429/5xx/timeouts). $/3min scales the measured per-turn token average to 8 LLM turns. gemini-3.1-flash-lite is $0.25 / $1.50 per 1M tokens; gemini-3.5-flash-lite is $0.30 / $2.50. Workers AI uses the neuron rate in src/telemetry/metrics.ts."
   );
 }
 

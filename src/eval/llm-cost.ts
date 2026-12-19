@@ -5,13 +5,21 @@ import {
 } from "../telemetry/metrics.js";
 
 /**
- * Published list prices used only for the live comparison table.
- * Gemini Flash-Lite follows Google's 2.5 Flash-Lite schedule ($0.10 / $0.40 per 1M).
+ * Published list prices used only for the live comparison table, USD per 1M tokens.
+ * Estimates use the uncached input price. Cached input is recorded for reference.
+ *
+ * Gemini Flash-Lite (Google list prices):
+ * - gemini-3.1-flash-lite: $0.25 input / $1.50 output (cached input $0.025)
+ * - gemini-3.5-flash-lite: $0.30 input / $2.50 output (cached input $0.03)
+ * - gemini-2.5-flash-lite: legacy keys only; Google returns 404 for new users
+ *
+ * Recommended Gemini models: gemini-3.1-flash-lite and gemini-3.5-flash-lite.
  * Groq Llama 3.3 70B is the OpenAI-compatible default ($0.59 / $0.79 per 1M).
  * Workers AI uses the neuron rate already in phoneAway telemetry.
  */
-const USD_PER_MILLION: Record<string, { input: number; output: number }> = {
-  "gemini-3.1-flash-lite": { input: 0.1, output: 0.4 },
+export const USD_PER_MILLION: Record<string, { input: number; output: number; cachedInput?: number }> = {
+  "gemini-3.1-flash-lite": { input: 0.25, output: 1.5, cachedInput: 0.025 },
+  "gemini-3.5-flash-lite": { input: 0.3, output: 2.5, cachedInput: 0.03 },
   "gemini-2.5-flash-lite": { input: 0.1, output: 0.4 },
   "gemini-2.0-flash-lite": { input: 0.075, output: 0.3 },
   "llama-3.3-70b-versatile": { input: 0.59, output: 0.79 },

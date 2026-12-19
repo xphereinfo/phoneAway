@@ -1,16 +1,17 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { LlmAdapter, LlmToolCall } from "../src/adapters/llm.js";
+import type { LlmAdapter, LlmMessage, LlmToolCall } from "../src/adapters/llm.js";
 import {
   isCallerHoldRequest,
   shouldReplayUnheardReply,
   utteranceMayContinue,
 } from "../src/durable-objects/call-session-core.js";
 import { GOLDEN_CALLS, GOLDEN_TAGS, type GoldenLiveTurn } from "../src/eval/golden-calls.js";
-import { estimate3MinCallUsd } from "../src/eval/llm-cost.js";
+import { estimateTurnUsd } from "../src/eval/llm-cost.js";
 import {
   formatComparisonTable,
+  parseEvalPaceMs,
   runLiveScenarios,
   scoreLiveTurn,
   summarizeProviderRun,
@@ -91,12 +92,14 @@ describe("golden call replay", () => {
     const menu = await loadMenu();
     const scripted = GOLDEN_CALLS.flatMap((fixture) => fixture.liveTurns);
     let cursor = 0;
+    const seen: LlmMessage[][] = [];
     const adapter: LlmAdapter = {
       name: "scripted",
-      async respond() {
+      async respond(messages) {
+        seen.push(messages);
         const turn: GoldenLiveTurn = scripted[cursor++]!;
         const toolCalls: LlmToolCall[] = (turn.expectTools ?? []).map((tool, index) => ({
-          id: `t-${index}`,
+          id: `t-${cursor}-${index}`,
           name: tool.name,
           arguments: { item: tool.argIncludes ?? "", note: tool.argIncludes ?? "" },
         }));
@@ -111,16 +114,55 @@ describe("golden call replay", () => {
 
     const results = await runLiveScenarios(adapter, "scripted", menu, GOLDEN_CALLS, 1000);
     expect(results.every((result) => result.passed)).toBe(true);
+
+    const secondWingsTurn = seen.find((messages) =>
+      messages.some((message) => message.role === "user" && message.content.includes("tiramisu"))
+    );
+    expect(secondWingsTurn?.some((message) => message.role === "user" && message.content.includes("twelve chicken wings"))).toBe(
+      true
+    );
+    expect(secondWingsTurn?.some((message) => message.role === "tool")).toBe(true);
+    expect(secondWingsTurn?.[0]?.content).toContain("CURRENT CART");
+    expect(secondWingsTurn?.[0]?.content).toContain("CURRENT TIME");
+
+    const closedTurn = seen.find((messages) =>
+      messages.some((message) => message.role === "user" && message.content.includes("twelve PM tomorrow"))
+    );
+    expect(closedTurn?.[0]?.content).toContain("2026-12-14");
+    expect(closedTurn?.[0]?.content).toContain("2026-12-15");
+
     const summary = summarizeProviderRun("gemini", "gemini-3.1-flash-lite", results);
     expect(summary.scenariosPassed).toBe(summary.scenariosTotal);
     expect(summary.toolsMatched).toBe(summary.toolsExpected);
+    expect(summary.errors).toBe(0);
     expect(summary.p50Ms).not.toBeNull();
     expect(summary.estCostPer3MinUsd).toBeGreaterThan(0);
-    expect(estimate3MinCallUsd("workers-ai", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", 800, 160, 8)).toBeGreaterThan(0);
+    expect(estimateTurnUsd("gemini", "gemini-3.1-flash-lite", 1_000_000, 1_000_000)).toBeCloseTo(1.75);
+    expect(estimateTurnUsd("gemini", "gemini-3.5-flash-lite", 1_000_000, 1_000_000)).toBeCloseTo(2.8);
+    expect(parseEvalPaceMs(undefined)).toBe(0);
+    expect(parseEvalPaceMs("4500")).toBe(4500);
     const table = formatComparisonTable([summary]);
     expect(table).toContain("gemini-3.1-flash-lite");
     expect(table).toContain("scenarios");
+    expect(table).toContain("errors");
     expect(table).toContain("$/3min");
+
+    const withError = summarizeProviderRun("gemini", "gemini-3.1-flash-lite", [
+      { ...results[0]!, latencyMs: 40, error: undefined },
+      {
+        scenarioId: "broken",
+        passed: false,
+        toolsExpected: 1,
+        toolsMatched: 0,
+        latencyMs: 5,
+        inputTokens: 0,
+        outputTokens: 0,
+        error: "Gemini HTTP 404: model is no longer available",
+      },
+    ]);
+    expect(withError.errors).toBe(1);
+    expect(withError.maxMs).toBe(40);
+    expect(formatComparisonTable([withError])).toContain("1");
 
     const missed = scoreLiveTurn(
       { caller: "wings", expectTools: [{ name: "add_item", argIncludes: "wing" }] },
