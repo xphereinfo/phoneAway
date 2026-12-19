@@ -83,7 +83,9 @@ export async function handleWorkerFetch(
       configVersion: deps.config.configVersion,
       sttModel: deps.config.sttModel,
       ttsModel: deps.config.ttsModel,
+      llmProvider: deps.config.llmProvider,
       llmModel: deps.config.llmModel,
+      llmFallbackModel: deps.config.llmFallbackModel ?? null,
       recordingEnabled: deps.store.isRecordingEnabled(),
     });
   }

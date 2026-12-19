@@ -3,6 +3,7 @@ import type {
   ItemValidationResult,
   OrderingEngineAdapter,
 } from "../adapters/ordering-engine.js";
+import { interpretMenuRank, rankMenuQuery } from "../menu/menu-match-index.js";
 import {
   allowsFuzzyTokenMatch,
   callerExplicitlyNamedItem,
@@ -279,7 +280,12 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
     return { kind: "ambiguous", candidates: exactMatches };
   }
 
-  // 4. Token/substring match via searchMenu
+  // 4. Menu-generated alias, edit-distance, and phonetic index (built at menu load).
+  const indexed = interpretMenuRank(rankMenuQuery(menu, trimmed));
+  if (indexed?.kind === "matched") return { kind: "matched", item: indexed.item };
+  if (indexed?.kind === "ambiguous") return { kind: "ambiguous", candidates: indexed.candidates };
+
+  // 5. Token overlap via lexical search when the index is not confident
   const searchMatches = searchMenu(menu, trimmed, 5);
   if (searchMatches.length > 0 && searchMatches[0]!.score >= 35) {
     const top = searchMatches[0]!;
@@ -291,7 +297,7 @@ export function resolveMenuItem(menu: MenuSnapshotV1, query: string): ResolveIte
     return { kind: "matched", item: top.item };
   }
 
-  // 5. Fuzzy edit-distance match on item name tokens or nicknames (handles "margarita" -> "margherita")
+  // 6. Fuzzy edit-distance match on item name tokens or nicknames (handles "margarita" -> "margherita")
   const fuzzyHits: Array<{ item: MenuItem; dist: number }> = [];
   const qTokens = qNorm.split(" ").filter((t) => t.length >= 5);
   for (const item of menu.items) {

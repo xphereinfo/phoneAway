@@ -1,3 +1,4 @@
+import { warmMenuMatchIndex } from "../menu/menu-match-index.js";
 import type { ActiveMenuSnapshot, MenuSourceAdapter } from "./menu-source.js";
 import type { MenuSnapshotV1 } from "../types/menu.js";
 
@@ -19,7 +20,9 @@ export class KvD1MenuSourceAdapter implements MenuSourceAdapter {
     const kvKey = `${restaurantId}:menu:active`;
     const cached = await this.kv.get(kvKey, "json");
     if (cached && typeof cached === "object" && "menu" in cached) {
-      return cached as ActiveMenuSnapshot;
+      const active = cached as ActiveMenuSnapshot;
+      if (active.menu) warmMenuMatchIndex(active.menu);
+      return active;
     }
 
     // Fallback to D1 + R2 only when an R2 binding is configured
@@ -43,6 +46,7 @@ export class KvD1MenuSourceAdapter implements MenuSourceAdapter {
     if (!obj) return null;
 
     const menu = (await obj.json()) as MenuSnapshotV1;
+    warmMenuMatchIndex(menu);
     const active: ActiveMenuSnapshot = {
       snapshotId: row.id,
       checksum: row.checksum,

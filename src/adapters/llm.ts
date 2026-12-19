@@ -32,6 +32,9 @@ export interface LlmRespondOptions {
   maxTokens?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Included on provider/fallback log lines. Never a secret. */
+  restaurantId?: string;
+  callId?: string;
 }
 
 export interface LlmUsage {
@@ -48,6 +51,10 @@ export interface LlmResponse {
   toolCalls: LlmToolCall[];
   usage: LlmUsage;
   model: string;
+  /** Which provider produced this response. */
+  provider?: string;
+  /** True when the primary provider failed and Workers AI answered the turn. */
+  fallbackUsed?: boolean;
 }
 
 export interface LlmStreamChunk {

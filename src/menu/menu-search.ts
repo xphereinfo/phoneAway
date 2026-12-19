@@ -1,6 +1,7 @@
 import type { Restaurant } from "../types/domain.js";
 import type { MenuItem, MenuSnapshotV1 } from "../types/menu.js";
 import { checkOpeningHours } from "./hours.js";
+import { rankMenuQuery } from "./menu-match-index.js";
 import { ALLERGY_POLICY_LINE, formatPriceSpoken } from "./spoken-format.js";
 
 export interface MenuSearchMatch {
@@ -398,6 +399,22 @@ export function packSizeCaveat(query: string, item: MenuItem): string | null {
  * Finds only the menu items relevant to the caller's utterance so the LLM prompt stays compact.
  */
 export function searchMenu(
+  menu: MenuSnapshotV1,
+  query: string,
+  limit = 8
+): MenuSearchMatch[] {
+  const indexed = rankMenuQuery(menu, query);
+  if (indexed.length > 0 && indexed[0]!.score >= 32) {
+    return indexed.slice(0, limit).map((hit) => ({
+      item: hit.item,
+      categoryName: hit.categoryName,
+      score: hit.score,
+    }));
+  }
+  return searchMenuLexical(menu, query, limit);
+}
+
+function searchMenuLexical(
   menu: MenuSnapshotV1,
   query: string,
   limit = 8

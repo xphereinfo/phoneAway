@@ -14,6 +14,7 @@
     "seed:staging": "tsx scripts/seed-staging.ts --remote",
     "provision:staging": "tsx scripts/provision-staging.ts",
     "benchmark:llm": "tsx scripts/run-llm-benchmark.ts",
+    "eval:llm": "tsx scripts/eval-llm.ts",
     "smoke:staging": "tsx scripts/smoke-staging.ts",
     "check": "npm run typecheck && npm run validate:menu && npm test"
   },
