@@ -23,6 +23,7 @@ import {
   callerExplicitlyNamedItem,
   detectBroadCategoryListQuestion,
   buildFluxKeyterms,
+  isNonDistinctiveItemWord,
   normalizeMenuQuerySynonyms,
   packSizeCaveat,
   searchMenu,
@@ -30,11 +31,13 @@ import {
 import { buildGreetingText, CACHED_LINES } from "../menu/spoken-format.js";
 import {
   DeterministicOrderEngine,
+  isKitchenNotePhrase,
   modifierOptionsFittingSpeech,
   resolveMenuItem,
   resolveOptionInGroup,
 } from "../ordering/order-engine.js";
 import {
+  extractSpokenCustomerName,
   isExplicitCancelOrHangup,
   ORDER_TOOL_DEFINITIONS,
   OrderToolExecutor,
@@ -973,10 +976,34 @@ export function estimateHeardText(
   return prefix ? `${prefix}...` : "";
 }
 
+const ORDER_SUMMARY_QUESTION_REGEX =
+  /\b(what(?:'s| is)\s+(?:my|in\s+my|on\s+my)\s+(?:order|cart)|read\s+(?:back\s+)?my\s+(?:order|cart)|what\s+(?:do\s+i\s+have|have\s+i\s+ordered|did\s+i\s+order)(?:\s+so\s+far)?|can\s+you\s+(?:read|tell|repeat)\s+(?:me\s+)?(?:my|the)\s+order)\b/i;
+
+const DRESSING_UPDATE_PHRASE_REGEX =
+  /\b((?:creamy(?:\s+caesar)?|caesar|ranch|balsamic|italian|blue\s+cheese|thousand\s+island|honey\s+mustard|oil\s+and\s+vinegar|lemon\s+herb|house|side)\s+dressing|dressing\s+on\s+the\s+side)\b/i;
+
+const POLITE_ORDER_REQUEST_PREFIX_REGEX =
+  /\b(can\s+i\s+(?:get|have|order|add)|could\s+i\s+(?:get|have|order|add)|may\s+i\s+(?:get|have|order|add)|i'?ll\s+(?:have|take|get|do)|i\s+(?:want|would\s+like|'d\s+like)|give\s+me|let\s+me\s+(?:get|have)|also\s+(?:get|add|have)|add\s+(?:a|an|one|the))\b/i;
+
+function isInformationalMenuQuestion(text: string): boolean {
+  if (
+    /\b(does|do\s+you\s+(?:have|serve|carry|offer|sell)|is\s+there|are\s+there|how\s+much|what\s+(?:kind|kinds|types?|options?|is|are|comes?)|which\s+ones?|can\s+you\s+tell|tell\s+me\s+about)\b/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  if (/\?/.test(text) && !POLITE_ORDER_REQUEST_PREFIX_REGEX.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 const DIRECT_SPEAK_TOOLS = new Set([
   "add_item",
   "change_item",
   "remove_item",
+  "get_cart",
   "set_name",
   "set_pickup_time",
   "read_back",
@@ -988,7 +1015,8 @@ const MAX_FLUX_RECONNECT_ATTEMPTS = 2;
 const DEFAULT_START_TIMEOUT_MS = 5000;
 const DEFAULT_FILLER_DELAY_MS = 1000;
 const DEFAULT_CLOSE_MARK_GRACE_MS = 250;
-const LLM_RETRY_TIMEOUT_CAP_MS = 2500;
+const LLM_RETRY_TIMEOUT_CAP_MS = 2200;
+const LLM_SECOND_RETRY_TIMEOUT_CAP_MS = 1800;
 const MAX_CALLER_SPEAKING_GUARD_MS = 15_000;
 const MAX_DISCUSSED_MENU_ITEMS = 4;
 const MAX_HISTORY_USER_TURNS = 4;
@@ -1075,6 +1103,7 @@ export class CallSessionCore {
     suppressedBackchannel?: boolean;
   }> = [];
   private unheardReplyText: string | null = null;
+  private pendingCallerTurnWrite: Promise<void> | null = null;
   private callerHoldUntilMs = 0;
   private readonly nowMs: () => number;
   private readonly audioRingBuffer: AudioRingBuffer;
@@ -1481,27 +1510,88 @@ export class CallSessionCore {
     });
   }
 
+  private async tryRescueCartItemModifierOrNote(
+    callerText: string,
+    callerSeq: number
+  ): Promise<Awaited<ReturnType<OrderToolExecutor["execute"]>> | null> {
+    if (!this.orderTools || !this.activeMenu) return null;
+    const cart = this.orderTools.getCart();
+    if (cart.items.length === 0) return null;
+
+    const groupsById = new Map(this.activeMenu.menu.modifierGroups.map((g) => [g.id, g]));
+    // Prefer the most recently added cart item (or a salad item for dressing/protein updates)
+    const orderedLines = [...cart.items].reverse();
+
+    // 1. Check if caller named an exact modifier option (e.g. "grilled chicken" -> Grilled Chicken Breast
+    //    or "creamy dressing" -> Creamy Caesar on a salad with mg-dressing) for an item in the cart.
+    for (const line of orderedLines) {
+      const menuItem = this.activeMenu.menu.items.find((i) => i.id === line.itemRef);
+      if (!menuItem) continue;
+      for (const gid of menuItem.modifierGroupIds) {
+        const group = groupsById.get(gid);
+        if (!group) continue;
+        const fits = modifierOptionsFittingSpeech(group, callerText, this.activeMenu.menu);
+        if (fits.length !== 1) continue;
+        const spoken = fits[0]!;
+        const alreadySelected = line.modifiers.some((m) => m.modifierOptionId === spoken.id);
+        if (alreadySelected) continue;
+        return this.orderTools.execute(
+          {
+            id: `rescue-mod-${callerSeq}`,
+            name: "change_item",
+            arguments: { line_id: line.lineId, modifiers: [spoken.name] },
+          },
+          {
+            turnId: callerSeq,
+            callerText,
+            recentCallerText: this.recentCallerUtterances.join(" "),
+          }
+        );
+      }
+    }
+
+    // 2. Check if caller requested a dressing update (e.g. "creamy dressing" on Classic Romaine Caesar,
+    //    which has allowNotes: true and no dressing modifier group) and save it as a kitchen note.
+    const dressingMatch = DRESSING_UPDATE_PHRASE_REGEX.exec(callerText);
+    if (dressingMatch?.[1] && isKitchenNotePhrase(dressingMatch[1])) {
+      const dressingPhrase = dressingMatch[1].trim().toLowerCase();
+      const targetLine =
+        orderedLines.find((line) => {
+          const item = this.activeMenu!.menu.items.find((i) => i.id === line.itemRef);
+          return Boolean(item?.allowNotes && /salad|caesar/i.test(item.name));
+        }) ??
+        orderedLines.find((line) => {
+          const item = this.activeMenu!.menu.items.find((i) => i.id === line.itemRef);
+          return Boolean(item?.allowNotes);
+        });
+      if (targetLine && !(targetLine.note ?? "").toLowerCase().includes(dressingPhrase)) {
+        return this.orderTools.execute(
+          {
+            id: `rescue-dressing-${callerSeq}`,
+            name: "change_item",
+            arguments: { line_id: targetLine.lineId, note: dressingPhrase },
+          },
+          {
+            turnId: callerSeq,
+            callerText,
+            recentCallerText: this.recentCallerUtterances.join(" "),
+          }
+        );
+      }
+    }
+
+    return null;
+  }
+
   private isAwaitingSpokenName(): boolean {
-    return /\b(name should i put|name can i put|name for the order|spell your first name)\b/i.test(
+    if (this.orderTools?.getCart().customerFirstName) return false;
+    return /\b(name should i put|name can i put|name for the order|spell your first name|what'?s your first name)\b/i.test(
       this.lastSpokenReply
     );
   }
 
   private extractNameCandidate(text: string): string | null {
-    const intro =
-      /\b(?:my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|it'?s|i'?m|i\s+am|call\s+me|this\s+is)\s+([A-Za-z][A-Za-z'-]{1,25})\b/i.exec(
-        text
-      );
-    const raw = intro?.[1] ?? "";
-    if (raw) {
-      const titled = raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
-      return titled;
-    }
-    const lone = text.trim().replace(/[.!?,]+$/g, "");
-    if (/^[A-Za-z][A-Za-z'-]{1,25}$/.test(lone)) {
-      return lone[0]!.toUpperCase() + lone.slice(1);
-    }
-    return null;
+    return extractSpokenCustomerName(text);
   }
 
   private async handleNameCaptureTurn(
@@ -2156,9 +2246,22 @@ export class CallSessionCore {
         abortController
       );
     } finally {
+      if (this.pendingCallerTurnWrite) {
+        const pendingWrite = this.pendingCallerTurnWrite;
+        this.pendingCallerTurnWrite = null;
+        await pendingWrite;
+      }
       if (this.currentTurnAbort === abortController) {
         this.currentTurnAbort = null;
       }
+    }
+  }
+
+  private async flushPendingCallerTurnWrite(): Promise<void> {
+    if (this.pendingCallerTurnWrite) {
+      const pendingWrite = this.pendingCallerTurnWrite;
+      this.pendingCallerTurnWrite = null;
+      await pendingWrite;
     }
   }
 
@@ -2230,6 +2333,7 @@ export class CallSessionCore {
     if (
       rawNorm.length >= 4 &&
       !GENERIC_CATEGORY_ONLY_WORDS.has(rawNorm) &&
+      !isNonDistinctiveItemWord(rawNorm) &&
       combinedCallerText.includes(rawNorm)
     ) {
       return true;
@@ -2239,7 +2343,9 @@ export class CallSessionCore {
         const nNorm = normalizeMenuQuerySynonyms(nick);
         if (nNorm.length < 3) return false;
         const nTokens = nNorm.split(" ").filter(Boolean);
-        if (nTokens.every((t) => GENERIC_CATEGORY_ONLY_WORDS.has(t))) return false;
+        if (nTokens.every((t) => GENERIC_CATEGORY_ONLY_WORDS.has(t) || isNonDistinctiveItemWord(t))) {
+          return false;
+        }
         return combinedCallerText.includes(nNorm);
       })
     ) {
@@ -2256,7 +2362,7 @@ export class CallSessionCore {
     const distinctiveTokens = itemNameNorm
       .replace(/[^a-z0-9\s]/g, " ")
       .split(/\s+/)
-      .filter((w) => w.length >= 3 && !GENERIC_CATEGORY_ONLY_WORDS.has(w))
+      .filter((w) => w.length >= 3 && !GENERIC_CATEGORY_ONLY_WORDS.has(w) && !isNonDistinctiveItemWord(w))
       .map((w) => (w.endsWith("s") && w.length > 3 ? w.slice(0, -1) : w));
     if (distinctiveTokens.some((tok) => callerWords.has(tok))) {
       return true;
@@ -2388,12 +2494,15 @@ export class CallSessionCore {
     const turnStartedMs = Math.max(0, callerEotMs - this.startedAtMs);
     const turnEndedMs = Math.max(turnStartedMs, now - this.startedAtMs);
 
-    await this.deps.store.recordCallTurn({
+    // Issue 6 (latency): start persisting the caller turn in D1 concurrently instead of blocking
+    // fast-paths and LLM startup on a D1 write RTT; flushed before agent turn persistence.
+    const priorWrite = this.pendingCallerTurnWrite;
+    const callerTurnRecord = {
       id: crypto.randomUUID(),
       callId: this.ctx.callId,
       restaurantId: this.ctx.restaurant.id,
       seq: callerSeq,
-      speaker: "caller",
+      speaker: "caller" as const,
       textRedacted: redactedText,
       startedMs: turnStartedMs,
       endedMs: turnEndedMs,
@@ -2404,7 +2513,20 @@ export class CallSessionCore {
       responseLatencyMs: null,
       toolCalls: null,
       createdAt: new Date(now).toISOString(),
-    });
+    };
+    this.pendingCallerTurnWrite = (async () => {
+      if (priorWrite) await priorWrite;
+      try {
+        await this.deps.store.recordCallTurn(callerTurnRecord);
+      } catch (err) {
+        logStructured("warn", "store.caller_turn_write_failed", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          seq: callerSeq,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
 
     const recordAndSpeakSimpleReply = async (
       line: string,
@@ -2647,6 +2769,17 @@ export class CallSessionCore {
 
     // Any non-small-talk turn resets the consecutive small-talk counter.
     this.smallTalkTurns = 0;
+
+    // Issue 2 & Issue 6 (0-LLM fast-path): "What's my order?" always gets a read-back of the
+    // current cart (including any pending or queued item), with any open required choice question
+    // following AFTER the read-back.
+    if (this.orderTools && ORDER_SUMMARY_QUESTION_REGEX.test(redactedText)) {
+      const summary = this.orderTools.buildCurrentOrderSummary();
+      await recordAndSpeakSimpleReply(summary, [
+        { name: "get_cart", arguments: {}, ok: true, data: { spokenSummary: summary } },
+      ]);
+      return;
+    }
 
     // Follow-up 5: If we previously offered "want to hear the rest?" for a category and the caller
     // says yes / "hear the rest", list the remaining available items in that category.
@@ -3017,6 +3150,100 @@ export class CallSessionCore {
         }
 
         if (effectiveToolCalls.length === 0 || !this.orderTools) {
+          // Issues 1, 3 & 4: On Round 0, if the model answered in plain text without calling a tool,
+          // deterministically rescue (a) an answered pending required choice (e.g. "Bowl" / "Sea salt fries"),
+          // (b) a cart modifier or dressing update (e.g. "creamy dressing" / "grilled chicken"), or
+          // (c) an explicitly requested beverage (e.g. "Diet Coke") so it is never silently dropped.
+          if (
+            round === 0 &&
+            this.orderTools &&
+            this.activeMenu &&
+            !this.orderTools.getConfirmedOrder() &&
+            !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
+            !isInformationalMenuQuestion(redactedText) &&
+            !/\b(remove|cancel|take\s+off|drop|forget|never\s*mind|don'?t\s+want|no\s+thanks|no\s+thank\s+you)\b/i.test(
+              redactedText
+            )
+          ) {
+            const rescuedResults: Array<Awaited<ReturnType<OrderToolExecutor["execute"]>>> = [];
+            const pendingNow = !pendingClearedByRejectionOrSwap
+              ? this.orderTools.getPendingItemSelection()
+              : null;
+            if (pendingNow && this.orderTools.matchPendingMissingChoices(redactedText)) {
+              const rescuedPending = await this.tryRescuePendingAnswer(redactedText, callerSeq);
+              if (rescuedPending) {
+                rescuedResults.push(rescuedPending);
+              }
+            }
+            if (rescuedResults.length === 0 && this.orderTools.getCart().items.length > 0) {
+              const rescuedMod = await this.tryRescueCartItemModifierOrNote(redactedText, callerSeq);
+              if (rescuedMod) {
+                rescuedResults.push(rescuedMod);
+              }
+            }
+            if (rescuedResults.length === 0) {
+              const { dishes } = extractExplicitDishes(redactedText, this.activeMenu.menu);
+              const drinkDishes = dishes.filter((d) => {
+                const catName =
+                  this.activeMenu!.menu.categories
+                    .find((c) => c.id === d.item.categoryId)
+                    ?.name.toLowerCase() ?? "";
+                const isBeverage =
+                  d.item.categoryId.toLowerCase().includes("drink") ||
+                  d.item.categoryId.toLowerCase().includes("beverage") ||
+                  catName.includes("drink") ||
+                  catName.includes("beverage");
+                return (
+                  isBeverage &&
+                  !/brownie|cheesecake|tiramisu|pie|cake/i.test(d.item.name) &&
+                  !this.orderTools!.getCart().items.some((l) => l.itemRef === d.item.id) &&
+                  this.orderTools!.getPendingItemSelection()?.itemId !== d.item.id &&
+                  !this.orderTools!.isItemQueued(d.item.id)
+                );
+              });
+              for (const drink of drinkDishes) {
+                const addedDrink = await this.orderTools.execute(
+                  {
+                    id: `rescue-drink-${callerSeq}-${drink.item.id}`,
+                    name: "add_item",
+                    arguments: { item: drink.item.id, size: drink.sizeQuery },
+                  },
+                  {
+                    turnId: callerSeq,
+                    callerText: drink.clauseText,
+                    recentCallerText: this.recentCallerUtterances.join(" "),
+                  }
+                );
+                rescuedResults.push(addedDrink);
+              }
+            }
+
+            if (rescuedResults.length > 0) {
+              for (const r of rescuedResults) {
+                this.rememberDiscussedItemsFromToolResult(r.data);
+                executedToolLog.push({
+                  id: r.toolCallId,
+                  name: r.name,
+                  arguments: {},
+                  ok: r.ok,
+                  data: r.data,
+                });
+              }
+              const rescuedReply = await this.tryBuildDirectToolReply(
+                rescuedResults,
+                redactedText,
+                callerSeq,
+                executedToolLog,
+                this.nowMs(),
+                recordedPendingNoteText
+              );
+              if (rescuedReply) {
+                finalReplyText = rescuedReply;
+                break;
+              }
+            }
+          }
+
           if (recordedPendingNoteText && this.orderTools) {
             const stillPending = this.orderTools.getPendingItemSelection();
             if (stillPending && stillPending.missingReason && !effectiveText.includes("?")) {
@@ -3110,7 +3337,9 @@ export class CallSessionCore {
             tc.name === "add_item" &&
             !this.isAddItemMentionedOrInContext(tc.arguments ?? {}, redactedText)
           ) {
-            const rescued = await this.tryRescuePendingAnswer(redactedText, callerSeq);
+            const rescued =
+              (await this.tryRescuePendingAnswer(redactedText, callerSeq)) ??
+              (await this.tryRescueCartItemModifierOrNote(redactedText, callerSeq));
             if (rescued) {
               result = rescued;
             } else {
@@ -3315,16 +3544,21 @@ export class CallSessionCore {
           }
         }
 
-        // A sentence that names two dishes ("a large pizza and twelve wings") must not stop
-        // after the first one the model added.
+        // A sentence that names two dishes ("a large pizza and twelve wings", "a cheeseburger and
+        // a Diet Coke?") must not stop after the first one the model added — while a single-clause
+        // phrase ("Caesar's classic cheeseburger") must NEVER be split into two different items.
+        const spokenClauses = redactedText
+          .split(/(?:[.;!?]+|,\s*(?:and|plus|also)\b|,|\band\b|\bplus\b)/i)
+          .map((c) => c.trim())
+          .filter(Boolean);
         if (
           round === 0 &&
           this.activeMenu &&
           !mandatorySpeech &&
           !controlAction &&
           !CALLER_MENU_QUESTION_REGEX.test(redactedText) &&
-          !(/\?/.test(redactedText) ||
-            /\b(does|do you|is there|are there|how much|what|which|can you tell|tell me)\b/i.test(redactedText))
+          !isInformationalMenuQuestion(redactedText) &&
+          !(spokenClauses.length <= 1 && handledItemIdsInRound.size >= 1)
         ) {
           const { dishes } = extractExplicitDishes(redactedText, this.activeMenu.menu);
           for (const dish of dishes) {
@@ -3783,12 +4017,13 @@ export class CallSessionCore {
     if (!this.orderTools || roundResults.length === 0) return null;
     if (CALLER_MENU_QUESTION_REGEX.test(callerText)) return null;
 
-    // Only direct-speak when every tool in this batch is self-contained (keep LLM for search_menu,
-    // get_cart, and accepted end_call goodbyes).
+    // Only direct-speak when every tool in this batch is self-contained (keep LLM for search_menu
+    // and accepted end_call goodbyes).
     const allSelfContained = roundResults.every(
       (r) =>
         DIRECT_SPEAK_TOOLS.has(r.name) ||
-        (r.name === "end_call" && !r.ok && r.data["code"] === "ORDER_NOT_CONFIRMED")
+        (r.name === "end_call" && !r.ok && r.data["code"] === "ORDER_NOT_CONFIRMED") ||
+        (r.name === "transfer" && !r.ok && r.data["code"] === "FIX_ORDER_FIRST")
     );
     if (!allSelfContained) return null;
 
@@ -4289,11 +4524,13 @@ export class CallSessionCore {
 
     for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
       const model = modelsToTry[attempt]!;
-      const isRetry = attempt > 0;
-      const attemptTimeoutMs = isRetry
-        ? Math.min(this.deps.config.llmTimeoutMs, LLM_RETRY_TIMEOUT_CAP_MS)
-        : this.deps.config.llmTimeoutMs;
-      const attemptMaxTokens = isRetry ? 100 : 140;
+      const retryCap =
+        attempt === 1 ? LLM_RETRY_TIMEOUT_CAP_MS : LLM_SECOND_RETRY_TIMEOUT_CAP_MS;
+      const attemptTimeoutMs =
+        attempt > 0
+          ? Math.min(this.deps.config.llmTimeoutMs, retryCap)
+          : this.deps.config.llmTimeoutMs;
+      const attemptMaxTokens = attempt === 0 ? 140 : attempt === 1 ? 100 : 90;
 
       breakdown.llmAttempts++;
       try {
@@ -4820,6 +5057,7 @@ export class CallSessionCore {
       });
     }
 
+    await this.flushPendingCallerTurnWrite();
     await this.deps.store.recordCallTurn({
       id: agentTurnId,
       callId: this.ctx.callId,

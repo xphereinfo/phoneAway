@@ -28,9 +28,11 @@ const SPOKEN_NUMBERS: Record<string, string> = {
 const FOOD_HEAD_HINTS = new Set([
   "pizza",
   "burger",
+  "cheeseburger",
   "wing",
   "salad",
   "sandwich",
+  "melt",
   "wrap",
   "pasta",
   "taco",
@@ -38,7 +40,15 @@ const FOOD_HEAD_HINTS = new Set([
   "fries",
   "dessert",
   "drink",
+  "beverage",
   "soda",
+  "coke",
+  "cola",
+  "lemonade",
+  "tea",
+  "water",
+  "seltzer",
+  "beer",
   "cake",
   "pie",
 ]);
@@ -46,15 +56,24 @@ const FOOD_HEAD_HINTS = new Set([
 const MODIFICATION_CLAUSE =
   /\b(?:no|not|without|hold|skip|extra|light|easy|heavy|don'?t|do not|instead of|adjustment|adjust)\b/i;
 
-function clauseSizeQuery(clause: string): string | undefined {
-  const digit = clause.match(/\b(\d{1,2})\b/);
-  if (digit) return digit[1];
-  for (const token of speechTokens(clause)) {
-    const mapped = SPOKEN_NUMBERS[token];
-    if (mapped) return mapped;
+function clauseSizeQuery(clause: string, item?: MenuItem): string | undefined {
+  if (item && (!item.sizes || item.sizes.length === 0)) {
+    return undefined;
   }
-  const sizeWord = clause.match(/\b(small|medium|large|regular|half|full)\b/i);
-  return sizeWord?.[1];
+  const sizeWord = clause.match(/\b(cup|bowl|small|medium|large|regular|half|full)\b/i);
+  if (sizeWord) return sizeWord[1];
+
+  const itemHasNumericSize =
+    !item || item.sizes?.some((s) => /\d/.test(s.name)) === true;
+  if (itemHasNumericSize) {
+    const digit = clause.match(/\b(\d{1,2})\b/);
+    if (digit) return digit[1];
+    for (const token of speechTokens(clause)) {
+      const mapped = SPOKEN_NUMBERS[token];
+      if (mapped) return mapped;
+    }
+  }
+  return undefined;
 }
 
 function looksLikeFoodClause(clause: string): boolean {
@@ -92,10 +111,11 @@ export function extractExplicitDishes(
 
     const query = withoutNeg
       .replace(
-        /^(?:and|also|plus|oh|well|actually|instead|then|too|as\s+well|please|can\s+i\s+(?:get|have|order|add)|could\s+i\s+(?:get|have|order|add)|i'?ll\s+(?:have|take|get|do)|i\s+(?:want|would\s+like|'d\s+like)(?:\s+to\s+(?:order|get|have|add))?|give\s+me|let\s+me\s+(?:get|have)|let'?s\s+(?:do|get|add)|make\s+(?:it|that)|add|get\s+me|some|the|a|an)\s+/gi,
+        /^(?:and|also|plus|oh|well|actually|instead|then|too|as\s+well|please|can\s+i\s+(?:get|have|order|add)|could\s+i\s+(?:get|have|order|add)|may\s+i\s+(?:get|have|order|add)|i'?ll\s+(?:have|take|get|do)|i\s+(?:want|would\s+like|'d\s+like)(?:\s+to\s+(?:order|get|have|add))?|give\s+me|let\s+me\s+(?:get|have)|let'?s\s+(?:do|get|add)|make\s+(?:it|that)|add|get\s+me|some|the|a|an)\s+/gi,
         ""
       )
       .replace(/^(?:and|also|plus|add|some|the|a|an|one|two|three|four|\d+)\s+/gi, "")
+      .replace(/^(?:cup|bowl)\s+of\s+/gi, "")
       .replace(/\b(?:too|as\s+well|please|instead)\b[.!?\s]*$/gi, "")
       .replace(/\s+/g, " ")
       .trim();
@@ -129,7 +149,7 @@ export function extractExplicitDishes(
     dishes.push({
       item,
       clauseText: rawClause,
-      sizeQuery: clauseSizeQuery(rawClause),
+      sizeQuery: clauseSizeQuery(rawClause, item),
     });
   }
 
