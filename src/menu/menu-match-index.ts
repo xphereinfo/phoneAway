@@ -513,3 +513,214 @@ export function interpretMenuRank(
   }
   return { kind: "matched", item: top.item };
 }
+
+function contentTokensForStt(text: string): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  for (const token of speechTokens(normalizeMenuQuerySynonyms(text))) {
+    const stem = stemToken(token);
+    if (stem.length < 2 || FILLER_TOKENS.has(stem) || seen.has(stem)) continue;
+    seen.add(stem);
+    tokens.push(stem);
+  }
+  return tokens;
+}
+
+/**
+ * STT substitutions are looser than menu-search typos. "slice"/"smash" share an onset
+ * and length even when edit distance is high; smash/mash stays blocked.
+ */
+export function sttTokensAreClose(rawA: string, rawB: string): boolean {
+  const a = stemToken(rawA);
+  const b = stemToken(rawB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (isBlockedPhoneticPair(a, b)) return false;
+  const dist = editDistance(a, b);
+  const maxLen = Math.max(a.length, b.length);
+  const minLen = Math.min(a.length, b.length);
+  if (minLen <= 3) return dist <= 1 && minLen >= 3 && a[0] === b[0];
+  if (dist <= 1) return true;
+  if (dist <= 2 && maxLen >= 5) return true;
+  const codeA = metaphoneToken(a);
+  const codeB = metaphoneToken(b);
+  if (codeA && codeB && codeA[0] === codeB[0] && dist <= 3) {
+    if (codeA === codeB || editDistance(codeA, codeB) <= 1) return true;
+  }
+  return false;
+}
+
+/**
+ * Broader STT slip used only after the rest of the dish name already overlaps.
+ * "slice"/"smash" share onset and length; "still"/"smash" must not match alone.
+ */
+function sttTokensAreLooseSlip(rawA: string, rawB: string): boolean {
+  const a = stemToken(rawA);
+  const b = stemToken(rawB);
+  if (!a || !b || a === b) return a === b && Boolean(a);
+  if (isBlockedPhoneticPair(a, b)) return false;
+  if (sttTokensAreClose(a, b)) return true;
+  const dist = editDistance(a, b);
+  const maxLen = Math.max(a.length, b.length);
+  return a[0] === b[0] && Math.abs(a.length - b.length) <= 1 && maxLen >= 4 && dist <= Math.ceil(maxLen * 0.8);
+}
+
+export interface SttItemMatch {
+  item: MenuItem;
+  score: number;
+  exactMatches: number;
+  closeMatches: number;
+  itemTokenCount: number;
+  coverage: number;
+  highConfidence: boolean;
+}
+
+function alignItemTokens(
+  itemTokens: string[],
+  utterTokens: string[]
+): { exactMatches: number; closeMatches: number; unmatched: string[] } {
+  const used = new Set<number>();
+  let exactMatches = 0;
+  const pending: string[] = [];
+  for (const itemToken of itemTokens) {
+    const exactIdx = utterTokens.findIndex((utter, idx) => !used.has(idx) && utter === itemToken);
+    if (exactIdx >= 0) {
+      used.add(exactIdx);
+      exactMatches++;
+    } else {
+      pending.push(itemToken);
+    }
+  }
+  let closeMatches = 0;
+  const unmatched: string[] = [];
+  const allowLooseSlip = exactMatches >= 1;
+  for (const itemToken of pending) {
+    const closeIdx = utterTokens.findIndex(
+      (utter, idx) =>
+        !used.has(idx) &&
+        (sttTokensAreClose(itemToken, utter) || (allowLooseSlip && sttTokensAreLooseSlip(itemToken, utter)))
+    );
+    if (closeIdx >= 0) {
+      used.add(closeIdx);
+      closeMatches++;
+    } else {
+      unmatched.push(itemToken);
+    }
+  }
+  return { exactMatches, closeMatches, unmatched };
+}
+
+function scorePhraseAgainstUtterance(
+  phrase: string,
+  utterTokens: string[],
+  preferred: boolean
+): Omit<SttItemMatch, "item"> | null {
+  const itemTokens = contentTokensForStt(phrase);
+  if (itemTokens.length === 0) return null;
+  const aligned = alignItemTokens(itemTokens, utterTokens);
+  const accounted = aligned.exactMatches + aligned.closeMatches;
+  if (accounted === 0) return null;
+  const coverage = accounted / itemTokens.length;
+  const distinctiveMatched = itemTokens.some((token) => {
+    if (GENERIC_STEMS.has(token) || token.length < 4) return false;
+    return utterTokens.some(
+      (utter) => utter === token || sttTokensAreClose(token, utter) || sttTokensAreLooseSlip(token, utter)
+    );
+  });
+  const highConfidence =
+    itemTokens.length >= 2 &&
+    aligned.unmatched.length === 0 &&
+    aligned.exactMatches >= 1 &&
+    accounted >= 2 &&
+    distinctiveMatched;
+  const score =
+    aligned.exactMatches * 30 +
+    aligned.closeMatches * 18 +
+    Math.round(coverage * 20) +
+    (highConfidence ? 25 : 0) +
+    (preferred ? 6 : 0);
+  return {
+    score,
+    exactMatches: aligned.exactMatches,
+    closeMatches: aligned.closeMatches,
+    itemTokenCount: itemTokens.length,
+    coverage,
+    highConfidence,
+  };
+}
+
+function scoreItemAgainstUtterance(
+  item: MenuItem,
+  utterTokens: string[],
+  preferred: boolean
+): SttItemMatch | null {
+  // Auto-accept uses the full item name so a short nickname ("swiss burger") cannot
+  // impersonate a different dish after a loose STT token slip.
+  const nameScore = scorePhraseAgainstUtterance(item.name, utterTokens, preferred);
+  let best = nameScore;
+  for (const nick of item.spokenNicknames) {
+    const nickScore = scorePhraseAgainstUtterance(nick, utterTokens, preferred);
+    if (!nickScore) continue;
+    if (!best || nickScore.score > best.score) {
+      best = {
+        ...nickScore,
+        highConfidence: Boolean(nameScore?.highConfidence),
+      };
+    }
+  }
+  if (!best) return null;
+  return {
+    item,
+    ...best,
+    highConfidence: Boolean(nameScore?.highConfidence),
+  };
+}
+
+function isSuggestableSttMatch(match: SttItemMatch): boolean {
+  if (match.highConfidence) return true;
+  if (match.exactMatches + match.closeMatches < 2) return false;
+  if (match.coverage < 2 / 3) return false;
+  return match.closeMatches >= 1 || match.exactMatches >= 2;
+}
+
+/**
+ * Ranks menu items against a caller utterance using token overlap plus STT-tolerant
+ * token closeness. Used by the UNMENTIONED_ITEM guard; never keyed to a restaurant.
+ */
+export function findSttCloseMenuMatches(
+  menu: MenuSnapshotV1,
+  utterance: string,
+  preferredItemIds: readonly string[] = []
+): SttItemMatch[] {
+  const utterTokens = contentTokensForStt(utterance);
+  if (utterTokens.length === 0) return [];
+  const preferred = new Set(preferredItemIds);
+  const hits: SttItemMatch[] = [];
+  for (const item of menu.items) {
+    if (!item.available || item.is86) continue;
+    const scored = scoreItemAgainstUtterance(item, utterTokens, preferred.has(item.id));
+    if (scored) hits.push(scored);
+  }
+  hits.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
+  return hits;
+}
+
+export function classifyUnmentionedItemSttMatch(
+  menu: MenuSnapshotV1,
+  utterance: string,
+  requestedItem: MenuItem,
+  preferredItemIds: readonly string[] = []
+): { accept: boolean; suggestion: MenuItem | null } {
+  const hits = findSttCloseMenuMatches(menu, utterance, preferredItemIds);
+  const high = hits.filter((hit) => hit.highConfidence);
+  const requestedHigh = high.find((hit) => hit.item.id === requestedItem.id);
+  if (requestedHigh && high.length === 1) {
+    return { accept: true, suggestion: requestedItem };
+  }
+  const suggestable = hits.filter(isSuggestableSttMatch);
+  const suggestion =
+    suggestable.find((hit) => hit.item.id === requestedItem.id)?.item ??
+    suggestable[0]?.item ??
+    null;
+  return { accept: false, suggestion };
+}

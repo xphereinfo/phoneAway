@@ -273,6 +273,12 @@ export function stripNameIntroFillers(raw: string): string {
 export function extractSpokenCustomerName(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
+
+  // Spelled-letter answers ("So it's p a m n a", "P a n n a. That is pallor.") win over
+  // intro-phrase parsing so filler and trailing STT artifacts cannot swallow the name.
+  const spelledName = reconstructSpelledCustomerName(trimmed);
+  if (spelledName) return spelledName;
+
   const collapsed = collapseSpelledLetters(trimmed);
 
   // 1. Explicit intro phrase anywhere in the utterance ("Yeah, I'm Alex", "Put it under Alex Smith")
@@ -339,13 +345,73 @@ function nameEditDistance(a: string, b: string): number {
 }
 
 /**
+ * Isolated single-letter tokens used when a caller spells a name. Apostrophes stay
+ * inside contractions ("it's") so the trailing "s" is never treated as a spelled letter.
+ */
+function speechNameTokens(text: string): string[] {
+  const hyphenNormalized = text.replace(
+    /\b[A-Za-z](?:\s*[-.]\s*[A-Za-z]){1,}\b/g,
+    (match) => match.replace(/[-.\s]/g, " ").replace(/\s+/g, " ").trim()
+  );
+  return hyphenNormalized.match(/[A-Za-z]+(?:'[A-Za-z]+)*/g) ?? [];
+}
+
+/**
+ * Reconstructs runs of 3+ isolated letters ("p a m n a", "A-N-D-R-E-W", "n i l o y").
+ * Leading fillers ("So it's ...") and trailing STT junk (". That is pallor.") are ignored.
+ */
+export function extractSpelledLetterSequences(text: string): string[] {
+  const words = speechNameTokens(text);
+  const sequences: string[] = [];
+  let run: string[] = [];
+  const flush = () => {
+    if (run.length >= 3) sequences.push(run.join("").toLowerCase());
+    run = [];
+  };
+  for (const word of words) {
+    if (word.length === 1) run.push(word.toLowerCase());
+    else flush();
+  }
+  flush();
+  return sequences;
+}
+
+function reconstructSpelledCustomerName(text: string): string | null {
+  const sequences = extractSpelledLetterSequences(text);
+  if (sequences.length === 0) return null;
+  const longest = sequences.reduce((best, seq) => (seq.length > best.length ? seq : best), "");
+  if (!longest) return null;
+  const candidate = titleCaseName(longest);
+  return isValidCustomerFirstName(candidate) ? candidate : null;
+}
+
+function spelledNameMatches(targetFirstToken: string, spelled: string): boolean {
+  const a = targetFirstToken.toLowerCase().replace(/[^a-z]/g, "");
+  const b = spelled.toLowerCase().replace(/[^a-z]/g, "");
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a === "may" || b === "may") return false;
+  if (Math.min(a.length, b.length) < 3) return false;
+  // STT often swaps or drops one spelled letter (m/n, missing vowel).
+  return nameEditDistance(a, b) <= 1;
+}
+
+/**
  * Collapses spelled-out letter sequences ("A-N-D-R-E-W", "A N D R E W", "A.N.D.R.E.W.")
  * into single words so spelled names match normally.
  */
 function collapseSpelledLetters(text: string): string {
-  return text
-    .replace(/\b[a-z](?:\s*[-.,]\s*[a-z]){1,}\b/gi, (m) => m.replace(/[-.,\s]/g, ""))
-    .replace(/\b[a-z](?:\s+[a-z]){2,}\b/gi, (m) => m.replace(/\s+/g, ""));
+  const hyphenCollapsed = text.replace(
+    /\b[A-Za-z](?:\s*[-.]\s*[A-Za-z]){1,}\b/g,
+    (match) => match.replace(/[-.\s]/g, "")
+  );
+  return hyphenCollapsed.replace(
+    /(?:^|[^A-Za-z'])((?:[A-Za-z]\s+){2,}[A-Za-z])(?![A-Za-z])/g,
+    (full, seq: string) => {
+      const prefix = full.slice(0, full.length - seq.length);
+      return `${prefix}${seq.replace(/\s+/g, "")}`;
+    }
+  );
 }
 
 function firstNameTokenMatches(targetFirstToken: string, spokenToken: string): boolean {
@@ -387,6 +453,14 @@ export function isNameSupportedByCallerSpeech(
   const current = callerText.trim();
   const combined = [callerText, recentCallerText ?? ""].filter(Boolean).join(" ").trim();
   if (!combined) return false;
+
+  const spelledSequences = [
+    ...extractSpelledLetterSequences(current),
+    ...extractSpelledLetterSequences(combined),
+  ];
+  if (spelledSequences.some((seq) => spelledNameMatches(firstToken, seq))) {
+    return true;
+  }
 
   const collapsedCurrent = collapseSpelledLetters(current);
   const collapsedCombined = collapseSpelledLetters(combined);
@@ -464,6 +538,9 @@ function extractFallbackFirstWordFromSpeech(callerText: string): string | null {
   const trimmed = callerText.trim();
   if (!trimmed) return null;
   if (/^\s*may\s+(i|we|you)\b/i.test(trimmed)) return null;
+
+  const spelledName = reconstructSpelledCustomerName(trimmed);
+  if (spelledName) return spelledName;
 
   const collapsed = collapseSpelledLetters(trimmed);
   const introMatch = collapsed.match(
