@@ -266,7 +266,7 @@ describe("Phase 1 end-to-end simulated answered call", () => {
     expect(fluxSession.receivedPcmChunks[0]!.byteLength).toBe(320);
 
     // 3. Barge-in during greeting playback -> sends `clear` to Twilio
-    fluxSession.emit({ type: "turnStart", timestampMs: clockMs });
+    fluxSession.emit({ type: "turnStart", text: "Wait, I have a question", timestampMs: clockMs });
     expect(outboundFrames.some((f) => f["event"] === "clear")).toBe(true);
 
     // 4. Turn 1: "What do you have?" (Phase 1 exit check scenario!)

@@ -146,12 +146,24 @@ function createEvalStore(): CallStore {
       orders.set(order.id, order);
       return { order, created: true };
     },
+    async updateSubmittedOrder(order) {
+      orders.set(order.id, order);
+      return order;
+    },
     async markOrderSubmitted() {},
     async getOrderById(orderId) {
       return orders.get(orderId) ?? null;
     },
     async listOrders() {
       return [...orders.values()];
+    },
+    async findRecentSubmittedOrdersByCallerHash(_restaurantId, callerHash, sinceIso) {
+      return [...orders.values()].filter(
+        (order) =>
+          (order.status === "submitted" || order.status === "confirmed") &&
+          order.createdAt >= sinceIso &&
+          order.callbackHash === callerHash
+      );
     },
     async listCallsForTranscriptLog() {
       return { calls: [], total: 0, turnsByCallId: {}, reviewsByCallId: {} };

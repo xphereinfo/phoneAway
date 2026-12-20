@@ -288,8 +288,9 @@ describe("Latency reduction fixes (Fixes 1–4)", () => {
     expect(firstFrame.length).toBe(160);
     expect(firstFrame[0]).toBe(0x55);
 
-    // Trigger barge-in mid-stream -> MUST send Twilio clear and cancel the Aura-2 stream before chunk 2!
-    h.flux.emit({ type: "turnStart", timestampMs: Date.now() });
+    // Trigger barge-in mid-stream after the echo guard -> MUST send Twilio clear and cancel Aura-2.
+    await new Promise((r) => setTimeout(r, 320));
+    h.flux.emit({ type: "turnStart", text: "Wait, I have a question", timestampMs: Date.now() });
     releaseSecondChunk();
     await h.core.flushPendingTurns();
 

@@ -572,7 +572,7 @@ describe("December 15 follow-up fixes", () => {
       await core.flushPendingTurns();
     })();
     await nameSpeechStarted;
-    flux.emit({ type: "turnStart", timestampMs: clockMs + 10 });
+    flux.emit({ type: "turnStart", text: "Wait, the name is Alex", timestampMs: clockMs + 10 });
     await asking;
 
     const cutOff = store.db

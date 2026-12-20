@@ -10,6 +10,16 @@ export interface LlmToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  /**
+   * Gemini 3 thought signature that must be echoed with the original functionCall
+   * part on the next generateContent request. Other providers ignore this field.
+   */
+  thoughtSignature?: string;
+  /**
+   * Raw Gemini `functionCall` response part (including `thoughtSignature`) so the
+   * next request can replay it without stripping provider-only fields.
+   */
+  geminiFunctionCallPart?: Record<string, unknown>;
 }
 
 export interface LlmMessage {
