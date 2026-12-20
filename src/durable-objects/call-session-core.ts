@@ -18,6 +18,7 @@ import {
 } from "../audio/mulaw.js";
 import { AudioRingBuffer } from "../audio/ring-buffer.js";
 import { extractSpokenPickupTime } from "../menu/hours.js";
+import { classifyUnmentionedItemSttMatch } from "../menu/menu-match-index.js";
 import {
   buildMenuQaSystemPrompt,
   callerExplicitlyNamedItem,
@@ -2433,30 +2434,31 @@ export class CallSessionCore {
    * - the item is already in the cart or currently pending,
    * - the assistant offered ONLY this single item in its last reply and the caller affirmed it
    *   ("yes", "that one", "let's try that") (Fix 2f), OR
-   * - the caller named it or referenced a distinctive word of it (e.g. "the BBQ one").
+   * - the caller named it or referenced a distinctive word of it (e.g. "the BBQ one"), OR
+   * - the utterance is a unique high-confidence STT near-miss of the requested item.
    */
-  private isAddItemMentionedOrInContext(
+  private evaluateAddItemMention(
     args: Record<string, unknown>,
     currentCallerText: string
-  ): boolean {
-    if (!this.activeMenu) return true;
+  ): { allowed: boolean; suggestionName?: string; suggestionId?: string } {
+    if (!this.activeMenu) return { allowed: true };
     const rawItem = typeof args["item"] === "string" ? args["item"].trim() : "";
-    if (!rawItem) return true;
+    if (!rawItem) return { allowed: true };
 
     // Fix 2l: Allow a side/modifier choice (e.g. "Crispy Onion Rings") when a pending item is awaiting it
     if (this.orderTools?.matchPendingMissingOption(rawItem)) {
-      return true;
+      return { allowed: true };
     }
 
     const resolved = resolveMenuItem(this.activeMenu.menu, rawItem);
-    if (resolved.kind !== "matched") return true; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
+    if (resolved.kind !== "matched") return { allowed: true }; // let normal ITEM_NOT_FOUND / ITEM_AMBIGUOUS handle it
     const item = resolved.item;
 
     // 1. Already in cart, currently pending choice, or in the queued-items list
     const cart = this.orderTools?.getCart();
-    if (cart?.items.some((l) => l.itemRef === item.id)) return true;
-    if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return true;
-    if (this.orderTools?.isItemQueued(item.id)) return true;
+    if (cart?.items.some((l) => l.itemRef === item.id)) return { allowed: true };
+    if (this.orderTools?.getPendingItemSelection()?.itemId === item.id) return { allowed: true };
+    if (this.orderTools?.isItemQueued(item.id)) return { allowed: true };
 
     // 2. Fix 2f & Follow-up 3: If the assistant offered a SINGLE item in its last reply and the
     //    caller affirmed it ("yes", "sure", "that one"), allow it. Merely listing multiple items
@@ -2468,22 +2470,22 @@ export class CallSessionCore {
         return mName.length >= 4 && lastReplyNorm.includes(mName);
       });
       if (itemsInLastReply.length === 1 && itemsInLastReply[0]!.id === item.id) {
-        return true;
+        return { allowed: true };
       }
     }
 
     // 3. Check caller utterances for explicit item name, non-generic nickname, or distinctive token
     //    (e.g. "the BBQ one", "Double Smash", "margherita pizza", "wings")
     const combinedCallerText = normalizeMenuQuerySynonyms(this.recentCallerUtterances.join(" "));
-    if (!combinedCallerText.trim()) return false;
+    if (!combinedCallerText.trim()) return { allowed: false };
 
     const itemNameNorm = normalizeMenuQuerySynonyms(item.name);
     const rawNorm = normalizeMenuQuerySynonyms(rawItem);
     if (callerExplicitlyNamedItem(combinedCallerText, item) || callerExplicitlyNamedItem(currentCallerText, item)) {
-      return true;
+      return { allowed: true };
     }
     if (combinedCallerText.includes(itemNameNorm)) {
-      return true;
+      return { allowed: true };
     }
     if (
       rawNorm.length >= 4 &&
@@ -2491,7 +2493,7 @@ export class CallSessionCore {
       !isNonDistinctiveItemWord(rawNorm) &&
       combinedCallerText.includes(rawNorm)
     ) {
-      return true;
+      return { allowed: true };
     }
     if (
       item.spokenNicknames.some((nick) => {
@@ -2504,7 +2506,7 @@ export class CallSessionCore {
         return combinedCallerText.includes(nNorm);
       })
     ) {
-      return true;
+      return { allowed: true };
     }
 
     const callerWords = new Set(
@@ -2520,10 +2522,30 @@ export class CallSessionCore {
       .filter((w) => w.length >= 3 && !GENERIC_CATEGORY_ONLY_WORDS.has(w) && !isNonDistinctiveItemWord(w))
       .map((w) => (w.endsWith("s") && w.length > 3 ? w.slice(0, -1) : w));
     if (distinctiveTokens.some((tok) => callerWords.has(tok))) {
-      return true;
+      return { allowed: true };
     }
 
-    return false;
+    // 4. Close STT mishearing: strong token overlap plus a near-miss token
+    //    ("double slice burger" vs the requested item) can uniquely identify the dish.
+    const sttUtterance = [currentCallerText, combinedCallerText].filter(Boolean).join(" ");
+    const sttMatch = classifyUnmentionedItemSttMatch(
+      this.activeMenu.menu,
+      sttUtterance,
+      item,
+      this.discussedItemIds
+    );
+    if (sttMatch.accept) {
+      return { allowed: true };
+    }
+    if (sttMatch.suggestion) {
+      return {
+        allowed: false,
+        suggestionName: sttMatch.suggestion.name,
+        suggestionId: sttMatch.suggestion.id,
+      };
+    }
+
+    return { allowed: false };
   }
 
   private formatCategoryListReply(
@@ -3532,10 +3554,11 @@ export class CallSessionCore {
           }
 
           let result: Awaited<ReturnType<OrderToolExecutor["execute"]>>;
-          if (
-            tc.name === "add_item" &&
-            !this.isAddItemMentionedOrInContext(tc.arguments ?? {}, redactedText)
-          ) {
+          const mention =
+            tc.name === "add_item"
+              ? this.evaluateAddItemMention(tc.arguments ?? {}, redactedText)
+              : { allowed: true };
+          if (tc.name === "add_item" && !mention.allowed) {
             const rescued =
               (await this.tryRescuePendingAnswer(redactedText, callerSeq)) ??
               (await this.tryRescueCartItemModifierOrNote(redactedText, callerSeq));
@@ -3543,9 +3566,12 @@ export class CallSessionCore {
               result = rescued;
             } else {
               const pendingNow = this.orderTools.getPendingItemSelection();
-              const msg = pendingNow?.missingReason
-                ? pendingNow.missingReason
-                : "What would you like to order?";
+              const suggestion = mention.suggestionName?.trim();
+              const msg = suggestion
+                ? `Did you mean the ${suggestion}?`
+                : pendingNow?.missingReason
+                  ? pendingNow.missingReason
+                  : "What would you like to order?";
               result = {
                 toolCallId: tc.id,
                 name: tc.name,
@@ -3554,6 +3580,12 @@ export class CallSessionCore {
                   code: "UNMENTIONED_ITEM",
                   message: msg,
                   error: msg,
+                  ...(suggestion
+                    ? {
+                        suggestedItem: suggestion,
+                        suggestedItemId: mention.suggestionId,
+                      }
+                    : {}),
                 },
               };
             }
