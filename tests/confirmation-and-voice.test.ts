@@ -378,7 +378,7 @@ describe("Order confirmation, hang-up at confirmation, and synthetic voice fixes
     expect(h.getClosedReason()).toBeNull();
 
     // 2. Caller barges in during goodbye ("Wait!") -> pending hang-up is CANCELLED!
-    h.flux.emit({ type: "turnStart", timestampMs: Date.now() });
+    h.flux.emit({ type: "turnStart", text: "Wait!", timestampMs: Date.now() });
     await h.core.flushPendingTurns();
     expect(h.getClosedReason()).toBeNull();
 

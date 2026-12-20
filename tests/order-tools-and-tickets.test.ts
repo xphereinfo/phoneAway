@@ -37,7 +37,7 @@ const TEST_RESTAURANT: Restaurant = {
 };
 
 describe("OrderToolExecutor, idempotent confirm, and reviewer ticket view (Phase 2)", () => {
-  it("exposes all 11 Section 7 Step 7 tools", () => {
+  it("exposes all 11 Section 7 Step 7 tools plus recent-order lookup", () => {
     const names = ORDER_TOOL_DEFINITIONS.map((t) => t.name);
     expect(names).toEqual([
       "search_menu",
@@ -51,6 +51,7 @@ describe("OrderToolExecutor, idempotent confirm, and reviewer ticket view (Phase
       "confirm_order",
       "transfer",
       "end_call",
+      "lookup_recent_orders",
     ]);
   });
 

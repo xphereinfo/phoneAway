@@ -1,4 +1,4 @@
-import type { LlmAdapter, LlmMessage, LlmResponse } from "../adapters/llm.js";
+import type { LlmAdapter, LlmMessage, LlmResponse, LlmToolCall } from "../adapters/llm.js";
 import type { ActiveMenuSnapshot, MenuSourceAdapter } from "../adapters/menu-source.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import type { SttAdapter, SttEvent, SttSession } from "../adapters/stt.js";
@@ -167,7 +167,7 @@ const ORDER_NUMBER_QUESTION_REGEX =
   /\b(order\s*number|confirmation\s*number|what\s+(is|was)\s+(my|the)\s+number|number\s+again)\b/i;
 
 const POST_CONFIRM_CLOSING_GOODBYE_REGEX =
-  /\b(goodbye|bye(\s+now)?|have\s+a\s+(good|great|nice)\s+(day|one|evening|night)|that'?s\s+(all|it|everything)|nothing\s+else|no[\s.,!]+(thanks|thank\s+you|i'?m\s+(good|all\s+set)|that'?s\s+(all|it|everything)|nothing)|nope[\s.,!]+(thanks|thank\s+you|i'?m\s+good)|all\s+set|take\s+care)\b|^\s*(no|nope|nah|nothing)[.!?\s]*$/i;
+  /\b(goodbye|bye(\s+now)?|have\s+a\s+(good|great|nice)\s+(day|one|evening|night)|that'?s\s+(all|it|everything)|nothing\s+else|no[\s.,!]+(thanks|thank\s+you|i'?m\s+(good|all\s+set)|that'?s\s+(all|it|everything)|nothing)|nope[\s.,!]+(thanks|thank\s+you|i'?m\s+good)|take\s+care)\b|^\s*(no|nope|nah|nothing)[.!?\s]*$/i;
 
 const POST_CONFIRM_CLOSING_ACK_REGEX =
   /\b(that\s+sounds\s+(good|great|perfect)|sounds\s+(good|great|perfect)|thank\s+you|thanks|awesome|perfect|great|appreciate\s+it|wonderful|all\s+good|cool|okay|ok)\b/i;
@@ -912,14 +912,73 @@ export function isNameIntroFragment(text: string): boolean {
 }
 
 const POST_CONFIRM_DONE_REGEX =
-  /\b(that'?ll\s+be\s+all|that\s+will\s+be\s+all|that\s+was\s+(?:it|all)|that\s+is\s+all|that'?s\s+(?:all|it|everything)|nothing\s+else|no\s+more|i'?m\s+(?:good|done|all\s+set)|we'?re\s+(?:good|done|all\s+set)|all\s+set)\b|^\s*(no|nope|nah|nothing)[.!?\s]*(?:thanks|thank\s+you)?[.!?\s]*$/i;
+  /\b(that'?ll\s+be\s+all|that\s+will\s+be\s+all|that\s+was\s+(?:it|all)|that\s+is\s+all|that'?s\s+(?:all|it|everything)|nothing\s+else|no\s+more|i'?m\s+(?:good|done|all\s+set)|we'?re\s+(?:good|done|all\s+set))\b|^\s*(no|nope|nah|nothing)[.!?\s]*(?:thanks|thank\s+you)?[.!?\s]*$/i;
+
+const POST_CONFIRM_FOLLOW_UP_REGEX =
+  /\b(what|which|order\s*number|change|add|actually|can\s+you|could\s+you|wait|name|also)\b/i;
 
 export function isPostConfirmDone(text: string): boolean {
   const cleaned = text.trim();
   if (!cleaned) return false;
+  if (/\?/.test(cleaned)) return false;
+  if (POST_CONFIRM_FOLLOW_UP_REGEX.test(cleaned) && !POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(cleaned)) {
+    return false;
+  }
   if (POST_CONFIRM_CLOSING_GOODBYE_REGEX.test(cleaned)) return true;
   return POST_CONFIRM_DONE_REGEX.test(cleaned);
 }
+
+const GREETING_ECHO_REGEX =
+  /\b(thanks\s+for\s+calling|this\s+call\s+may\s+be\s+recorded|automated\s+assistant|how\s+can\s+i\s+help\s+you(\s+today)?)\b/i;
+
+export function isLikelyGreetingEcho(text: string): boolean {
+  return GREETING_ECHO_REGEX.test(text.trim());
+}
+
+export function isLikelyAgentEcho(callerText: string, agentText: string): boolean {
+  const normalize = (value: string) =>
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const caller = normalize(callerText);
+  const agent = normalize(agentText);
+  const words = caller.split(" ").filter(Boolean);
+  // Short answers like "Sea salt fries" often appear in the agent's own prompt and must not be dropped.
+  if (!caller || !agent || words.length < 5 || caller.length < 24) return false;
+  return agent.includes(caller);
+}
+
+/**
+ * Barge-in gating tuned after Dec 19, 2026 staging calls:
+ * - echoGuardMs: ignore empty/short StartOfTurn events in the first 300 ms of TTS
+ * - minWordsDuringEchoGuard: require 2+ words (or a clear interrupt word) during the guard
+ * - interrupt words: wait/stop/hold/no/actually/sorry still cut in immediately
+ */
+export const BARGE_IN_ECHO_GUARD_MS = 300;
+export const BARGE_IN_MIN_WORDS_DURING_ECHO_GUARD = 2;
+const BARGE_IN_INTERRUPT_WORD_REGEX = /^(wait|stop|hold(?:\s+on)?|no|nope|actually|sorry|excuse\s+me)$/i;
+
+export function shouldAcceptBargeIn(options: {
+  playbackElapsedMs: number;
+  text?: string;
+}): boolean {
+  const text = (options.text ?? "").trim();
+  const words = text ? text.split(/\s+/).filter(Boolean) : [];
+  if (options.playbackElapsedMs >= BARGE_IN_ECHO_GUARD_MS) {
+    if (!text) return true;
+    if (isBackchannelUtterance(text)) return false;
+    return true;
+  }
+  if (!text) return false;
+  if (isBackchannelUtterance(text)) return false;
+  if (BARGE_IN_INTERRUPT_WORD_REGEX.test(text.replace(/[.!?,]+$/g, ""))) return true;
+  return words.length >= BARGE_IN_MIN_WORDS_DURING_ECHO_GUARD;
+}
+
+const RECENT_ORDER_REFERENCE_REGEX =
+  /\b(i\s+(just\s+)?ordered|a\s+few\s+moments?\s+ago|calling\s+(back|again)|my\s+(previous|last|recent)\s+order|already\s+(ordered|placed)|i\s+called\s+(earlier|before)|from\s+(a\s+)?(few\s+)?(minutes?|moments?)\s+ago)\b/i;
 
 export function isShortCutoffFragment(text: string): boolean {
   const cleaned = text
@@ -1008,6 +1067,7 @@ const DIRECT_SPEAK_TOOLS = new Set([
   "set_pickup_time",
   "read_back",
   "confirm_order",
+  "lookup_recent_orders",
 ]);
 
 const MAX_TOOL_ROUNDS_PER_TURN = 3;
@@ -1084,6 +1144,8 @@ export class CallSessionCore {
   private readonly recentCallerUtterances: string[] = [];
   private greetingAudioSent = false;
   private greetingPlaybackActive = false;
+  private greetingEndedAtMs = 0;
+  private pendingBargeInStartedAtMs: number | null = null;
   private readonly earlyCallerTurns: Array<{
     text: string;
     confidence: number;
@@ -1291,6 +1353,7 @@ export class CallSessionCore {
         }
         if (evt.name.startsWith("greeting:")) {
           this.greetingPlaybackActive = false;
+          this.greetingEndedAtMs = this.nowMs();
         }
         if (this.pendingCloseDrain && this.pendingCloseDrain.markName === evt.name) {
           this.resolvePendingCloseDrain(true);
@@ -1399,6 +1462,7 @@ export class CallSessionCore {
             callbackHash: this.ctx.callbackHash ?? null,
             nowMs: this.nowMs,
           });
+          await this.orderTools.loadRecentCallerOrders();
         }
 
         await this.openFluxSession();
@@ -1601,9 +1665,9 @@ export class CallSessionCore {
     if (!this.orderTools) {
       return { line: "What name should I put the order under?" };
     }
-    const candidate = this.extractNameCandidate(text) ?? "unknown";
+    const candidate = this.extractNameCandidate(text);
     const res = await this.orderTools.execute(
-      { id: `name-${callerSeq}`, name: "set_name", arguments: { first_name: candidate } },
+      { id: `name-${callerSeq}`, name: "set_name", arguments: { first_name: candidate ?? "" } },
       {
         turnId: callerSeq,
         callerText: text,
@@ -1895,6 +1959,38 @@ export class CallSessionCore {
     }
   }
 
+  private playbackElapsedMs(nowMs: number): number {
+    const started = this.activeAgentPlayback?.playbackStartMs;
+    if (!started) return this.isSpeaking ? BARGE_IN_ECHO_GUARD_MS : 0;
+    return Math.max(0, nowMs - started);
+  }
+
+  private commitBargeIn(nowMs: number): void {
+    this.pendingBargeInStartedAtMs = null;
+    const wasSpeaking = this.isSpeaking;
+    const wasGenerating = Boolean(this.currentTurnAbort && !this.currentTurnAbort.signal.aborted);
+    if (this.pendingCloseDrain?.cancelOnBargeIn) {
+      this.resolvePendingCloseDrain(false);
+    }
+    if (wasSpeaking && this.socket && this.streamSid) {
+      this.deps.telephony.clearAudio(this.socket, this.streamSid);
+      this.isSpeaking = false;
+      this.activePlaybackMarkName = null;
+      this.applyPlaybackBargeInTruncation(nowMs);
+    }
+    if (wasGenerating) {
+      this.currentTurnAbort?.abort();
+    }
+    if (wasSpeaking || wasGenerating) {
+      this.metrics.recordBargeIn(!wasSpeaking);
+      logStructured("info", "call.barge_in", {
+        restaurantId: this.ctx.restaurant.id,
+        callId: this.ctx.callId,
+        phase: wasSpeaking ? "speaking" : "generating",
+      });
+    }
+  }
+
   /**
    * Handles Flux STT events including barge-in (`turnStart`), live speech updates (`interim`,
    * `eagerEnd`, `turnResumed`), completed turns (`turnEnd`), and mid-call disconnects (`close`/`error`).
@@ -1906,6 +2002,18 @@ export class CallSessionCore {
       this.callerSpeechLastEventMs = now;
       this.lastActivityMs = now;
       this.silencePromptCount = 0;
+      if (
+        event.type === "interim" &&
+        this.isSpeaking &&
+        this.pendingBargeInStartedAtMs !== null &&
+        event.text &&
+        shouldAcceptBargeIn({
+          playbackElapsedMs: this.playbackElapsedMs(now),
+          text: event.text,
+        })
+      ) {
+        this.commitBargeIn(now);
+      }
       return;
     }
 
@@ -1931,6 +2039,24 @@ export class CallSessionCore {
 
       this.callerTurnStartedWhileAgentSpeaking = this.isSpeaking;
       this.bargeInSuppressedForBackchannel = false;
+
+      if (this.isSpeaking || Boolean(this.currentTurnAbort && !this.currentTurnAbort.signal.aborted)) {
+        const playbackElapsedMs = this.playbackElapsedMs(now);
+        if (
+          this.isSpeaking &&
+          !shouldAcceptBargeIn({ playbackElapsedMs, text: event.text })
+        ) {
+          this.pendingBargeInStartedAtMs = now;
+          logStructured("info", "call.barge_in_deferred", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            playback_elapsed_ms: playbackElapsedMs,
+            echo_guard_ms: BARGE_IN_ECHO_GUARD_MS,
+            text: event.text ?? "",
+          });
+          return;
+        }
+      }
 
       // A "Hello?" while the disclosure is still going out must not clear it or jump ahead of it.
       if (
@@ -1987,6 +2113,27 @@ export class CallSessionCore {
       const suppressedBackchannel = this.bargeInSuppressedForBackchannel;
       this.callerTurnStartedWhileAgentSpeaking = false;
       this.bargeInSuppressedForBackchannel = false;
+      if (this.pendingBargeInStartedAtMs !== null && this.isSpeaking) {
+        const elapsed = Math.max(0, now - this.pendingBargeInStartedAtMs);
+        if (
+          elapsed >= BARGE_IN_ECHO_GUARD_MS &&
+          shouldAcceptBargeIn({
+            playbackElapsedMs: this.playbackElapsedMs(now),
+            text: event.text,
+          })
+        ) {
+          this.commitBargeIn(now);
+        } else {
+          this.metrics.recordBargeIn(true);
+          logStructured("info", "call.false_barge_in", {
+            restaurantId: this.ctx.restaurant.id,
+            callId: this.ctx.callId,
+            reason: "echo_or_short_noise",
+            text: event.text,
+          });
+        }
+      }
+      this.pendingBargeInStartedAtMs = null;
 
       let text = event.text.trim();
       if (!text) return;
@@ -2005,6 +2152,14 @@ export class CallSessionCore {
         isLoneHello(text) &&
         this.recentCallerUtterances.length === 0
       ) {
+        return;
+      }
+      if (isLikelyGreetingEcho(text) || isLikelyAgentEcho(text, this.lastSpokenReply)) {
+        logStructured("info", "call.echo_ignored", {
+          restaurantId: this.ctx.restaurant.id,
+          callId: this.ctx.callId,
+          text,
+        });
         return;
       }
       this.queueCallerUtterance({
@@ -2697,6 +2852,12 @@ export class CallSessionCore {
     // Conversation fast-path B (Fix 5, 2i & Section 1 post-confirm small talk):
     // After an order is confirmed, answer small talk warmly, treat "No. Thank you." as a goodbye
     // and end the call, and handle "That sounds good" / "Thanks" without repeating the order number.
+    if (this.orderTools?.getConfirmedOrder() && ORDER_NUMBER_QUESTION_REGEX.test(redactedText)) {
+      const orderNumber = this.orderTools.getConfirmedOrder()!.orderNumber;
+      await recordAndSpeakSimpleReply(`Your order number is ${orderNumber}.`);
+      return;
+    }
+
     if (
       this.orderTools?.getConfirmedOrder() &&
       !ORDER_NUMBER_QUESTION_REGEX.test(redactedText) &&
@@ -2711,7 +2872,12 @@ export class CallSessionCore {
         return;
       }
       const words = redactedText.split(/\s+/).filter(Boolean);
-      if (isPostConfirmDone(redactedText) && words.length <= 14) {
+      if (
+        isPostConfirmDone(redactedText) &&
+        words.length <= 14 &&
+        !this.isCallerSpeaking &&
+        !isLikelyAgentEcho(redactedText, this.lastSpokenReply)
+      ) {
         const goodbye = this.pickVariedLine([
           `Thanks so much for calling ${this.ctx.restaurant.name}! Have a great day.`,
           `You're all set — thanks for calling ${this.ctx.restaurant.name}, and have a great day!`,
@@ -2747,7 +2913,19 @@ export class CallSessionCore {
       const smallTalkKind = classifySmallTalk(redactedText, {
         allowReciprocation: askedHowAboutYou,
       });
-      if (smallTalkKind) {
+      const inGreetingWindow =
+        this.greetingPlaybackActive ||
+        (this.greetingEndedAtMs > 0 && this.nowMs() - this.greetingEndedAtMs < 2000);
+      if (
+        inGreetingWindow &&
+        (isLikelyGreetingEcho(redactedText) ||
+          (smallTalkKind === "how_are_you" && !SMALL_TALK_HOW_ARE_YOU_REGEX.test(redactedText)))
+      ) {
+        const reply = this.buildSmallTalkReply("greeting", false);
+        this.smallTalkTurns++;
+        await recordAndSpeakSimpleReply(reply);
+        return;
+      } else if (smallTalkKind) {
         const pendingNow = this.orderTools?.getPendingItemSelection();
         const midOrder =
           Boolean(pendingNow) ||
@@ -2773,7 +2951,28 @@ export class CallSessionCore {
     // Issue 2 & Issue 6 (0-LLM fast-path): "What's my order?" always gets a read-back of the
     // current cart (including any pending or queued item), with any open required choice question
     // following AFTER the read-back.
-    if (this.orderTools && ORDER_SUMMARY_QUESTION_REGEX.test(redactedText)) {
+    if (
+      this.orderTools &&
+      RECENT_ORDER_REFERENCE_REGEX.test(redactedText) &&
+      !this.orderTools.getConfirmedOrder()
+    ) {
+      await this.orderTools.loadRecentCallerOrders();
+      const lookup = await this.orderTools.execute(
+        { id: `recent-${callerSeq}`, name: "lookup_recent_orders", arguments: {} },
+        { turnId: callerSeq, callerText: redactedText }
+      );
+      await recordAndSpeakSimpleReply(
+        lookup.mandatorySpokenText ?? String(lookup.data["message"] ?? ""),
+        [{ name: "lookup_recent_orders", arguments: {}, ok: lookup.ok, data: lookup.data }]
+      );
+      return;
+    }
+
+    if (
+      this.orderTools &&
+      ORDER_SUMMARY_QUESTION_REGEX.test(redactedText) &&
+      !ORDER_NUMBER_QUESTION_REGEX.test(redactedText)
+    ) {
       const summary = this.orderTools.buildCurrentOrderSummary();
       await recordAndSpeakSimpleReply(summary, [
         { name: "get_cart", arguments: {}, ok: true, data: { spokenSummary: summary } },
@@ -3426,6 +3625,10 @@ export class CallSessionCore {
             arguments: tc.arguments,
             ok: result.ok,
             data: result.data,
+            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+            ...(tc.geminiFunctionCallPart
+              ? { geminiFunctionCallPart: tc.geminiFunctionCallPart }
+              : {}),
           });
 
           if (result.name === "confirm_order" && result.ok) {
@@ -3840,10 +4043,17 @@ export class CallSessionCore {
           ? (entry["arguments"] as Record<string, unknown>)
           : {};
       if (tcName) {
+        const toolCall: LlmToolCall = { id: tcId, name: tcName, arguments: tcArgs };
+        if (typeof entry["thoughtSignature"] === "string") {
+          toolCall.thoughtSignature = entry["thoughtSignature"];
+        }
+        if (entry["geminiFunctionCallPart"] && typeof entry["geminiFunctionCallPart"] === "object") {
+          toolCall.geminiFunctionCallPart = entry["geminiFunctionCallPart"] as Record<string, unknown>;
+        }
         this.history.push({
           role: "assistant",
           content: "",
-          toolCalls: [{ id: tcId, name: tcName, arguments: tcArgs }],
+          toolCalls: [toolCall],
         });
         this.history.push({
           role: "tool",
@@ -4688,7 +4898,7 @@ export class CallSessionCore {
     const confirmed = this.orderTools.getConfirmedOrder();
     switch (state) {
       case "confirmed":
-        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). Do NOT repeat the order number unless the caller asks for it. Do NOT call confirm_order again. On "no thanks", "that'll be all", or "that was it", say one goodbye and call end_call. Do not ask "anything else" again.`;
+        return `CHECKOUT STATE: confirmed (Order #${confirmed?.orderNumber ?? ""}). If the caller asks for the order number, say that number only. If they change the name or add/remove items, call set_name / add_item / change_item so the submitted order is updated; never claim an edit succeeded unless the tool returns ok. Do NOT call confirm_order again unless a tool just changed the submitted order. On "no thanks", "that'll be all", or "that was it", say one goodbye and call end_call. Do not goodbye while they are still asking a follow-up.`;
       case "awaiting_confirmation":
         return "CHECKOUT STATE: awaiting_confirmation (read_back already delivered). If the caller confirms, call confirm_order(caller_confirmed=true) right away and do NOT call end_call. If they want a change, update the cart first.";
       case "needs_readback":
@@ -4784,8 +4994,23 @@ export class CallSessionCore {
           } When the caller answers with a choice like "medium" or "onion rings", call add_item for "${pending.itemName}" with their chosen modifiers. If the caller names another dish (like "I'll have the wings"), call add_item for that dish so it is queued while keeping "${pending.itemName}" — NEVER drop "${pending.itemName}" unless the caller explicitly rejects or swaps it.`
         : "";
 
+      const recentOrders = this.orderTools?.getRecentCallerOrders() ?? [];
+      const recentOrderLine =
+        recentOrders.length > 0
+          ? `\nRECENT SUBMITTED ORDERS FROM THIS CALLER (last 60 min): ${recentOrders
+              .map(
+                (order) =>
+                  `#${order.orderNumber} status=${order.status} name=${order.customerFirstName} items=${order.items
+                    .map((item) => `${item.qty}x ${item.nameCopy}`)
+                    .join(", ")}`
+              )
+              .join(" | ")}. If the caller says they already ordered, call lookup_recent_orders and NEVER say the order is still sitting in the cart or silently add a duplicate.`
+          : this.ctx.callbackHash
+            ? `\nRECENT SUBMITTED ORDERS FROM THIS CALLER (last 60 min): none found. If they say they already ordered, call lookup_recent_orders and honestly say no recent order was found.`
+            : "";
+
       const cartSummary = this.orderTools
-        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}${pendingLine}\n${this.formatCheckoutGuidance(nowMs)}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, never claim an order is confirmed without confirm_order succeeding, and never output raw JSON as text.`
+        ? `\nCURRENT CART: ${this.formatCompactCartSummary(this.orderTools.getCart())}${pendingLine}${recentOrderLine}\n${this.formatCheckoutGuidance(nowMs)}\nUse the provided tools for cart changes, pickup times, read-backs, and confirmation. Never compute totals or tax yourself, never claim an order is confirmed without confirm_order succeeding, and never output raw JSON as text.`
         : "";
       messages.push({ role: "system", content: systemPrompt + cartSummary });
     } else {

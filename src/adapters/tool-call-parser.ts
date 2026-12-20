@@ -12,6 +12,7 @@ export const KNOWN_ORDER_TOOL_NAMES: ReadonlySet<string> = new Set([
   "confirm_order",
   "transfer",
   "end_call",
+  "lookup_recent_orders",
 ]);
 
 export const UNPARSEABLE_TOOL_FALLBACK_SPEECH =

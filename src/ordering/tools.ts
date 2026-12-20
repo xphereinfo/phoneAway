@@ -111,6 +111,8 @@ const COMMON_NON_NAME_WORDS = new Set([
   "getting",
   "trying",
   "calling",
+  "spelling",
+  "saying",
   "hungry",
   "i",
   "im",
@@ -194,6 +196,9 @@ const OBVIOUS_NON_NAMES = new Set([
   "names",
   "none",
   "unknown",
+  "spelling",
+  "saying",
+  "calling",
 ]);
 
 export function isValidCustomerFirstName(raw: string | null | undefined): boolean {
@@ -230,7 +235,7 @@ export function isValidCustomerFirstName(raw: string | null | undefined): boolea
 }
 
 const NAME_INTRO_STRIP_REGEX =
-  /^(?:(?:uh+|um+|er+|oh|well|yeah|yes|yep|sure|okay|ok|hi|hey|hello|actually|so)[,\s]+)*(?:(?:my\s+name\s+is|name(?:'s|\s+is)|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|for|it'?s|its|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?)+/i;
+  /^(?:(?:uh+|um+|er+|oh|well|yeah|yes|yep|sure|okay|ok|hi|hey|hello|actually|so)[,\s]+)*(?:(?:my\s+name\s+is|name(?:'s|\s+is)|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|that(?:'ll| will)\s+be|it'?s\s+for|this\s+is\s+for|for|it'?s|its|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?)+/i;
 
 const NAME_TRAILING_POLITE_REGEX =
   /(?:[,\s]+(?:please|thanks|thank\s+you|here|speaking|for\s+pickup|is\s+my\s+name))+[.!?\s]*$/i;
@@ -272,7 +277,7 @@ export function extractSpokenCustomerName(text: string): string | null {
 
   // 1. Explicit intro phrase anywhere in the utterance ("Yeah, I'm Alex", "Put it under Alex Smith")
   const introRegex =
-    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|it'?s|this\s+is|i'?m|i\s+am|call\s+me|for)\s+(?:just\s+)?([A-Za-z][A-Za-z'-]{1,25}(?:\s+[A-Za-z][A-Za-z'-]{1,25})?)\b/gi;
+    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|change\s+(?:the\s+)?name\s+to|put\s+(?:it|the\s+order)\s+under(?:\s+the\s+name)?|under(?:\s+the\s+name)?|that(?:'ll| will)\s+be|it'?s\s+for|this\s+is\s+for|it'?s|this\s+is|i'?m|i\s+am|call\s+me|for)\s+(?:just\s+)?([A-Za-z][A-Za-z'-]{1,25}(?:\s+[A-Za-z][A-Za-z'-]{1,25})?)\b/gi;
   for (const source of [collapsed, trimmed]) {
     introRegex.lastIndex = 0;
     let match: RegExpExecArray | null;
@@ -339,7 +344,7 @@ function nameEditDistance(a: string, b: string): number {
  */
 function collapseSpelledLetters(text: string): string {
   return text
-    .replace(/\b[a-z](?:[-.][a-z]){1,}\b/gi, (m) => m.replace(/[-.]/g, ""))
+    .replace(/\b[a-z](?:\s*[-.,]\s*[a-z]){1,}\b/gi, (m) => m.replace(/[-.,\s]/g, ""))
     .replace(/\b[a-z](?:\s+[a-z]){2,}\b/gi, (m) => m.replace(/\s+/g, ""));
 }
 
@@ -388,7 +393,7 @@ export function isNameSupportedByCallerSpeech(
 
   // 1. Explicit name introduction phrase ("It's Andrew Smith", "My name is Sara", "Under Jon", "For Sam")
   const explicitIntroRegex =
-    /\b(my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|put\s+(?:it|the\s+order)\s+under|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/gi;
+    /\b(my\s+name\s+is|name(?:'s|\s+is)|change\s+(?:the\s+)?name\s+to|under(?:\s+the\s+name)?|put\s+(?:it|the\s+order)\s+under|that(?:'ll| will)\s+be|it'?s\s+for|this\s+is\s+for|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/gi;
   for (const source of [combined, collapsedCombined]) {
     explicitIntroRegex.lastIndex = 0;
     let match: RegExpExecArray | null;
@@ -462,7 +467,7 @@ function extractFallbackFirstWordFromSpeech(callerText: string): string | null {
 
   const collapsed = collapseSpelledLetters(trimmed);
   const introMatch = collapsed.match(
-    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/i
+    /\b(?:my\s+name\s+is|name(?:'s|\s+is)|under(?:\s+the\s+name)?|that(?:'ll| will)\s+be|it'?s\s+for|this\s+is\s+for|for|it'?s|this\s+is|i'?m|i\s+am|call\s+me)\s+(?:just\s+)?([a-z][a-z'-]{1,25})\b/i
   );
   const rawCandidate =
     introMatch?.[1] ??
@@ -932,7 +937,15 @@ export const ORDER_TOOL_DEFINITIONS: LlmToolDefinition[] = [
       },
     },
   },
+  {
+    name: "lookup_recent_orders",
+    description:
+      "Look up submitted orders from this caller's phone number in the last 60 minutes. Use when the caller says they already ordered, are calling back, or asks about a recent order. Never invent cart status.",
+    parameters: { type: "object", properties: {} },
+  },
 ];
+
+export const RECENT_ORDER_LOOKBACK_MS = 60 * 60 * 1000;
 
 export interface ToolExecutionResult {
   toolCallId: string;
@@ -969,6 +982,7 @@ export class OrderToolExecutor {
   private lastReadbackFingerprint: string | null = null;
   private confirmedOrder: ConfirmedOrder | null = null;
   private confirmedOrderSequence = 1;
+  private recentCallerOrders: ConfirmedOrder[] = [];
   private pendingItemSelection: PendingItemSelection | null = null;
   private queuedItemRequests: QueuedItemRequest[] = [];
   private pendingChangeSpeechWindow: { lineId: string; utterances: string[] } | null = null;
@@ -1105,6 +1119,46 @@ export class OrderToolExecutor {
 
   getConfirmedOrder(): ConfirmedOrder | null {
     return this.confirmedOrder;
+  }
+
+  getRecentCallerOrders(): ConfirmedOrder[] {
+    return this.recentCallerOrders;
+  }
+
+  async loadRecentCallerOrders(): Promise<ConfirmedOrder[]> {
+    const hash = this.deps.callbackHash;
+    if (!hash) {
+      this.recentCallerOrders = [];
+      return [];
+    }
+    const sinceIso = new Date(this.nowMs() - RECENT_ORDER_LOOKBACK_MS).toISOString();
+    try {
+      this.recentCallerOrders = await this.deps.store.findRecentSubmittedOrdersByCallerHash(
+        this.deps.restaurant.id,
+        hash,
+        sinceIso,
+        5
+      );
+    } catch {
+      this.recentCallerOrders = [];
+    }
+    return this.recentCallerOrders;
+  }
+
+  formatRecentCallerOrdersSpeech(): string {
+    if (this.recentCallerOrders.length === 0) {
+      return "I don't see a recent order from this number in the last hour. Would you like to place a new order?";
+    }
+    const latest = this.recentCallerOrders[0]!;
+    const items = latest.items
+      .map((item) => {
+        const size = item.sizeCopy ? `${item.sizeCopy} ` : "";
+        const note = item.note ? ` with ${item.note}` : "";
+        return `${item.qty} ${size}${item.nameCopy}${note}`.replace(/\s+/g, " ").trim();
+      })
+      .join(", ");
+    const name = latest.customerFirstName ? ` under ${latest.customerFirstName}` : "";
+    return `I found order number ${latest.orderNumber}${name}: ${items || "no items listed"}. That order is already submitted. Did you want to change something, or place a new order?`;
   }
 
   getPendingItemSelection(): PendingItemSelection | null {
@@ -1666,6 +1720,9 @@ export class OrderToolExecutor {
       case "end_call":
         result = this.handleEndCall(call.id, args, context?.callerText);
         break;
+      case "lookup_recent_orders":
+        result = await this.handleLookupRecentOrders(call.id);
+        break;
       default:
         return {
           toolCallId: call.id,
@@ -1689,6 +1746,25 @@ export class OrderToolExecutor {
 
     if (mutatedCart) {
       this.invalidateCartReadCaches();
+      if (this.confirmedOrder) {
+        const persisted = await this.persistConfirmedOrderEdits(call.id, call.name);
+        if (!persisted.ok) {
+          result = persisted;
+        } else if (persisted.data["order"]) {
+          result = {
+            ...result,
+            data: {
+              ...result.data,
+              persistedToSubmittedOrder: true,
+              orderNumber: this.confirmedOrder.orderNumber,
+              message:
+                typeof result.data["message"] === "string"
+                  ? `${result.data["message"]} I updated order number ${this.confirmedOrder.orderNumber}.`
+                  : `I updated order number ${this.confirmedOrder.orderNumber}.`,
+            },
+          };
+        }
+      }
     }
 
     if (cacheKey) {
@@ -3202,6 +3278,22 @@ export class OrderToolExecutor {
   ): Promise<ToolExecutionResult> {
     // Idempotency: if already confirmed for this call, return existing order without duplicating (Section 10)
     if (this.confirmedOrder) {
+      if (this.confirmedOrderDiffersFromCart()) {
+        const persisted = await this.persistConfirmedOrderEdits(toolCallId, "confirm_order");
+        if (!persisted.ok) return persisted;
+        return {
+          toolCallId,
+          name: "confirm_order",
+          ok: true,
+          data: {
+            alreadyConfirmed: true,
+            updated: true,
+            order: this.confirmedOrder,
+            message: `I updated order number ${this.confirmedOrder.orderNumber}.`,
+            alreadyConfirmedNoReask: true,
+          },
+        };
+      }
       return {
         toolCallId,
         name: "confirm_order",
@@ -3460,5 +3552,134 @@ export class OrderToolExecutor {
 
     const { order } = await this.deps.store.saveOrderIdempotent(draft);
     return order;
+  }
+
+  private confirmedOrderDiffersFromCart(): boolean {
+    if (!this.confirmedOrder) return false;
+    if ((this.cart.customerFirstName ?? "") !== this.confirmedOrder.customerFirstName) return true;
+    if ((this.cart.pickupAt ?? "") !== this.confirmedOrder.pickupAt) return true;
+    if (this.cart.items.length !== this.confirmedOrder.items.length) return true;
+    const signature = (items: CartItem[]) =>
+      items
+        .map((item) =>
+          [
+            item.itemRef,
+            item.sizeCopy ?? "",
+            item.qty,
+            item.note ?? "",
+            item.modifiers.map((m) => m.modifierOptionId).sort().join(","),
+          ].join("|")
+        )
+        .sort()
+        .join(";");
+    return signature(this.cart.items) !== signature(this.confirmedOrder.items);
+  }
+
+  private restoreCartFromConfirmedOrder(): void {
+    if (!this.confirmedOrder) return;
+    this.cart.items = structuredClone(this.confirmedOrder.items);
+    this.cart.customerFirstName = this.confirmedOrder.customerFirstName || null;
+    this.cart.pickupAt = this.confirmedOrder.pickupAt || null;
+    this.cart.isScheduled = this.confirmedOrder.isScheduled;
+  }
+
+  private async persistConfirmedOrderEdits(
+    toolCallId: string,
+    toolName: string
+  ): Promise<ToolExecutionResult> {
+    if (!this.confirmedOrder) {
+      return {
+        toolCallId,
+        name: toolName,
+        ok: false,
+        data: {
+          code: "NO_CONFIRMED_ORDER",
+          message: "I couldn't find a submitted order to update.",
+          error: "I couldn't find a submitted order to update.",
+        },
+      };
+    }
+
+    if (this.confirmedOrder.status !== "submitted" && this.confirmedOrder.status !== "confirmed") {
+      const msg = `Order number ${this.confirmedOrder.orderNumber} is already sent to the kitchen and cannot be modified.`;
+      this.restoreCartFromConfirmedOrder();
+      return {
+        toolCallId,
+        name: toolName,
+        ok: false,
+        data: { code: "ORDER_LOCKED", message: msg, error: msg },
+      };
+    }
+
+    const quote = this.deps.engine.quote(
+      this.cart,
+      this.deps.menu,
+      this.deps.restaurant.taxRateBps
+    );
+    const candidate: ConfirmedOrder = {
+      ...this.confirmedOrder,
+      customerFirstName: this.cart.customerFirstName ?? this.confirmedOrder.customerFirstName,
+      pickupAt: this.cart.pickupAt ?? this.confirmedOrder.pickupAt,
+      isScheduled: this.cart.isScheduled,
+      subtotalCents: quote.subtotalCents,
+      taxCents: quote.taxCents,
+      totalCents: quote.totalCents,
+      items: structuredClone(this.cart.items),
+    };
+
+    try {
+      const saved = await this.deps.store.updateSubmittedOrder(candidate);
+      this.confirmedOrder = saved;
+      this.cart.items = structuredClone(saved.items);
+      this.cart.customerFirstName = saved.customerFirstName || null;
+      this.cart.pickupAt = saved.pickupAt || null;
+      this.cart.isScheduled = saved.isScheduled;
+      return {
+        toolCallId,
+        name: toolName,
+        ok: true,
+        data: {
+          order: saved,
+          orderNumber: saved.orderNumber,
+          persistedToSubmittedOrder: true,
+          message: `I updated order number ${saved.orderNumber}.`,
+        },
+      };
+    } catch {
+      this.restoreCartFromConfirmedOrder();
+      const msg = `I couldn't save that change to order number ${this.confirmedOrder.orderNumber}. The kitchen still has the previous version.`;
+      return {
+        toolCallId,
+        name: toolName,
+        ok: false,
+        data: { code: "ORDER_UPDATE_FAILED", message: msg, error: msg },
+      };
+    }
+  }
+
+  private async handleLookupRecentOrders(toolCallId: string): Promise<ToolExecutionResult> {
+    await this.loadRecentCallerOrders();
+    const speech = this.formatRecentCallerOrdersSpeech();
+    return {
+      toolCallId,
+      name: "lookup_recent_orders",
+      ok: true,
+      data: {
+        found: this.recentCallerOrders.length > 0,
+        orders: this.recentCallerOrders.map((order) => ({
+          orderNumber: order.orderNumber,
+          status: order.status,
+          customerFirstName: order.customerFirstName,
+          items: order.items.map((item) => ({
+            name: item.nameCopy,
+            size: item.sizeCopy,
+            qty: item.qty,
+            note: item.note,
+          })),
+        })),
+        message: speech,
+      },
+      mandatorySpokenText: speech,
+    };
   }
 }

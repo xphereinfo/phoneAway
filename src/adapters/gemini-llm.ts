@@ -61,7 +61,41 @@ function toolDeclarations(tools: LlmToolDefinition[]): Array<Record<string, unkn
   }));
 }
 
-function toGeminiContents(messages: LlmMessage[]): {
+function readThoughtSignature(
+  part: Record<string, unknown>,
+  call?: Record<string, unknown>
+): string | undefined {
+  const candidates = [
+    part["thoughtSignature"],
+    part["thought_signature"],
+    call?.["thoughtSignature"],
+    call?.["thought_signature"],
+  ];
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return undefined;
+}
+
+function cloneGeminiFunctionCallPart(part: Record<string, unknown>): Record<string, unknown> {
+  return structuredClone(part);
+}
+
+function geminiFunctionCallPartFromToolCall(call: LlmToolCall): Record<string, unknown> {
+  if (call.geminiFunctionCallPart && typeof call.geminiFunctionCallPart === "object") {
+    return cloneGeminiFunctionCallPart(call.geminiFunctionCallPart);
+  }
+  const functionCall: Record<string, unknown> = {
+    name: call.name,
+    args: call.arguments ?? {},
+  };
+  const part: Record<string, unknown> = { functionCall };
+  if (call.thoughtSignature) part["thoughtSignature"] = call.thoughtSignature;
+  return part;
+}
+
+/** Exported for unit tests covering Gemini 3 thoughtSignature pass-through. */
+export function toGeminiContents(messages: LlmMessage[]): {
   system: string;
   contents: Array<Record<string, unknown>>;
 } {
@@ -83,7 +117,7 @@ function toGeminiContents(messages: LlmMessage[]): {
       const parts: Array<Record<string, unknown>> = [];
       if (message.content) parts.push({ text: message.content });
       for (const call of message.toolCalls ?? []) {
-        parts.push({ functionCall: { name: call.name, args: call.arguments ?? {} } });
+        parts.push(geminiFunctionCallPartFromToolCall(call));
       }
       if (parts.length === 0) parts.push({ text: " " });
       contents.push({ role: "model", parts });
@@ -184,10 +218,13 @@ export class GeminiLlmAdapter implements LlmAdapter {
       if (typeof part["text"] === "string" && part["text"].trim()) textParts.push(part["text"].trim());
       const call = part["functionCall"] as Record<string, unknown> | undefined;
       if (call && typeof call["name"] === "string") {
+        const thoughtSignature = readThoughtSignature(part, call);
         toolCalls.push({
           id: crypto.randomUUID(),
           name: call["name"],
           arguments: normalizeToolArguments(call["args"] ?? {}),
+          ...(thoughtSignature ? { thoughtSignature } : {}),
+          geminiFunctionCallPart: cloneGeminiFunctionCallPart(part),
         });
       }
     }

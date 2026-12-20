@@ -531,10 +531,11 @@ describe("Natural conversation flow & turn-taking fixes (call 388375cb + review 
     expect(ackReply.toLowerCase()).not.toContain("order number");
     expect(ackReply.toLowerCase()).toContain("anything else");
 
-    // Explicit order-number question DOES still answer the order number!
+    // Explicit order-number question answers the submitted number directly, without an LLM round.
     h.say("Actually what was my order number?");
     await h.core.flushPendingTurns();
-    expect(llmCalls).toBe(llmCallsBeforeAck + 1);
+    expect(llmCalls).toBe(llmCallsBeforeAck);
+    expect(h.spokenCalls[h.spokenCalls.length - 1]!.text.toLowerCase()).toContain("order number");
     expect(h.spokenCalls[h.spokenCalls.length - 1]!.text).toContain("1");
 
     // Closing goodbye ("No, thanks, bye.") -> warm goodbye and clean close after mark!

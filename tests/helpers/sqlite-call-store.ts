@@ -579,6 +579,87 @@ export class SqliteCallStore implements CallStore {
     return { order, created: true };
   }
 
+  async updateSubmittedOrder(order: ConfirmedOrder): Promise<ConfirmedOrder> {
+    const existing = await this.getOrderById(order.id, order.restaurantId);
+    if (!existing) {
+      throw new Error(`Cannot update missing order ${order.id}`);
+    }
+    if (existing.status !== "submitted" && existing.status !== "confirmed") {
+      throw new Error(`Order ${order.id} is ${existing.status} and cannot be edited`);
+    }
+
+    this.db
+      .prepare(
+        `UPDATE "order"
+         SET customer_first_name = ?, pickup_at = ?, is_scheduled = ?,
+             subtotal_cents = ?, tax_cents = ?, total_cents = ?
+         WHERE id = ? AND restaurant_id = ?`
+      )
+      .run(
+        order.customerFirstName,
+        order.pickupAt,
+        order.isScheduled ? 1 : 0,
+        order.subtotalCents,
+        order.taxCents,
+        order.totalCents,
+        order.id,
+        order.restaurantId
+      );
+    this.db
+      .prepare(`DELETE FROM order_item_modifier WHERE order_id = ? AND restaurant_id = ?`)
+      .run(order.id, order.restaurantId);
+    this.db
+      .prepare(`DELETE FROM order_item WHERE order_id = ? AND restaurant_id = ?`)
+      .run(order.id, order.restaurantId);
+
+    const createdAt = order.createdAt || existing.createdAt;
+    for (const item of order.items) {
+      const orderItemId = crypto.randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO order_item (
+             id, order_id, restaurant_id, item_ref, name_copy, size_copy,
+             qty, unit_price_cents, note, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          orderItemId,
+          order.id,
+          order.restaurantId,
+          item.itemRef,
+          item.nameCopy,
+          item.sizeCopy,
+          item.qty,
+          item.unitPriceCents,
+          item.note,
+          createdAt
+        );
+      for (const mod of item.modifiers) {
+        this.db
+          .prepare(
+            `INSERT INTO order_item_modifier (
+               id, order_item_id, order_id, restaurant_id, modifier_ref,
+               name_copy, price_cents, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            crypto.randomUUID(),
+            orderItemId,
+            order.id,
+            order.restaurantId,
+            mod.modifierOptionId,
+            mod.nameCopy,
+            mod.priceCents,
+            createdAt
+          );
+      }
+    }
+
+    const saved = await this.getOrderById(order.id, order.restaurantId);
+    if (!saved) throw new Error(`Updated order ${order.id} could not be reloaded`);
+    return saved;
+  }
+
   async markOrderSubmitted(
     orderId: string,
     restaurantId: string,
@@ -691,6 +772,29 @@ export class SqliteCallStore implements CallStore {
          LIMIT ? OFFSET ?`
       )
       .all(restaurantId, safeLimit, safeOffset) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.hydrateOrder(r));
+  }
+
+  async findRecentSubmittedOrdersByCallerHash(
+    restaurantId: string,
+    callerHash: string,
+    sinceIso: string,
+    limit = 5
+  ): Promise<ConfirmedOrder[]> {
+    if (!callerHash.trim()) return [];
+    const safeLimit = Math.min(10, Math.max(1, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT o.* FROM "order" o
+         LEFT JOIN call c ON c.id = o.call_id AND c.restaurant_id = o.restaurant_id
+         WHERE o.restaurant_id = ?
+           AND o.status IN ('submitted', 'confirmed')
+           AND o.created_at >= ?
+           AND (o.callback_hash = ? OR c.from_hash = ?)
+         ORDER BY o.created_at DESC, o.order_number DESC
+         LIMIT ?`
+      )
+      .all(restaurantId, sinceIso, callerHash, callerHash, safeLimit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.hydrateOrder(r));
   }
 
