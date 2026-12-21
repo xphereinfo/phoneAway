@@ -94,6 +94,47 @@ function geminiFunctionCallPartFromToolCall(call: LlmToolCall): Record<string, u
   return part;
 }
 
+function thoughtSignatureOf(call: LlmToolCall): string | undefined {
+  if (typeof call.thoughtSignature === "string" && call.thoughtSignature.trim()) {
+    return call.thoughtSignature;
+  }
+  const part = call.geminiFunctionCallPart;
+  if (part && typeof part === "object") {
+    return readThoughtSignature(part, part["functionCall"] as Record<string, unknown> | undefined);
+  }
+  return undefined;
+}
+
+function isGeminiNativeToolCall(call: LlmToolCall): boolean {
+  return Boolean(thoughtSignatureOf(call) || call.geminiFunctionCallPart);
+}
+
+function summarizeToolCall(call: LlmToolCall): string {
+  return `${call.name}(${JSON.stringify(call.arguments ?? {})})`;
+}
+
+function parseToolResponse(content: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(content) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Keep the spoken/string result wrapped.
+  }
+  return { result: content };
+}
+
+function toolNameForResult(messages: LlmMessage[], index: number, toolCallId: string | undefined): string {
+  return (
+    messages
+      .slice(0, index)
+      .reverse()
+      .flatMap((prior) => prior.toolCalls ?? [])
+      .find((call) => call.id === toolCallId)?.name ?? "tool_result"
+  );
+}
+
 /** Exported for unit tests covering Gemini 3 thoughtSignature pass-through. */
 export function toGeminiContents(messages: LlmMessage[]): {
   system: string;
@@ -114,13 +155,85 @@ export function toGeminiContents(messages: LlmMessage[]): {
       continue;
     }
     if (message.role === "assistant") {
-      const parts: Array<Record<string, unknown>> = [];
-      if (message.content) parts.push({ text: message.content });
-      for (const call of message.toolCalls ?? []) {
-        parts.push(geminiFunctionCallPartFromToolCall(call));
+      const toolCalls = [...(message.toolCalls ?? [])];
+      if (toolCalls.length === 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (message.content) parts.push({ text: message.content });
+        if (parts.length === 0) parts.push({ text: " " });
+        contents.push({ role: "model", parts });
+        continue;
       }
-      if (parts.length === 0) parts.push({ text: " " });
-      contents.push({ role: "model", parts });
+
+      // History stores each tool as its own assistant turn. Re-group a parallel
+      // Gemini model turn (and its function responses) so unsigned siblings stay
+      // attached to the signed first part.
+      const groupedCalls: LlmToolCall[] = [...toolCalls];
+      const groupedTools: LlmMessage[] = [];
+      let cursor = i + 1;
+      while (cursor < messages.length) {
+        const next = messages[cursor]!;
+        if (next.role === "tool") {
+          groupedTools.push(next);
+          cursor++;
+          continue;
+        }
+        if (
+          next.role === "assistant" &&
+          (next.toolCalls?.length ?? 0) > 0 &&
+          !next.content &&
+          groupedCalls.some((call) => Boolean(thoughtSignatureOf(call))) &&
+          groupedCalls.every(isGeminiNativeToolCall) &&
+          (next.toolCalls ?? []).every(
+            (call) => isGeminiNativeToolCall(call) && !thoughtSignatureOf(call)
+          )
+        ) {
+          groupedCalls.push(...(next.toolCalls ?? []));
+          cursor++;
+          continue;
+        }
+        break;
+      }
+
+      const signed = groupedCalls.some((call) => Boolean(thoughtSignatureOf(call)));
+      const canEmitFunctionCalls =
+        signed && groupedCalls.every((call) => isGeminiNativeToolCall(call) || Boolean(thoughtSignatureOf(call)));
+
+      if (canEmitFunctionCalls) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (message.content) parts.push({ text: message.content });
+        for (const call of groupedCalls) {
+          parts.push(geminiFunctionCallPartFromToolCall(call));
+        }
+        contents.push({ role: "model", parts });
+        if (groupedTools.length > 0) {
+          contents.push({
+            role: "user",
+            parts: groupedTools.map((toolMessage) => ({
+              functionResponse: {
+                name:
+                  groupedCalls.find((call) => call.id === toolMessage.toolCallId)?.name ??
+                  "tool_result",
+                response: parseToolResponse(toolMessage.content),
+              },
+            })),
+          });
+        }
+      } else {
+        const summary = groupedCalls.map(summarizeToolCall).join("; ");
+        const text = [message.content, `Called tools: ${summary}`].filter(Boolean).join("\n") || " ";
+        contents.push({ role: "model", parts: [{ text }] });
+        if (groupedTools.length > 0) {
+          const resultText = groupedTools
+            .map((toolMessage) => {
+              const name =
+                groupedCalls.find((call) => call.id === toolMessage.toolCallId)?.name ?? "tool";
+              return `${name} result: ${toolMessage.content}`;
+            })
+            .join("\n");
+          contents.push({ role: "user", parts: [{ text: resultText || " " }] });
+        }
+      }
+      i = cursor - 1;
       continue;
     }
     if (message.role === "tool") {
@@ -128,22 +241,12 @@ export function toGeminiContents(messages: LlmMessage[]): {
       let j = i;
       while (j < messages.length && messages[j]!.role === "tool") {
         const toolMessage = messages[j]!;
-        const name =
-          messages
-            .slice(0, j)
-            .reverse()
-            .flatMap((prior) => prior.toolCalls ?? [])
-            .find((call) => call.id === toolMessage.toolCallId)?.name ?? "tool_result";
-        let response: Record<string, unknown> = { result: toolMessage.content };
-        try {
-          const parsed = JSON.parse(toolMessage.content) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            response = parsed as Record<string, unknown>;
-          }
-        } catch {
-          // Keep the spoken/string result wrapped.
-        }
-        parts.push({ functionResponse: { name, response } });
+        parts.push({
+          functionResponse: {
+            name: toolNameForResult(messages, j, toolMessage.toolCallId),
+            response: parseToolResponse(toolMessage.content),
+          },
+        });
         j++;
       }
       contents.push({ role: "user", parts });

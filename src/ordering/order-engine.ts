@@ -888,14 +888,6 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       };
     }
 
-    if (qty > this.config.largeQuantityConfirmThreshold && !input.confirmedLargeQty) {
-      return {
-        ok: false,
-        code: "CONFIRM_LARGE_QUANTITY",
-        message: `Just to double-check, did you want ${qty} of "${input.itemQuery}"? Please confirm that quantity before I add it.`,
-      };
-    }
-
     const resolved = resolveMenuItem(menu, input.itemQuery);
     if (resolved.kind === "not_found") {
       return {
@@ -946,6 +938,28 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
 
     if (item.sizes && item.sizes.length > 0) {
       const availableSizes = item.sizes.filter((s) => s.available && !s.is86);
+      if (availableSizes.length === 0) {
+        const alternatives = sameCategoryAlternatives(menu, item, 3);
+        const altNames = joinSpokenList(alternatives.map((a) => a.name), "or");
+        return {
+          ok: false,
+          code: "UNAVAILABLE_86",
+          resolvedItem: resolvedItemRef,
+          message: altNames
+            ? `Sorry, we're out of the ${item.name} today. Instead we have ${altNames}.`
+            : `Sorry, we're out of the ${item.name} today.`,
+          alternatives,
+          availableSizes: [],
+        };
+      }
+      if (qty > this.config.largeQuantityConfirmThreshold && !input.confirmedLargeQty) {
+        return {
+          ok: false,
+          code: "CONFIRM_LARGE_QUANTITY",
+          resolvedItem: resolvedItemRef,
+          message: `Just to double-check, did you want ${qty} of "${input.itemQuery}"? Please confirm that quantity before I add it.`,
+        };
+      }
       if (!input.sizeQuery) {
         return {
           ok: false,
@@ -992,6 +1006,14 @@ export class DeterministicOrderEngine implements OrderingEngineAdapter {
       sizeCopy = matchedSize.name;
       unitPriceCents = matchedSize.priceCents;
     } else if (item.priceCents !== undefined) {
+      if (qty > this.config.largeQuantityConfirmThreshold && !input.confirmedLargeQty) {
+        return {
+          ok: false,
+          code: "CONFIRM_LARGE_QUANTITY",
+          resolvedItem: resolvedItemRef,
+          message: `Just to double-check, did you want ${qty} of "${input.itemQuery}"? Please confirm that quantity before I add it.`,
+        };
+      }
       unitPriceCents = item.priceCents;
       if (input.sizeQuery && input.sizeQuery.trim().length > 0) {
         sizeAsModifierCandidate = input.sizeQuery.trim();

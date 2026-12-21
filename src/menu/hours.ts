@@ -39,6 +39,21 @@ export function formatTimeSpoken(hhmm: string): string {
   return `${h12}:${String(m).padStart(2, "0")} ${period}`;
 }
 
+/** Restaurant-local calendar date (`YYYY-MM-DD`) for daily order numbering. */
+export function localBusinessDate(nowUtc: Date, timeZone: string): string {
+  return getLocalParts(nowUtc, timeZone).localDate;
+}
+
+/** UTC ISO bounds covering one restaurant-local calendar day. */
+export function localDayUtcRange(
+  localDate: string,
+  timeZone: string
+): { startIso: string; endIso: string } {
+  const start = localDateTimeToUtc(localDate, "00:00", timeZone);
+  const end = localDateTimeToUtc(addCalendarDays(localDate, 1), "00:00", timeZone);
+  return { startIso: start.toISOString(), endIso: end.toISOString() };
+}
+
 function getLocalParts(nowUtc: Date, timeZone: string): {
   localDate: string;
   localTime: string;
@@ -94,17 +109,48 @@ export function checkOpeningHours(
   let isOpenNow = false;
   let acceptsImmediatePickup = false;
 
-  for (const w of todayWindows) {
+  const applyWindow = (w: DailyHoursWindow, minutes: number, overnightSpillover: boolean) => {
     const openMin = parseHhMm(w.open);
     const closeMin = parseHhMm(w.close);
     const cutoff = w.lastOrderCutoffMinutes ?? 0;
-
-    if (minutesSinceMidnight >= openMin && minutesSinceMidnight < closeMin) {
+    const overnight = closeMin <= openMin;
+    if (overnightSpillover) {
+      if (!overnight || closeMin === 0) return;
+      if (minutes < closeMin) {
+        isOpenNow = true;
+        if (minutes < closeMin - cutoff) acceptsImmediatePickup = true;
+      }
+      return;
+    }
+    if (overnight) {
+      if (minutes >= openMin) {
+        isOpenNow = true;
+        const closeAbs = closeMin + 1440;
+        if (minutes < closeAbs - cutoff) acceptsImmediatePickup = true;
+      }
+      return;
+    }
+    if (minutes >= openMin && minutes < closeMin) {
       isOpenNow = true;
-      if (minutesSinceMidnight < closeMin - cutoff) {
+      if (minutes < closeMin - cutoff) {
         acceptsImmediatePickup = true;
       }
     }
+  };
+
+  for (const w of todayWindows) {
+    applyWindow(w, minutesSinceMidnight, false);
+  }
+
+  const yesterdayDate = addCalendarDays(localDate, -1);
+  const yesterdayProbe = localDateTimeToUtc(yesterdayDate, "12:00", timeZone);
+  const yesterdayDow = getLocalParts(yesterdayProbe, timeZone).dayOfWeek;
+  const yesterdayWindows =
+    holidayHours && Object.prototype.hasOwnProperty.call(holidayHours, yesterdayDate)
+      ? (holidayHours[yesterdayDate] ?? [])
+      : (weeklyHours[yesterdayDow] ?? []);
+  for (const w of yesterdayWindows) {
+    applyWindow(w, minutesSinceMidnight, true);
   }
 
   const spokenTodayHours =
@@ -219,11 +265,26 @@ export function getNextOpeningWindows(
       offset === 0 ? "today" : offset === 1 ? "tomorrow" : FULL_DAY_NAMES[dayOfWeek];
 
     for (const w of windows) {
+      const openMin = parseHhMm(w.open);
       const closeMin = parseHhMm(w.close);
       const cutoff = w.lastOrderCutoffMinutes ?? 0;
+      const overnight = closeMin <= openMin;
       // Skip windows today whose last-order cutoff has already passed
-      if (offset === 0 && nowLocal.minutesSinceMidnight >= closeMin - cutoff) {
-        continue;
+      if (offset === 0) {
+        if (overnight) {
+          if (closeMin > 0 && nowLocal.minutesSinceMidnight < closeMin - cutoff) {
+            // Yesterday's overnight spillover is still accepting orders this morning;
+            // today's overnight window is still upcoming later tonight.
+          } else if (nowLocal.minutesSinceMidnight >= openMin && nowLocal.minutesSinceMidnight < 1440) {
+            // Evening portion of today's overnight window is still open.
+          } else if (nowLocal.minutesSinceMidnight < openMin) {
+            // Today's overnight window has not started yet.
+          } else {
+            continue;
+          }
+        } else if (nowLocal.minutesSinceMidnight >= closeMin - cutoff) {
+          continue;
+        }
       }
       results.push({
         localDate: targetDate,
@@ -456,15 +517,36 @@ export function validateScheduledPickupTime(
       ? (holidayHours[targetLocal.localDate] ?? [])
       : (weeklyHours[targetLocal.dayOfWeek] ?? []);
 
-  const insideWindow = dayWindows.some((w) => {
+  const yesterdayDate = addCalendarDays(targetLocal.localDate, -1);
+  const yesterdayProbe = localDateTimeToUtc(yesterdayDate, "12:00", timeZone);
+  const yesterdayDow = getLocalParts(yesterdayProbe, timeZone).dayOfWeek;
+  const yesterdayWindows =
+    holidayHours && Object.prototype.hasOwnProperty.call(holidayHours, yesterdayDate)
+      ? (holidayHours[yesterdayDate] ?? [])
+      : (weeklyHours[yesterdayDow] ?? []);
+
+  const windowAcceptsPickup = (
+    w: DailyHoursWindow,
+    minutes: number,
+    overnightSpillover: boolean
+  ): boolean => {
     const openMin = parseHhMm(w.open);
     const closeMin = parseHhMm(w.close);
     const cutoff = w.lastOrderCutoffMinutes ?? 0;
-    return (
-      targetLocal.minutesSinceMidnight >= openMin &&
-      targetLocal.minutesSinceMidnight <= closeMin - cutoff
-    );
-  });
+    const overnight = closeMin <= openMin;
+    if (overnightSpillover) {
+      if (!overnight || closeMin === 0) return false;
+      return minutes <= closeMin - cutoff;
+    }
+    if (overnight) {
+      return minutes >= openMin && minutes <= closeMin + 1440 - cutoff;
+    }
+    return minutes >= openMin && minutes <= closeMin - cutoff;
+  };
+
+  const insideWindow =
+    dayWindows.some((w) => windowAcceptsPickup(w, targetLocal.minutesSinceMidnight, false)) ||
+    yesterdayWindows.some((w) => windowAcceptsPickup(w, targetLocal.minutesSinceMidnight, true));
 
   if (!insideWindow) {
     return {

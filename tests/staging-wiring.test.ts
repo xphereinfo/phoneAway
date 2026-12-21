@@ -88,19 +88,24 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
   });
 
   it("enforces Cloudflare Access headers on /tickets routes when REQUIRE_CLOUDFLARE_ACCESS=true", async () => {
-    const noHeader = verifyReviewerAccess(new Request("https://example.com/tickets"), {
+    const noHeader = await verifyReviewerAccess(new Request("https://example.com/tickets"), {
       requireCloudflareAccess: true,
     });
     expect(noHeader.allowed).toBe(false);
 
-    const validJwt = verifyReviewerAccess(
+    const validJwt = await verifyReviewerAccess(
       new Request("https://example.com/tickets", {
         headers: {
           "Cf-Access-Jwt-Assertion": "hdr.payload.sig",
           "Cf-Access-Authenticated-User-Email": "mahmudul@xphereinfo.com",
         },
       }),
-      { requireCloudflareAccess: true, allowedEmailSuffix: "@xphereinfo.com" }
+      {
+        requireCloudflareAccess: true,
+        allowedEmailSuffix: "@xphereinfo.com",
+        accessAud: "test-aud",
+        verifyJwt: async () => ({ ok: true, email: "mahmudul@xphereinfo.com" }),
+      }
     );
     expect(validJwt.allowed).toBe(true);
 
@@ -113,10 +118,15 @@ describe("Staging wiring: menu loader, D1 seed SQL, and Cloudflare Access guard"
       config: parseRuntimeConfig({
         REQUIRE_CLOUDFLARE_ACCESS: "true",
         CF_ACCESS_ALLOWED_EMAIL_SUFFIX: "@xphereinfo.com",
+        CF_ACCESS_AUD: "test-aud",
       }),
       streamTokenSecret: "test-secret",
       callerHashSalt: "test-salt",
       adminToken,
+      verifyAccessJwt: async () => ({
+        ok: true,
+        email: "stranger@other.com",
+      }),
       forwardToCallSession: async () => new Response("ok"),
     };
 

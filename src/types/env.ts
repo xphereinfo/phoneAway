@@ -55,6 +55,12 @@ export interface Env {
   LOW_CONFIDENCE_THRESHOLD?: string;
   REQUIRE_CLOUDFLARE_ACCESS?: string;
   CF_ACCESS_ALLOWED_EMAIL_SUFFIX?: string;
+  /** Cloudflare Access application Audience (AUD) tag. Required when Access is enabled. */
+  CF_ACCESS_AUD?: string;
+  /** Team domain host, e.g. `example.cloudflareaccess.com`. Used to build the JWKS URL. */
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  /** Optional explicit JWKS URL override. Defaults to `https://<team>/cdn-cgi/access/certs`. */
+  CF_ACCESS_CERTS_URL?: string;
 
   // Secrets set via `wrangler secret put` (never committed to repo)
   TWILIO_AUTH_TOKEN?: string;
@@ -106,6 +112,8 @@ export interface RuntimeConfig {
   lowConfidenceThreshold: number;
   requireCloudflareAccess: boolean;
   cfAccessAllowedEmailSuffix?: string;
+  cfAccessAud?: string;
+  cfAccessCertsUrl?: string;
 }
 
 function positiveMs(raw: string | undefined, fallback: number): number {
@@ -272,5 +280,11 @@ export function parseRuntimeConfig(env: Partial<Env>): RuntimeConfig {
     lowConfidenceThreshold: Number(env.LOW_CONFIDENCE_THRESHOLD ?? "0.45") || 0.45,
     requireCloudflareAccess: env.REQUIRE_CLOUDFLARE_ACCESS === "true",
     cfAccessAllowedEmailSuffix: env.CF_ACCESS_ALLOWED_EMAIL_SUFFIX || undefined,
+    cfAccessAud: env.CF_ACCESS_AUD?.trim() || undefined,
+    cfAccessCertsUrl:
+      env.CF_ACCESS_CERTS_URL?.trim() ||
+      (env.CF_ACCESS_TEAM_DOMAIN?.trim()
+        ? `https://${env.CF_ACCESS_TEAM_DOMAIN.trim().replace(/^https?:\/\//, "")}/cdn-cgi/access/certs`
+        : undefined),
   };
 }

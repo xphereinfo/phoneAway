@@ -18,7 +18,10 @@ import {
   sanitizeTicketsRedirect,
   verifyAdminAuth,
 } from "./security/admin-auth.js";
-import { verifyReviewerAccess } from "./security/reviewer-access.js";
+import {
+  verifyReviewerAccess,
+  type AccessJwtVerifier,
+} from "./security/reviewer-access.js";
 import { mintStreamToken } from "./security/stream-token.js";
 import type { CallStore } from "./storage/call-store.js";
 import { logStructured } from "./telemetry/metrics.js";
@@ -53,6 +56,16 @@ export interface WorkerRouterDeps {
   /** Route WebSocket upgrade to the per-call CallSession Durable Object. */
   forwardToCallSession: (callSid: string, request: Request) => Promise<Response>;
   nowMs?: () => number;
+  /** Optional Cloudflare Access JWT verifier hook for offline tests. */
+  verifyAccessJwt?: AccessJwtVerifier;
+}
+
+function twilioWebhookAuthFailure(
+  deps: WorkerRouterDeps
+): Response | null {
+  if (deps.twilioAuthToken) return null;
+  if ((deps.config.environment ?? "development") === "development") return null;
+  return new Response("Twilio webhook authentication is not configured", { status: 503 });
 }
 
 /**
@@ -96,6 +109,8 @@ export async function handleWorkerFetch(
   if (request.method === "POST" && url.pathname === "/webhooks/twilio/voice") {
     const inbound = await deps.telephony.parseInbound(request);
 
+    const voiceAuthFailure = twilioWebhookAuthFailure(deps);
+    if (voiceAuthFailure) return voiceAuthFailure;
     if (deps.twilioAuthToken) {
       const validSig = await deps.telephony.verify(
         request,
@@ -237,6 +252,8 @@ export async function handleWorkerFetch(
   // Step 12: Twilio Connect action URL — hangup or transfer via <Dial>
   if (request.method === "POST" && url.pathname === "/webhooks/twilio/action") {
     const inbound = await deps.telephony.parseInbound(request);
+    const actionAuthFailure = twilioWebhookAuthFailure(deps);
+    if (actionAuthFailure) return actionAuthFailure;
     if (deps.twilioAuthToken) {
       const validSig = await deps.telephony.verify(
         request,
@@ -265,6 +282,8 @@ export async function handleWorkerFetch(
   // Step 13: Twilio status callback (deduplicated + fallback finalization for pre-stream drops)
   if (request.method === "POST" && url.pathname === "/webhooks/twilio/status") {
     const inbound = await deps.telephony.parseInbound(request);
+    const statusAuthFailure = twilioWebhookAuthFailure(deps);
+    if (statusAuthFailure) return statusAuthFailure;
     if (deps.twilioAuthToken) {
       const validSig = await deps.telephony.verify(
         request,
@@ -425,9 +444,12 @@ export async function handleWorkerFetch(
       });
     }
 
-    const access = verifyReviewerAccess(request, {
+    const access = await verifyReviewerAccess(request, {
       requireCloudflareAccess: deps.config.requireCloudflareAccess,
       allowedEmailSuffix: deps.config.cfAccessAllowedEmailSuffix,
+      accessAud: deps.config.cfAccessAud,
+      accessCertsUrl: deps.config.cfAccessCertsUrl,
+      verifyJwt: deps.verifyAccessJwt,
     });
     if (!access.allowed) {
       return new Response(access.reason ?? "Unauthorized", { status: 401 });
@@ -529,9 +551,12 @@ export async function handleWorkerFetch(
       );
     }
 
-    const access = verifyReviewerAccess(request, {
+    const access = await verifyReviewerAccess(request, {
       requireCloudflareAccess: deps.config.requireCloudflareAccess,
       allowedEmailSuffix: deps.config.cfAccessAllowedEmailSuffix,
+      accessAud: deps.config.cfAccessAud,
+      accessCertsUrl: deps.config.cfAccessCertsUrl,
+      verifyJwt: deps.verifyAccessJwt,
     });
     if (!access.allowed) {
       return new Response(access.reason ?? "Unauthorized", {

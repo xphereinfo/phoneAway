@@ -1,6 +1,7 @@
 import type { LlmToolCall, LlmToolDefinition } from "../adapters/llm.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import {
+  isPlaceholderModifierString,
   isPlaceholderToolString,
   normalizeToolArguments,
 } from "../adapters/workers-ai-llm.js";
@@ -9,6 +10,7 @@ import {
   computeImmediatePickupTime,
   formatTimeSpoken,
   getNextOpeningWindows,
+  localBusinessDate,
   validateScheduledPickupTime,
 } from "../menu/hours.js";
 import {
@@ -42,8 +44,6 @@ const INVALID_NAME_PLACEHOLDERS = new Set([
   "undefined",
   "unknown",
   "n/a",
-  "na",
-  "nil",
   "anonymous",
   "guest",
   "caller",
@@ -2494,7 +2494,7 @@ export class OrderToolExecutor {
     let rawExplicitModifiers = Array.isArray(args["modifiers"])
       ? (args["modifiers"] as unknown[])
           .map((m) => (typeof m === "string" ? m : String(m ?? "")).trim())
-          .filter((m) => m.length > 0 && !isPlaceholderToolString(m))
+          .filter((m) => m.length > 0 && !isPlaceholderModifierString(m))
       : [];
 
     // Check if the model put kitchen/prep note requests (e.g. ["Extra Sauce"], ["no onions"]) into
@@ -2848,6 +2848,20 @@ export class OrderToolExecutor {
     const existing = this.cart.items[idx]!;
     const qtyToRemove =
       typeof args["qty_to_remove"] === "number" ? args["qty_to_remove"] : existing.qty;
+
+    if (!Number.isInteger(qtyToRemove) || qtyToRemove < 1) {
+      const msg = "Quantity to remove must be a whole number of at least 1.";
+      return {
+        toolCallId,
+        name: "remove_item",
+        ok: false,
+        data: {
+          code: "INVALID_QUANTITY",
+          message: msg,
+          error: msg,
+        },
+      };
+    }
 
     if (qtyToRemove >= existing.qty) {
       this.cart.items.splice(idx, 1);
@@ -3522,10 +3536,10 @@ export class OrderToolExecutor {
     }
 
     const nowIso = new Date(this.nowMs()).toISOString();
-    const utcDate = nowIso.slice(0, 10);
+    const businessDate = localBusinessDate(new Date(this.nowMs()), this.deps.restaurant.timezone);
     const orderNumber = await this.deps.store.getNextDailyOrderNumber(
       this.deps.restaurant.id,
-      utcDate
+      businessDate
     );
     const idempotencyKey = `${this.deps.callId}:${this.confirmedOrderSequence}`;
 
@@ -3558,7 +3572,7 @@ export class OrderToolExecutor {
       saved.externalRef = submission.externalRef;
     }
 
-    this.confirmedOrder = saved;
+    this.confirmedOrder = this.rehydrateConfirmedOrder(saved);
 
     const pickupPhrase = this.spokenPickupTime
       ? saved.isScheduled
@@ -3598,10 +3612,10 @@ export class OrderToolExecutor {
       this.deps.restaurant.taxRateBps
     );
     const nowIso = new Date(this.nowMs()).toISOString();
-    const utcDate = nowIso.slice(0, 10);
+    const businessDate = localBusinessDate(new Date(this.nowMs()), this.deps.restaurant.timezone);
     const orderNumber = await this.deps.store.getNextDailyOrderNumber(
       this.deps.restaurant.id,
-      utcDate,
+      businessDate,
       "draft"
     );
 
@@ -3654,10 +3668,42 @@ export class OrderToolExecutor {
 
   private restoreCartFromConfirmedOrder(): void {
     if (!this.confirmedOrder) return;
+    this.confirmedOrder = this.rehydrateConfirmedOrder(this.confirmedOrder);
     this.cart.items = structuredClone(this.confirmedOrder.items);
     this.cart.customerFirstName = this.confirmedOrder.customerFirstName || null;
     this.cart.pickupAt = this.confirmedOrder.pickupAt || null;
     this.cart.isScheduled = this.confirmedOrder.isScheduled;
+  }
+
+  /**
+   * Reloaded orders lose `modifierGroupId` / `sizeId` because those columns are not persisted.
+   * Restore them from the active menu snapshot so later single-select edits can replace in place.
+   */
+  private rehydrateCartItemsFromMenu(items: CartItem[]): CartItem[] {
+    return items.map((item) => {
+      const menuItem = this.deps.menu.items.find((candidate) => candidate.id === item.itemRef);
+      if (!menuItem) return item;
+      const sizeId =
+        item.sizeId ??
+        (item.sizeCopy
+          ? (menuItem.sizes?.find((size) => size.name === item.sizeCopy)?.id ?? null)
+          : null);
+      const groups = menuItem.modifierGroupIds
+        .map((groupId) => this.deps.menu.modifierGroups.find((group) => group.id === groupId))
+        .filter((group): group is ModifierGroup => Boolean(group));
+      const modifiers = item.modifiers.map((modifier) => {
+        if (modifier.modifierGroupId) return modifier;
+        const group = groups.find((candidate) =>
+          candidate.options.some((option) => option.id === modifier.modifierOptionId)
+        );
+        return group ? { ...modifier, modifierGroupId: group.id } : modifier;
+      });
+      return { ...item, sizeId, modifiers };
+    });
+  }
+
+  private rehydrateConfirmedOrder(order: ConfirmedOrder): ConfirmedOrder {
+    return { ...order, items: this.rehydrateCartItemsFromMenu(order.items) };
   }
 
   private async persistConfirmedOrderEdits(
@@ -3688,6 +3734,17 @@ export class OrderToolExecutor {
       };
     }
 
+    if (this.cart.items.length === 0) {
+      this.restoreCartFromConfirmedOrder();
+      const msg = `I can't save an empty order. Order number ${this.confirmedOrder.orderNumber} still has the previous items. You can cancel the order or I can transfer you to the restaurant.`;
+      return {
+        toolCallId,
+        name: toolName,
+        ok: false,
+        data: { code: "EMPTY_ORDER_UPDATE", message: msg, error: msg },
+      };
+    }
+
     const quote = this.deps.engine.quote(
       this.cart,
       this.deps.menu,
@@ -3706,8 +3763,8 @@ export class OrderToolExecutor {
 
     try {
       const saved = await this.deps.store.updateSubmittedOrder(candidate);
-      this.confirmedOrder = saved;
-      this.cart.items = structuredClone(saved.items);
+      this.confirmedOrder = this.rehydrateConfirmedOrder(saved);
+      this.cart.items = structuredClone(this.confirmedOrder.items);
       this.cart.customerFirstName = saved.customerFirstName || null;
       this.cart.pickupAt = saved.pickupAt || null;
       this.cart.isScheduled = saved.isScheduled;
