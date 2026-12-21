@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { localDayUtcRange } from "../../src/menu/hours.js";
 import { DRAFT_ORDER_NUMBER_BASE } from "../../src/storage/call-store.js";
 import type {
   BenchmarkUsageDelta,
@@ -330,7 +331,7 @@ export class SqliteCallStore implements CallStore {
     const callMinutes = Number((update.durationS / 60).toFixed(4));
     const estCostCents = Math.round(m.estCostMicrousd / 10_000);
 
-    this.db
+    const updated = this.db
       .prepare(
         `UPDATE call
          SET ended_at = ?, duration_s = ?, outcome = ?, transfer_reason = ?,
@@ -339,7 +340,7 @@ export class SqliteCallStore implements CallStore {
              latency_p50_ms = ?, latency_p95_ms = ?,
              barge_ins = ?, false_barge_ins = ?,
              neurons_used = ?, est_cost_microusd = ?, retention_until = ?
-         WHERE id = ? AND restaurant_id = ?`
+         WHERE id = ? AND restaurant_id = ? AND ended_at IS NULL`
       )
       .run(
         update.endedAt,
@@ -358,6 +359,10 @@ export class SqliteCallStore implements CallStore {
         callId,
         restaurantId
       );
+
+    if (Number(updated.changes ?? 0) === 0) {
+      return;
+    }
 
     this.db
       .prepare(
@@ -452,43 +457,44 @@ export class SqliteCallStore implements CallStore {
 
   async getNextDailyOrderNumber(
     restaurantId: string,
-    utcDate: string,
+    businessDate: string,
     purpose: "confirmed" | "draft" = "confirmed"
   ): Promise<number> {
-    if (purpose === "draft") {
-      const row = this.db
-        .prepare(
-          `SELECT COALESCE(MAX(order_number), ?) AS max_num
-           FROM "order"
-           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number >= ?`
-        )
-        .get(DRAFT_ORDER_NUMBER_BASE - 1, restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE) as
-        | { max_num: number }
-        | undefined;
-      return (row?.max_num ?? DRAFT_ORDER_NUMBER_BASE - 1) + 1;
-    }
-
-    const row = this.db
+    const restaurant = this.db
+      .prepare(`SELECT timezone FROM restaurant WHERE id = ? LIMIT 1`)
+      .get(restaurantId) as { timezone: string } | undefined;
+    const timeZone = restaurant?.timezone ?? "UTC";
+    const { startIso, endIso } = localDayUtcRange(businessDate, timeZone);
+    const floor = purpose === "draft" ? DRAFT_ORDER_NUMBER_BASE - 1 : 0;
+    const existing = this.db
       .prepare(
-        `SELECT COALESCE(MAX(order_number), 0) AS max_num
-         FROM "order"
-         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?
-           AND status != 'draft' AND order_number < ?`
+        purpose === "draft"
+          ? `SELECT COALESCE(MAX(order_number), ?) AS max_num
+             FROM "order"
+             WHERE restaurant_id = ? AND created_at >= ? AND created_at < ?
+               AND order_number >= ?`
+          : `SELECT COALESCE(MAX(order_number), ?) AS max_num
+             FROM "order"
+             WHERE restaurant_id = ? AND created_at >= ? AND created_at < ?
+               AND status != 'draft' AND order_number < ?`
       )
-      .get(restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE) as { max_num: number } | undefined;
-    let next = (row?.max_num ?? 0) + 1;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const taken = this.db
-        .prepare(
-          `SELECT 1 AS hit FROM "order"
-           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number = ?
-           LIMIT 1`
-        )
-        .get(restaurantId, utcDate, next) as { hit: number } | undefined;
-      if (!taken) return next;
-      next++;
-    }
-    return next;
+      .get(
+        ...(purpose === "draft"
+          ? [floor, restaurantId, startIso, endIso, DRAFT_ORDER_NUMBER_BASE]
+          : [floor, restaurantId, startIso, endIso, DRAFT_ORDER_NUMBER_BASE])
+      ) as { max_num: number } | undefined;
+    const seed = (existing?.max_num ?? floor) + 1;
+    const allocated = this.db
+      .prepare(
+        `INSERT INTO daily_order_counter (
+           restaurant_id, business_date, purpose, last_order_number
+         ) VALUES (?, ?, ?, ?)
+         ON CONFLICT(restaurant_id, business_date, purpose) DO UPDATE SET
+           last_order_number = MAX(last_order_number + 1, excluded.last_order_number)
+         RETURNING last_order_number`
+      )
+      .get(restaurantId, businessDate, purpose, seed) as { last_order_number: number } | undefined;
+    return allocated?.last_order_number ?? seed;
   }
 
   async saveOrderIdempotent(

@@ -63,17 +63,64 @@ function clauseSizeQuery(clause: string, item?: MenuItem): string | undefined {
   const sizeWord = clause.match(/\b(cup|bowl|small|medium|large|regular|half|full)\b/i);
   if (sizeWord) return sizeWord[1];
 
-  const itemHasNumericSize =
-    !item || item.sizes?.some((s) => /\d/.test(s.name)) === true;
-  if (itemHasNumericSize) {
-    const digit = clause.match(/\b(\d{1,2})\b/);
-    if (digit) return digit[1];
+  const sizes = item?.sizes ?? [];
+  const sizeNumbers = new Set(
+    sizes.flatMap((size) => [...size.name.matchAll(/\d{1,2}/g)].map((match) => match[0]!))
+  );
+  const unitMatch = clause.match(
+    /\b(\d{1,2})\s*(?:-| )?(?:piece|pieces|pc|pcs|inch|inches|in|oz|ounce|ounces)\b/i
+  );
+  if (unitMatch?.[1] && (sizeNumbers.size === 0 || sizeNumbers.has(unitMatch[1]))) {
+    return unitMatch[1];
+  }
+
+  if (sizeNumbers.size > 0) {
+    const digits = [...clause.matchAll(/\b(\d{1,2})\b/g)].map((match) => match[1]!);
+    const sizeHits = digits.filter((digit) => sizeNumbers.has(digit));
+    if (sizeHits.length > 0) return sizeHits[sizeHits.length - 1];
     for (const token of speechTokens(clause)) {
       const mapped = SPOKEN_NUMBERS[token];
-      if (mapped) return mapped;
+      if (mapped && sizeNumbers.has(mapped)) return mapped;
     }
+    return undefined;
+  }
+
+  if (!item) {
+    const digit = clause.match(/\b(\d{1,2})\b/);
+    if (digit) return digit[1];
   }
   return undefined;
+}
+
+function protectAndItemNames(
+  text: string,
+  menu: MenuSnapshotV1
+): { protectedText: string; restore: (value: string) => string } {
+  const names = menu.items
+    .flatMap((item) => [item.name, ...item.spokenNicknames])
+    .filter((name) => /\band\b/i.test(name) || /&/.test(name))
+    .flatMap((name) => [name, name.replace(/&/g, "and")])
+    .sort((a, b) => b.length - a.length);
+  const replacements: Array<{ token: string; original: string }> = [];
+  let protectedText = text;
+  for (const name of names) {
+    const pattern = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "ig");
+    protectedText = protectedText.replace(pattern, (matched) => {
+      const token = `anditem${replacements.length}token`;
+      replacements.push({ token, original: matched });
+      return token;
+    });
+  }
+  return {
+    protectedText,
+    restore: (value: string) => {
+      let restored = value;
+      for (const entry of replacements) {
+        restored = restored.replaceAll(entry.token, entry.original);
+      }
+      return restored;
+    },
+  };
 }
 
 function looksLikeFoodClause(clause: string): boolean {
@@ -91,9 +138,10 @@ export function extractExplicitDishes(
   const cleaned = text.trim();
   if (!cleaned) return { dishes: [], unresolvedClauses: [] };
 
-  const rawClauses = cleaned
+  const protectedNames = protectAndItemNames(cleaned, menu);
+  const rawClauses = protectedNames.protectedText
     .split(/(?:[.;!?]+|,\s*(?:and|plus|also)\b|,|\band\b|\bplus\b)/i)
-    .map((c) => c.trim())
+    .map((c) => protectedNames.restore(c.trim()))
     .filter(Boolean);
 
   const dishes: ExplicitDishMention[] = [];

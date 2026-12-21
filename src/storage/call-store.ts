@@ -11,6 +11,7 @@ import type {
   WeeklyHours,
 } from "../types/domain.js";
 import { base64ToBytes, bytesToBase64 } from "../audio/mulaw.js";
+import { localDayUtcRange } from "../menu/hours.js";
 import type { CallMetricsSummary } from "../telemetry/metrics.js";
 
 /** Kitchen ticket numbers stay below this. Drafts use this band and are never spoken. */
@@ -95,7 +96,7 @@ export interface CallStore {
   // Phase 2: Multi-tenant order persistence & reviewer tickets (Section 13, PA-008)
   getNextDailyOrderNumber(
     restaurantId: string,
-    utcDate: string,
+    businessDate: string,
     purpose?: "confirmed" | "draft"
   ): Promise<number>;
   saveOrderIdempotent(order: ConfirmedOrder): Promise<{ order: ConfirmedOrder; created: boolean }>;
@@ -474,68 +475,73 @@ export class D1KvCallStore implements CallStore {
     const callMinutes = Number((update.durationS / 60).toFixed(4));
     const estCostCents = Math.round(m.estCostMicrousd / 10_000);
 
-    await this.db.batch([
-      this.db
-        .prepare(
-          `UPDATE call
-           SET ended_at = ?, duration_s = ?, outcome = ?, transfer_reason = ?,
-               menu_snapshot_id = COALESCE(?, menu_snapshot_id),
-               recording_r2_key = COALESCE(?, recording_r2_key),
-               latency_p50_ms = ?, latency_p95_ms = ?,
-               barge_ins = ?, false_barge_ins = ?,
-               neurons_used = ?, est_cost_microusd = ?, retention_until = ?
-           WHERE id = ? AND restaurant_id = ?`
-        )
-        .bind(
-          update.endedAt,
-          update.durationS,
-          update.outcome,
-          update.transferReason,
-          update.menuSnapshotId,
-          update.recordingR2Key ?? null,
-          m.latencyP50Ms,
-          m.latencyP95Ms,
-          m.bargeIns,
-          m.falseBargeIns,
-          m.totalNeurons,
-          m.estCostMicrousd,
-          update.retentionUntil,
-          callId,
-          restaurantId
-        ),
-      this.db
-        .prepare(
-          `INSERT INTO usage_daily (
-             id, restaurant_id, date, calls, minutes, stt_minutes, tts_chars,
-             llm_in_tokens, llm_out_tokens, neurons, twilio_minutes, est_cost_cents, updated_at
-           ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(restaurant_id, date) DO UPDATE SET
-             calls = calls + 1,
-             minutes = minutes + excluded.minutes,
-             stt_minutes = stt_minutes + excluded.stt_minutes,
-             tts_chars = tts_chars + excluded.tts_chars,
-             llm_in_tokens = llm_in_tokens + excluded.llm_in_tokens,
-             llm_out_tokens = llm_out_tokens + excluded.llm_out_tokens,
-             neurons = neurons + excluded.neurons,
-             twilio_minutes = twilio_minutes + excluded.twilio_minutes,
-             est_cost_cents = est_cost_cents + excluded.est_cost_cents,
-             updated_at = excluded.updated_at`
-        )
-        .bind(
-          crypto.randomUUID(),
-          restaurantId,
-          utcDate,
-          callMinutes,
-          m.sttMinutes,
-          m.ttsChars,
-          m.llmInputTokens,
-          m.llmOutputTokens,
-          m.totalNeurons,
-          callMinutes,
-          estCostCents,
-          update.endedAt
-        ),
-    ]);
+    const updated = await this.db
+      .prepare(
+        `UPDATE call
+         SET ended_at = ?, duration_s = ?, outcome = ?, transfer_reason = ?,
+             menu_snapshot_id = COALESCE(?, menu_snapshot_id),
+             recording_r2_key = COALESCE(?, recording_r2_key),
+             latency_p50_ms = ?, latency_p95_ms = ?,
+             barge_ins = ?, false_barge_ins = ?,
+             neurons_used = ?, est_cost_microusd = ?, retention_until = ?
+         WHERE id = ? AND restaurant_id = ? AND ended_at IS NULL`
+      )
+      .bind(
+        update.endedAt,
+        update.durationS,
+        update.outcome,
+        update.transferReason,
+        update.menuSnapshotId,
+        update.recordingR2Key ?? null,
+        m.latencyP50Ms,
+        m.latencyP95Ms,
+        m.bargeIns,
+        m.falseBargeIns,
+        m.totalNeurons,
+        m.estCostMicrousd,
+        update.retentionUntil,
+        callId,
+        restaurantId
+      )
+      .run();
+
+    if ((updated.meta?.changes ?? 0) === 0) {
+      return;
+    }
+
+    await this.db
+      .prepare(
+        `INSERT INTO usage_daily (
+           id, restaurant_id, date, calls, minutes, stt_minutes, tts_chars,
+           llm_in_tokens, llm_out_tokens, neurons, twilio_minutes, est_cost_cents, updated_at
+         ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(restaurant_id, date) DO UPDATE SET
+           calls = calls + 1,
+           minutes = minutes + excluded.minutes,
+           stt_minutes = stt_minutes + excluded.stt_minutes,
+           tts_chars = tts_chars + excluded.tts_chars,
+           llm_in_tokens = llm_in_tokens + excluded.llm_in_tokens,
+           llm_out_tokens = llm_out_tokens + excluded.llm_out_tokens,
+           neurons = neurons + excluded.neurons,
+           twilio_minutes = twilio_minutes + excluded.twilio_minutes,
+           est_cost_cents = est_cost_cents + excluded.est_cost_cents,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        crypto.randomUUID(),
+        restaurantId,
+        utcDate,
+        callMinutes,
+        m.sttMinutes,
+        m.ttsChars,
+        m.llmInputTokens,
+        m.llmOutputTokens,
+        m.totalNeurons,
+        callMinutes,
+        estCostCents,
+        update.endedAt
+      )
+      .run();
   }
 
   async recordBenchmarkUsage(
@@ -600,49 +606,46 @@ export class D1KvCallStore implements CallStore {
 
   async getNextDailyOrderNumber(
     restaurantId: string,
-    utcDate: string,
+    businessDate: string,
     purpose: "confirmed" | "draft" = "confirmed"
   ): Promise<number> {
-    if (purpose === "draft") {
-      const row = await this.db
-        .prepare(
-          `SELECT COALESCE(MAX(order_number), ?) AS max_num
-           FROM "order"
-           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number >= ?`
-        )
-        .bind(
-          DRAFT_ORDER_NUMBER_BASE - 1,
-          restaurantId,
-          utcDate,
-          DRAFT_ORDER_NUMBER_BASE
-        )
-        .first<{ max_num: number }>();
-      return (row?.max_num ?? DRAFT_ORDER_NUMBER_BASE - 1) + 1;
-    }
-
-    const row = await this.db
+    const restaurant = await this.getRestaurantById(restaurantId);
+    const timeZone = restaurant?.timezone ?? "UTC";
+    const { startIso, endIso } = localDayUtcRange(businessDate, timeZone);
+    const floor = purpose === "draft" ? DRAFT_ORDER_NUMBER_BASE - 1 : 0;
+    const existing = await this.db
       .prepare(
-        `SELECT COALESCE(MAX(order_number), 0) AS max_num
-         FROM "order"
-         WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ?
-           AND status != 'draft' AND order_number < ?`
+        purpose === "draft"
+          ? `SELECT COALESCE(MAX(order_number), ?) AS max_num
+             FROM "order"
+             WHERE restaurant_id = ? AND created_at >= ? AND created_at < ?
+               AND order_number >= ?`
+          : `SELECT COALESCE(MAX(order_number), ?) AS max_num
+             FROM "order"
+             WHERE restaurant_id = ? AND created_at >= ? AND created_at < ?
+               AND status != 'draft' AND order_number < ?`
       )
-      .bind(restaurantId, utcDate, DRAFT_ORDER_NUMBER_BASE)
+      .bind(
+        ...(purpose === "draft"
+          ? [floor, restaurantId, startIso, endIso, DRAFT_ORDER_NUMBER_BASE]
+          : [floor, restaurantId, startIso, endIso, DRAFT_ORDER_NUMBER_BASE])
+      )
       .first<{ max_num: number }>();
-    let next = (row?.max_num ?? 0) + 1;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const taken = await this.db
-        .prepare(
-          `SELECT 1 AS hit FROM "order"
-           WHERE restaurant_id = ? AND substr(created_at, 1, 10) = ? AND order_number = ?
-           LIMIT 1`
-        )
-        .bind(restaurantId, utcDate, next)
-        .first<{ hit: number }>();
-      if (!taken) return next;
-      next++;
-    }
-    return next;
+    const seed = (existing?.max_num ?? floor) + 1;
+
+    const allocated = await this.db
+      .prepare(
+        `INSERT INTO daily_order_counter (
+           restaurant_id, business_date, purpose, last_order_number
+         ) VALUES (?, ?, ?, ?)
+         ON CONFLICT(restaurant_id, business_date, purpose) DO UPDATE SET
+           last_order_number = MAX(last_order_number + 1, excluded.last_order_number)
+         RETURNING last_order_number`
+      )
+      .bind(restaurantId, businessDate, purpose, seed)
+      .first<{ last_order_number: number }>();
+
+    return allocated?.last_order_number ?? seed;
   }
 
   async saveOrderIdempotent(

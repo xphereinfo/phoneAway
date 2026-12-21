@@ -192,7 +192,11 @@ const SMALL_TALK_ORDERING_BLOCKLIST_REGEX =
   /\b(order|menu|pickup|pick\s*up|burger|cheeseburger|pizza|salad|fries|fry|wings|sandwich|wrap|pasta|drink|dessert|side|soup|steak|chicken|cheese|sauce|bacon|mushroom|onion|slaw|add|remove|change|cancel|confirm|hours|open|close|price|cost|allerg|ingredient|my\s+name\s+is|under\s+[a-z])\b/i;
 
 const SMALL_TALK_WEATHER_REGEX =
-  /\b(weather|rain(ing|y)?|snow(ing|y)?|cold|hot|freezing|warm|sunny|storm|windy|chilly|humid|nice\s+day\s+out|beautiful\s+day|crazy\s+out\s+there|outside\s+today)\b/i;
+  /\b(weather|rain(ing|y)?|snow(ing|y)?|freezing|sunny|storm|windy|chilly|humid|nice\s+day\s+out|beautiful\s+day|crazy\s+out\s+there|outside\s+today)\b/i;
+
+const SMALL_TALK_TEMPERATURE_REGEX = /\b(cold|hot|warm)\b/i;
+const SMALL_TALK_WEATHER_CONTEXT_REGEX =
+  /\b(weather|outside|out\s+there|today|tonight|rain|snow|sunny|storm|wind|humid|freezing|chilly|degree|degrees)\b/i;
 
 const SMALL_TALK_HOW_ARE_YOU_REGEX =
   /\b(how\s+(are\s+you|is\s+it\s+going|are\s+things|have\s+you\s+been|is\s+your\s+day)|how'?s\s+(it\s+going|your\s+day|everything|life|the\s+day)|what'?s\s+up|how\s+ya\s+doing|you\s+doing\s+okay)\b/i;
@@ -235,7 +239,12 @@ export function classifySmallTalk(
   if (words.length > 16) return null;
 
   if (SMALL_TALK_JOKE_REGEX.test(cleaned)) return "joke";
-  if (SMALL_TALK_WEATHER_REGEX.test(cleaned)) return "weather";
+  if (
+    SMALL_TALK_WEATHER_REGEX.test(cleaned) ||
+    (SMALL_TALK_TEMPERATURE_REGEX.test(cleaned) && SMALL_TALK_WEATHER_CONTEXT_REGEX.test(cleaned))
+  ) {
+    return "weather";
+  }
   if (SMALL_TALK_HOW_ARE_YOU_REGEX.test(cleaned)) return "how_are_you";
   if (SMALL_TALK_COMPLIMENT_REGEX.test(cleaned)) return "compliment";
   if (SMALL_TALK_GREETING_ONLY_REGEX.test(cleaned)) return "greeting";
@@ -1137,6 +1146,7 @@ export class CallSessionCore {
   private activeMenu: ActiveMenuSnapshot | null = null;
   private sttSession: SttSession | null = null;
   private unsubscribeStt: (() => void) | null = null;
+  private sttDisconnectHandledFor: SttSession | null = null;
   private orderTools: OrderToolExecutor | null = null;
 
   private readonly metrics: CallMetricsCollector;
@@ -1495,8 +1505,9 @@ export class CallSessionCore {
       });
 
       this.sttSession = session;
+      this.sttDisconnectHandledFor = null;
       this.unsubscribeStt = session.onEvent((event) => {
-        this.onSttEvent(event);
+        this.onSttEvent(event, session);
       });
 
       if (replayBuffer) {
@@ -1996,7 +2007,8 @@ export class CallSessionCore {
    * Handles Flux STT events including barge-in (`turnStart`), live speech updates (`interim`,
    * `eagerEnd`, `turnResumed`), completed turns (`turnEnd`), and mid-call disconnects (`close`/`error`).
    */
-  private onSttEvent(event: SttEvent): void {
+  private onSttEvent(event: SttEvent, session: SttSession): void {
+    if (session !== this.sttSession) return;
     if (event.type === "interim" || event.type === "eagerEnd" || event.type === "turnResumed") {
       const now = this.nowMs();
       this.isCallerSpeaking = true;
@@ -2177,6 +2189,8 @@ export class CallSessionCore {
     if (event.type === "close" || event.type === "error") {
       this.isCallerSpeaking = false;
       if (this.finalized) return;
+      if (this.sttDisconnectHandledFor === session) return;
+      this.sttDisconnectHandledFor = session;
 
       logStructured("warn", "stt.disconnected_mid_call", {
         restaurantId: this.ctx.restaurant.id,
@@ -2204,11 +2218,19 @@ export class CallSessionCore {
   private async handleFluxDisconnect(): Promise<void> {
     if (this.finalized) return;
 
+    const previousSession = this.sttSession;
     if (this.unsubscribeStt) {
       this.unsubscribeStt();
       this.unsubscribeStt = null;
     }
     this.sttSession = null;
+    if (previousSession) {
+      try {
+        await previousSession.close();
+      } catch {
+        // Best-effort close before opening the replacement session.
+      }
+    }
 
     if (this.fluxReconnectAttempts < MAX_FLUX_RECONNECT_ATTEMPTS) {
       this.fluxReconnectAttempts++;
@@ -2264,14 +2286,17 @@ export class CallSessionCore {
       this.isSilencePromptInFlight = true;
       this.silencePromptCount = 1;
       this.lastActivityMs = now;
+      const abortController = new AbortController();
+      this.currentTurnAbort = abortController;
       try {
         await this.speakAgentReply(
           CACHED_LINES.silencePrompt,
           now,
           now,
-          new AbortController().signal
+          abortController.signal
         );
       } finally {
+        if (this.currentTurnAbort === abortController) this.currentTurnAbort = null;
         this.isSilencePromptInFlight = false;
       }
       return "prompted";
@@ -2279,21 +2304,34 @@ export class CallSessionCore {
 
     if (this.silencePromptCount >= 1 && elapsedMs >= this.deps.config.silenceHangupMs) {
       this.isSilencePromptInFlight = true;
+      const abortController = new AbortController();
+      this.currentTurnAbort = abortController;
       try {
         const playback = await this.speakAgentReply(
           CACHED_LINES.silenceGoodbye,
           now,
           now,
-          new AbortController().signal
+          abortController.signal
         );
+        if (playback.interrupted || abortController.signal.aborted) {
+          this.silencePromptCount = 0;
+          this.lastActivityMs = this.nowMs();
+          return "none";
+        }
         if (!this.orderTools?.getConfirmedOrder()) {
           this.outcome = "abandoned";
         }
-        await this.closeSocketAfterAudioDrains("silence_timeout", playback, {
-          cancelOnBargeIn: false,
+        const closed = await this.closeSocketAfterAudioDrains("silence_timeout", playback, {
+          cancelOnBargeIn: true,
         });
+        if (!closed) {
+          this.silencePromptCount = 0;
+          this.lastActivityMs = this.nowMs();
+          return "none";
+        }
         await this.finalize("silence_timeout");
       } finally {
+        if (this.currentTurnAbort === abortController) this.currentTurnAbort = null;
         this.isSilencePromptInFlight = false;
       }
       return "hung_up";
@@ -2925,6 +2963,11 @@ export class CallSessionCore {
     const askedHowAboutYou =
       this.smallTalkTurns > 0 || /\b(how\s+about\s+you|how'?s\s+your\s+day)\b/i.test(this.lastSpokenReply);
     const askedForNameNow = /\bname\b/i.test(this.lastSpokenReply);
+    const pendingForSmallTalk = this.orderTools?.getPendingItemSelection();
+    const cartActiveForSmallTalk =
+      Boolean(pendingForSmallTalk) ||
+      (this.orderTools?.getCart().items.length ?? 0) > 0 ||
+      (this.orderTools?.getQueuedItemRequests().length ?? 0) > 0;
     if (
       this.consecutiveLlmFailureTurns === 0 &&
       !this.orderTools?.isAwaitingReadbackConfirmation() &&
@@ -2947,7 +2990,7 @@ export class CallSessionCore {
         this.smallTalkTurns++;
         await recordAndSpeakSimpleReply(reply);
         return;
-      } else if (smallTalkKind) {
+      } else if (smallTalkKind && !(smallTalkKind === "weather" && cartActiveForSmallTalk)) {
         const pendingNow = this.orderTools?.getPendingItemSelection();
         const midOrder =
           Boolean(pendingNow) ||
@@ -3224,11 +3267,16 @@ export class CallSessionCore {
     }
 
     // Name capture: never answer a fragment or a bad guess with a menu list.
+    const nameCaptureBypass =
+      CALLER_MENU_QUESTION_REGEX.test(redactedText) ||
+      /\b(add|remove|change|switch|total|price|cost|how\s+much)\b/i.test(redactedText) ||
+      this.hasStrongMenuItemMatch(redactedText);
     if (
       this.orderTools &&
       this.isAwaitingSpokenName() &&
       !isExplicitCancelOrHangup(redactedText) &&
-      !HUMAN_TRANSFER_REGEX.test(redactedText)
+      !HUMAN_TRANSFER_REGEX.test(redactedText) &&
+      !nameCaptureBypass
     ) {
       const nameReply = await this.handleNameCaptureTurn(redactedText, callerSeq);
       await recordAndSpeakSimpleReply(nameReply.line, nameReply.toolLog);

@@ -59,6 +59,10 @@ function canonicalizeForDedup(value: unknown): unknown {
 }
 
 const PLACEHOLDER_TOOL_STRINGS = new Set(["", "null", "undefined", "none", "n/a", "na", "nil"]);
+/** `first_name` keeps real names such as "Na" / "Nil"; other unused-name placeholders still strip. */
+const FIRST_NAME_PLACEHOLDER_STRINGS = new Set(["", "null", "undefined", "none", "n/a"]);
+/** Modifier option names may legitimately be "None"; other placeholders still strip. */
+const MODIFIER_PLACEHOLDER_STRINGS = new Set(["", "null", "undefined", "n/a", "na", "nil"]);
 
 /**
  * True when a string value is an LLM placeholder for an unused argument ("", "none", "null",
@@ -70,6 +74,19 @@ export function isPlaceholderToolString(value: unknown): boolean {
   return PLACEHOLDER_TOOL_STRINGS.has(value.trim().toLowerCase());
 }
 
+/** True when a modifier token is an unused-argument placeholder, keeping a real "None" option. */
+export function isPlaceholderModifierString(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== "string") return false;
+  return MODIFIER_PLACEHOLDER_STRINGS.has(value.trim().toLowerCase());
+}
+
+function placeholderSetForKey(key: string): Set<string> {
+  if (key === "first_name") return FIRST_NAME_PLACEHOLDER_STRINGS;
+  if (key === "modifiers") return MODIFIER_PLACEHOLDER_STRINGS;
+  return PLACEHOLDER_TOOL_STRINGS;
+}
+
 function normalizeScalarArg(key: string, value: unknown): unknown {
   if (value === null || value === undefined) return null;
 
@@ -77,7 +94,7 @@ function normalizeScalarArg(key: string, value: unknown): unknown {
     const trimmed = value.trim();
     const lower = trimmed.toLowerCase();
     if (key === "modifiers") {
-      if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) {
+      if (!trimmed || MODIFIER_PLACEHOLDER_STRINGS.has(lower) || lower === "none") {
         return [];
       }
       if (trimmed.startsWith("[")) {
@@ -92,7 +109,7 @@ function normalizeScalarArg(key: string, value: unknown): unknown {
       }
       return [trimmed];
     }
-    if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) {
+    if (!trimmed || placeholderSetForKey(key).has(lower)) {
       return null;
     }
     if (BOOLEAN_TOOL_ARG_KEYS.has(key)) {
@@ -133,7 +150,7 @@ function normalizeModifiersArg(items: unknown[]): unknown[] {
     if (typeof item === "string") {
       const trimmed = item.trim();
       const lower = trimmed.toLowerCase();
-      if (!trimmed || PLACEHOLDER_TOOL_STRINGS.has(lower)) continue;
+      if (!trimmed || MODIFIER_PLACEHOLDER_STRINGS.has(lower)) continue;
       result.push(trimmed);
     } else if (typeof item === "object" && !Array.isArray(item)) {
       const normalizedObj = normalizeToolArguments(item);
