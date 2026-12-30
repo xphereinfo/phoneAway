@@ -1,0 +1,1567 @@
+{
+  "schema": "menu.v1",
+  "version": 1,
+  "restaurantId": "44444444-4444-4444-8444-444444444444",
+  "restaurantName": "Desi Wok",
+  "currency": "USD",
+  "taxRateBps": 600,
+  "publishedAt": "2026-12-30T04:41:50Z",
+  "categories": [
+    {
+      "id": "cat-appetizers-veg",
+      "name": "Appetizers (Veg)",
+      "sortOrder": 1
+    },
+    {
+      "id": "cat-soups-veg",
+      "name": "Soups (Veg)",
+      "sortOrder": 2
+    },
+    {
+      "id": "cat-rice-veg",
+      "name": "Rice (Veg)",
+      "sortOrder": 3
+    },
+    {
+      "id": "cat-drinks",
+      "name": "Drinks",
+      "sortOrder": 4
+    },
+    {
+      "id": "cat-hakka-noodles-veg",
+      "name": "Hakka Noodles (Veg)",
+      "sortOrder": 5
+    },
+    {
+      "id": "cat-soup-chicken",
+      "name": "Soup (Chicken)",
+      "sortOrder": 6
+    },
+    {
+      "id": "cat-appetizers-non-veg",
+      "name": "Appetizers (Non-Veg)",
+      "sortOrder": 7
+    },
+    {
+      "id": "cat-rice-egg",
+      "name": "Rice (Egg)",
+      "sortOrder": 8
+    },
+    {
+      "id": "cat-rice-chicken",
+      "name": "Rice (Chicken)",
+      "sortOrder": 9
+    },
+    {
+      "id": "cat-noodles-egg",
+      "name": "Noodles (Egg)",
+      "sortOrder": 10
+    },
+    {
+      "id": "cat-noodles-chicken",
+      "name": "Noodles (Chicken)",
+      "sortOrder": 11
+    },
+    {
+      "id": "cat-combo-meals",
+      "name": "Combo Meals",
+      "sortOrder": 12
+    }
+  ],
+  "modifierGroups": [
+    {
+      "id": "mg-temperature",
+      "name": "Temperature",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-temperature-mild",
+          "name": "Mild",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-temperature-medium",
+          "name": "Medium",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-temperature-spicy",
+          "name": "Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-temperature-indian-spicy",
+          "name": "Indian Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-modify",
+      "name": "Modify",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-modify-dry",
+          "name": "Dry",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-modify-gravy",
+          "name": "Gravy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-modify-2",
+      "name": "Modify",
+      "min": 0,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-modify-add-paneer",
+          "name": "Add Paneer",
+          "priceCents": 100,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-white-rice",
+      "name": "White Rice",
+      "min": 0,
+      "max": 2,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-white-rice-12oz",
+          "name": "12oz",
+          "priceCents": 499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-white-rice-16oz",
+          "name": "16oz",
+          "priceCents": 599,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-add-manchurian",
+      "name": "Add Manchurian",
+      "min": 0,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-add-manchurian-add-manchurian",
+          "name": "Add Manchurian",
+          "priceCents": 100,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-protien-choice",
+      "name": "Protien Choice",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-protien-choice-chicken",
+          "name": "Chicken",
+          "priceCents": 200,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-protien-choice-veg",
+          "name": "Veg",
+          "priceCents": 0,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "vegetable"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mg-protein-choice",
+      "name": "Protein Choice",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-protein-choice-chicken",
+          "name": "Chicken",
+          "priceCents": 800,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-protein-choice-veg",
+          "name": "Veg",
+          "priceCents": 0,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "vegetable"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mg-protien-choice-2",
+      "name": "Protien Choice",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-protien-choice-chicken",
+          "name": "Chicken",
+          "priceCents": 400,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-protien-choice-veg",
+          "name": "Veg",
+          "priceCents": 0,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "vegetable"
+          ]
+        }
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "item-veg-samosa-2pcs",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Veg Samosa (2pcs)",
+      "description": "Crispy pastry filled with spiced potato filling.",
+      "priceCents": 499,
+      "modifierGroupIds": [
+        "mg-temperature"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "veg samosa",
+        "vegetable samosa"
+      ]
+    },
+    {
+      "id": "item-veg-spring-roll",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Veg Spring Roll",
+      "description": "Crunchy rolls stuffed with seasoned vegetables.",
+      "priceCents": 699,
+      "modifierGroupIds": [
+        "mg-temperature"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable spring roll"
+      ]
+    },
+    {
+      "id": "item-veg-manchurian",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Veg Manchurian",
+      "description": "Crispy vegetable balls tossed in spicy Manchurian sauce.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-modify-2",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable manchurian"
+      ]
+    },
+    {
+      "id": "item-paneer-manchurian",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Paneer Manchurian",
+      "description": "Fried paneer cubes coated in tangy Indo-Chinese sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-baby-corn-manchurian",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Baby corn Manchurian",
+      "description": "Crispy baby corn tossed in bold Manchurian flavors.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "babycorn manchurian"
+      ]
+    },
+    {
+      "id": "item-gobi-manchurian",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Gobi Manchurian",
+      "description": "Crispy cauliflower tossed in spicy sauce.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "cauliflower manchurian"
+      ]
+    },
+    {
+      "id": "item-chilli-paneer",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Chilli Paneer",
+      "description": "Golden-fried paneer cubes with onions and bell pepper in spicy tangy sauce",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili paneer"
+      ]
+    },
+    {
+      "id": "item-chilli-babycorn",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Chilli Babycorn",
+      "description": "Crispy Babycorn tossed with onion and bell pepper in sweet and tangy sauce.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili babycorn",
+        "chilli baby corn",
+        "chili baby corn"
+      ]
+    },
+    {
+      "id": "item-chilli-gobi",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Chilli Gobi",
+      "description": "Crispy cauliflower tossed in spicy sauce with onion and bell peppers",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili gobi",
+        "chilli cauliflower",
+        "chili cauliflower"
+      ]
+    },
+    {
+      "id": "item-chilli-momos",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Chilli Momos",
+      "description": "Steamed dumplings tossed in spicy chili sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili momos",
+        "chilli momo",
+        "chili momo"
+      ]
+    },
+    {
+      "id": "item-rice-16oz",
+      "categoryId": "cat-appetizers-veg",
+      "name": "Rice 16oz",
+      "description": "Rice 16oz.",
+      "priceCents": 599,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-veg-hot-and-sour-soup",
+      "categoryId": "cat-soups-veg",
+      "name": "Veg Hot and Sour soup",
+      "description": "A vibrant mix of fresh vegetables in a spicy and tangy broth, delivering the perfect balance of heat and sourness.",
+      "priceCents": 499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable hot and sour soup"
+      ]
+    },
+    {
+      "id": "item-veg-manchow-soup",
+      "categoryId": "cat-soups-veg",
+      "name": "Veg Manchow Soup",
+      "description": "Flavorful vegetable soup with garlic, soy, and crispy noodle topping.",
+      "priceCents": 599,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable manchow soup"
+      ]
+    },
+    {
+      "id": "item-veg-sweet-corn-soup",
+      "categoryId": "cat-soups-veg",
+      "name": "Veg Sweet Corn Soup",
+      "description": "Smooth and comforting soup made with sweet corn and mild seasoning.",
+      "priceCents": 499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable sweet corn soup"
+      ]
+    },
+    {
+      "id": "item-veg-fried-rice",
+      "categoryId": "cat-rice-veg",
+      "name": "Veg Fried Rice",
+      "description": "Basmati rice stir-fried with vegetables and light seasoning.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vegetable fried rice"
+      ]
+    },
+    {
+      "id": "item-street-style-veg-fried-rice",
+      "categoryId": "cat-rice-veg",
+      "name": "Street Style Veg fried rice",
+      "description": "Desi-style fried rice with bold spices and flavors.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "street style vegetable fried rice"
+      ]
+    },
+    {
+      "id": "item-szechwan-veg-fried-rice",
+      "categoryId": "cat-rice-veg",
+      "name": "Szechwan Veg Fried Rice",
+      "description": "Spicy fried rice tossed in Schezwan sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan veg fried rice",
+        "schezwan veg fried rice",
+        "szechwan vegetable fried rice",
+        "sichuan vegetable fried rice",
+        "schezwan vegetable fried rice"
+      ]
+    },
+    {
+      "id": "item-chilli-garlic-veg-fried-rice",
+      "categoryId": "cat-rice-veg",
+      "name": "Chilli Garlic Veg fried rice",
+      "description": "Garlicky fried rice with chili heat.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili garlic veg fried rice",
+        "chilli garlic vegetable fried rice",
+        "chili garlic vegetable fried rice"
+      ]
+    },
+    {
+      "id": "item-curry-veg-fried-rice",
+      "categoryId": "cat-rice-veg",
+      "name": "Curry Veg fried rice",
+      "description": "Flavorful fried rice with curry spices.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "curry vegetable fried rice"
+      ]
+    },
+    {
+      "id": "item-white-rice-12-oz",
+      "categoryId": "cat-rice-veg",
+      "name": "White Rice 12 oz",
+      "description": "Steamed to perfection, this 12oz serving of white rice boasts a fluffy texture and a neutral flavor, making it a versatile addition to any meal.",
+      "priceCents": 499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-coke",
+      "categoryId": "cat-drinks",
+      "name": "Coke",
+      "description": "Coke.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "coca cola"
+      ]
+    },
+    {
+      "id": "item-fanta",
+      "categoryId": "cat-drinks",
+      "name": "Fanta",
+      "description": "Fanta.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-sprite",
+      "categoryId": "cat-drinks",
+      "name": "Sprite",
+      "description": "Sprite.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-mountain-dew",
+      "categoryId": "cat-drinks",
+      "name": "Mountain Dew",
+      "description": "Mountain Dew.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-veg-hakka-noodles",
+      "categoryId": "cat-hakka-noodles-veg",
+      "name": "Veg Hakka Noodles",
+      "description": "Stir-fried noodles with fresh vegetables and classic Indo-Chinese seasoning.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "veg haka noodles",
+        "vegetable hakka noodles",
+        "vegetable haka noodles"
+      ]
+    },
+    {
+      "id": "item-street-style-veg-hakka-noodles",
+      "categoryId": "cat-hakka-noodles-veg",
+      "name": "Street Style Veg Hakka Noodles",
+      "description": "Desi street-style noodles with extra spice and bold masala flavor.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "street style veg haka noodles",
+        "street style vegetable hakka noodles",
+        "street style vegetable haka noodles"
+      ]
+    },
+    {
+      "id": "item-szechwan-veg-hakka-noodles",
+      "categoryId": "cat-hakka-noodles-veg",
+      "name": "Szechwan Veg Hakka Noodles",
+      "description": "Spicy noodles tossed in fiery Schezwan sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan veg hakka noodles",
+        "schezwan veg hakka noodles",
+        "szechwan veg haka noodles",
+        "sichuan veg haka noodles",
+        "schezwan veg haka noodles",
+        "szechwan vegetable hakka noodles",
+        "sichuan vegetable hakka noodles",
+        "schezwan vegetable hakka noodles",
+        "szechwan vegetable haka noodles",
+        "sichuan vegetable haka noodles",
+        "schezwan vegetable haka noodles"
+      ]
+    },
+    {
+      "id": "item-veg-chilli-garlic-hakka-noodles",
+      "categoryId": "cat-hakka-noodles-veg",
+      "name": "Veg Chilli Garlic Hakka Noodles",
+      "description": "Garlicky noodles with chili heat and rich flavor.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "veg chili garlic hakka noodles",
+        "veg chilli garlic haka noodles",
+        "veg chili garlic haka noodles",
+        "vegetable chilli garlic hakka noodles",
+        "vegetable chili garlic hakka noodles",
+        "vegetable chilli garlic haka noodles",
+        "vegetable chili garlic haka noodles"
+      ]
+    },
+    {
+      "id": "item-curry-veg-hakka-noodles",
+      "categoryId": "cat-hakka-noodles-veg",
+      "name": "Curry Veg Hakka Noodles",
+      "description": "Unique curry-flavored noodles with aromatic spices.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [
+        "vegetarian"
+      ],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "curry veg haka noodles",
+        "curry vegetable hakka noodles",
+        "curry vegetable haka noodles"
+      ]
+    },
+    {
+      "id": "item-chicken-hot-and-sour-soup",
+      "categoryId": "cat-soup-chicken",
+      "name": "Chicken Hot and sour soup",
+      "description": "A bold mix of chicken, spices, and tangy flavors with a spicy kick.",
+      "priceCents": 599,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-manchow-soup",
+      "categoryId": "cat-soup-chicken",
+      "name": "Chicken Manchow Soup",
+      "description": "Savory chicken soup with garlic, vegetables, and crispy noodles.",
+      "priceCents": 699,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-sweet-corn-soup",
+      "categoryId": "cat-soup-chicken",
+      "name": "Chicken Sweet corn Soup",
+      "description": "Rich and creamy soup made with chicken and sweet corn.",
+      "priceCents": 599,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-kung-pao",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Chicken Kung Pao",
+      "description": "Spicy stir-fried chicken with peanuts and vegetables.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-manchurian",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Chicken Manchurian",
+      "description": "Juicy chicken balls tossed in rich Manchurian sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chilli-chicken",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Chilli Chicken",
+      "description": "Crispy chicken with peppers and spicy chili sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili chicken"
+      ]
+    },
+    {
+      "id": "item-chilli-egg",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Chilli Egg",
+      "description": "Crispy battered Egg with peppers and spicy chili sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili egg"
+      ]
+    },
+    {
+      "id": "item-dragon-chicken",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Dragon Chicken",
+      "description": "Sweet, spicy, and crispy chicken in signature sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-egg-manchurian",
+      "categoryId": "cat-appetizers-non-veg",
+      "name": "Egg Manchurian",
+      "description": "Crispy coated Egg tossed in spicy Manchurian sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chilli-garlic-egg-fried-rice",
+      "categoryId": "cat-rice-egg",
+      "name": "Chilli Garlic Egg Fried Rice",
+      "description": "Garlic and chili flavored egg fried rice.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili garlic egg fried rice"
+      ]
+    },
+    {
+      "id": "item-curry-egg-fried-rice",
+      "categoryId": "cat-rice-egg",
+      "name": "Curry Egg Fried Rice",
+      "description": "Aromatic curry-style fried rice with egg.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-egg-fried-rice",
+      "categoryId": "cat-rice-egg",
+      "name": "Egg Fried Rice",
+      "description": "Basmati rice stir-fried with scrambled eggs and seasoning.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-szechwan-egg-fried-rice",
+      "categoryId": "cat-rice-egg",
+      "name": "Szechwan Egg Fried Rice",
+      "description": "Egg fried rice tossed in spicy Schezwan sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan egg fried rice",
+        "schezwan egg fried rice"
+      ]
+    },
+    {
+      "id": "item-street-style-egg-fried-rice",
+      "categoryId": "cat-rice-egg",
+      "name": "Street Style Egg Fried Rice",
+      "description": "Spicy street-style rice with egg and bold flavors.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-chilli-garlic-fried-rice",
+      "categoryId": "cat-rice-chicken",
+      "name": "Chicken Chilli Garlic Fried Rice",
+      "description": "Chicken fried rice with garlic and chili flavor.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chicken chili garlic fried rice"
+      ]
+    },
+    {
+      "id": "item-chicken-curry-fried-rice",
+      "categoryId": "cat-rice-chicken",
+      "name": "Chicken Curry Fried Rice",
+      "description": "Rich curry-style fried rice with chicken",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-fried-rice",
+      "categoryId": "cat-rice-chicken",
+      "name": "Chicken Fried Rice",
+      "description": "Classic fried rice with tender chicken and vegetables.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-szechwan-chicken-fried-rice",
+      "categoryId": "cat-rice-chicken",
+      "name": "Szechwan Chicken Fried Rice",
+      "description": "Spicy fried rice with chicken and Schezwan sauce.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan chicken fried rice",
+        "schezwan chicken fried rice"
+      ]
+    },
+    {
+      "id": "item-street-style-chicken-fried-rice",
+      "categoryId": "cat-rice-chicken",
+      "name": "Street Style Chicken Fried Rice",
+      "description": "Bold desi-style fried rice with chicken and spices.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chilli-garlic-egg-hakka-noodles",
+      "categoryId": "cat-noodles-egg",
+      "name": "Chilli Garlic Egg Hakka Noodles",
+      "description": "Egg noodles with garlic and chili flavor.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili garlic egg hakka noodles",
+        "chilli garlic egg haka noodles",
+        "chili garlic egg haka noodles"
+      ]
+    },
+    {
+      "id": "item-curry-egg-hakka-noodles",
+      "categoryId": "cat-noodles-egg",
+      "name": "Curry Egg Hakka Noodles",
+      "description": "Flavorful noodles with egg and curry spices.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "curry egg haka noodles"
+      ]
+    },
+    {
+      "id": "item-egg-hakka-noodles",
+      "categoryId": "cat-noodles-egg",
+      "name": "Egg Hakka Noodles",
+      "description": "Classic noodles with scrambled egg and vegetables.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "egg haka noodles"
+      ]
+    },
+    {
+      "id": "item-street-style-egg-hakka-noodles",
+      "categoryId": "cat-noodles-egg",
+      "name": "Street Style Egg Hakka Noodles",
+      "description": "Spicy street-style noodles with egg and bold masala.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "street style egg haka noodles"
+      ]
+    },
+    {
+      "id": "item-szechwan-egg-hakka-noodles",
+      "categoryId": "cat-noodles-egg",
+      "name": "Szechwan Egg Hakka Noodles",
+      "description": "Egg noodles tossed in spicy Schezwan sauce.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan egg hakka noodles",
+        "schezwan egg hakka noodles",
+        "szechwan egg haka noodles",
+        "sichuan egg haka noodles",
+        "schezwan egg haka noodles"
+      ]
+    },
+    {
+      "id": "item-chicken-hakka-noodles",
+      "categoryId": "cat-noodles-chicken",
+      "name": "Chicken Hakka Noodles",
+      "description": "Wok-tossed noodles with tender chicken and vegetables.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chicken haka noodles"
+      ]
+    },
+    {
+      "id": "item-chilli-garlic-chicken-hakka-noodles",
+      "categoryId": "cat-noodles-chicken",
+      "name": "Chilli Garlic Chicken Hakka Noodles",
+      "description": "Chicken noodles with garlic and chili punch.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chili garlic chicken hakka noodles",
+        "chilli garlic chicken haka noodles",
+        "chili garlic chicken haka noodles"
+      ]
+    },
+    {
+      "id": "item-curry-chicken-hakka-noodles",
+      "categoryId": "cat-noodles-chicken",
+      "name": "Curry Chicken Hakka Noodles",
+      "description": "Rich curry-style chicken noodles with aromatic spices.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "curry chicken haka noodles"
+      ]
+    },
+    {
+      "id": "item-street-style-chicken-hakka-noodles",
+      "categoryId": "cat-noodles-chicken",
+      "name": "Street Style Chicken Hakka Noodles",
+      "description": "Desi-style spicy noodles with chicken and bold seasoning.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "street style chicken haka noodles"
+      ]
+    },
+    {
+      "id": "item-szechwan-chicken-hakka-noodles",
+      "categoryId": "cat-noodles-chicken",
+      "name": "Szechwan Chicken Hakka Noodles",
+      "description": "Spicy chicken noodles with fiery Schezwan flavor.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-temperature",
+        "mg-modify-2",
+        "mg-add-manchurian"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sichuan chicken hakka noodles",
+        "schezwan chicken hakka noodles",
+        "szechwan chicken haka noodles",
+        "sichuan chicken haka noodles",
+        "schezwan chicken haka noodles"
+      ]
+    },
+    {
+      "id": "item-solo-combo",
+      "categoryId": "cat-combo-meals",
+      "name": "Solo Combo",
+      "description": "1 Veg Noodles or Veg Fried Rice 1 Veg Soup 1 Drink",
+      "priceCents": 1699,
+      "modifierGroupIds": [
+        "mg-protien-choice",
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-family-combo",
+      "categoryId": "cat-combo-meals",
+      "name": "Family Combo",
+      "description": "3 Veg Noodles or Veg Fried Rice 2 Veg Appetizer 4 Drinks",
+      "priceCents": 6599,
+      "modifierGroupIds": [
+        "mg-protein-choice",
+        "mg-temperature"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-friends-combo",
+      "categoryId": "cat-combo-meals",
+      "name": "Friends Combo",
+      "description": "2 Veg Noodles or Veg Fried Rice 1 Veg Appetizer 2 Drinks",
+      "priceCents": 3999,
+      "modifierGroupIds": [
+        "mg-protien-choice-2",
+        "mg-temperature",
+        "mg-white-rice"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    }
+  ]
+}

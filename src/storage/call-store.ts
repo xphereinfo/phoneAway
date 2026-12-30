@@ -1,3 +1,4 @@
+import type { InboundRoute } from "../adapters/catalog-source.js";
 import type {
   CallOutcome,
   CallRecord,
@@ -67,6 +68,7 @@ export interface UpsertCallTurnReviewInput {
  */
 export interface CallStore {
   lookupRestaurantByNumber(e164: string): Promise<RestaurantLookupResult | null>;
+  lookupInboundRoute?(e164: string): Promise<InboundRoute | null>;
   getRestaurantById(restaurantId: string): Promise<Restaurant | null>;
   getDailyNeurons(restaurantId: string, utcDate: string): Promise<number>;
   recordBenchmarkUsage(
@@ -262,7 +264,9 @@ export class D1KvCallStore implements CallStore {
     const kvKey = `num:${e164}`;
     const cached = await this.kv.get(kvKey, "json");
     if (cached && typeof cached === "object" && "restaurant" in cached && "phoneNumber" in cached) {
-      return cached as RestaurantLookupResult;
+      const cachedResult = cached as RestaurantLookupResult;
+      if (cachedResult.phoneNumber.routingMode === "picker") return null;
+      return cachedResult;
     }
 
     // Authoritative lookup in D1 among active rows (active_to IS NULL)
@@ -275,7 +279,8 @@ export class D1KvCallStore implements CallStore {
            p.id AS pn_id, p.e164 AS pn_e164, p.provider AS pn_provider,
            p.provider_sid AS pn_provider_sid, p.mode AS pn_mode,
            p.published_e164 AS pn_published_e164, p.active_from AS pn_active_from,
-           p.active_to AS pn_active_to
+           p.active_to AS pn_active_to, p.routing_mode AS pn_routing_mode,
+           p.picker_group_id AS pn_picker_group_id
          FROM phone_number p
          INNER JOIN restaurant r ON r.id = p.restaurant_id
          WHERE p.e164 = ? AND p.active_to IS NULL
@@ -292,10 +297,13 @@ export class D1KvCallStore implements CallStore {
           pn_published_e164: string | null;
           pn_active_from: string;
           pn_active_to: string | null;
+          pn_routing_mode: string | null;
+          pn_picker_group_id: string | null;
         }
       >();
 
     if (!row) return null;
+    if (row.pn_routing_mode === "picker") return null;
 
     const result: RestaurantLookupResult = {
       restaurant: mapRestaurantRow(row),
@@ -309,6 +317,8 @@ export class D1KvCallStore implements CallStore {
         publishedE164: row.pn_published_e164,
         activeFrom: row.pn_active_from,
         activeTo: row.pn_active_to,
+        routingMode: "direct",
+        pickerGroupId: row.pn_picker_group_id,
       },
     };
 

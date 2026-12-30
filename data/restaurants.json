@@ -1,0 +1,209 @@
+{
+  "restaurants": [
+    {
+      "restaurantId": "11111111-1111-4111-8111-111111111111",
+      "name": "Cedar & Spice Kitchen",
+      "spokenName": "Cedar Spice Kitchen",
+      "ivrDigit": "1",
+      "menuFile": "data/menus/test-restaurant-menu.v1.json",
+      "timezone": "America/New_York",
+      "prepMinutes": 20,
+      "maxOrderCents": 25000,
+      "hours": {
+        "sun": [
+          {
+            "open": "12:00",
+            "close": "20:00",
+            "lastOrderCutoffMinutes": 20
+          }
+        ],
+        "mon": [],
+        "tue": [
+          {
+            "open": "11:00",
+            "close": "21:30",
+            "lastOrderCutoffMinutes": 15
+          }
+        ],
+        "wed": [
+          {
+            "open": "11:00",
+            "close": "21:30",
+            "lastOrderCutoffMinutes": 15
+          }
+        ],
+        "thu": [
+          {
+            "open": "11:00",
+            "close": "21:30",
+            "lastOrderCutoffMinutes": 15
+          }
+        ],
+        "fri": [
+          {
+            "open": "11:00",
+            "close": "22:30",
+            "lastOrderCutoffMinutes": 15
+          }
+        ],
+        "sat": [
+          {
+            "open": "11:00",
+            "close": "22:30",
+            "lastOrderCutoffMinutes": 15
+          }
+        ]
+      },
+      "aliases": [
+        "cedar spice kitchen",
+        "cedar and spice kitchen",
+        "cedar & spice kitchen",
+        "cedar spice",
+        "cedar"
+      ]
+    },
+    {
+      "restaurantId": "33333333-3333-4333-8333-333333333333",
+      "name": "Kabab Hut",
+      "spokenName": "Kabab Hut",
+      "ivrDigit": "2",
+      "menuFile": "data/menus/kabab-hut-menu.v1.json",
+      "timezone": "America/New_York",
+      "prepMinutes": 45,
+      "maxOrderCents": 25000,
+      "hours": {
+        "sun": [
+          {
+            "open": "11:00",
+            "close": "21:30"
+          }
+        ],
+        "mon": [
+          {
+            "open": "11:00",
+            "close": "21:00"
+          }
+        ],
+        "tue": [
+          {
+            "open": "11:00",
+            "close": "21:00"
+          }
+        ],
+        "wed": [
+          {
+            "open": "11:00",
+            "close": "21:00"
+          }
+        ],
+        "thu": [
+          {
+            "open": "11:00",
+            "close": "21:00"
+          }
+        ],
+        "fri": [
+          {
+            "open": "11:00",
+            "close": "21:30"
+          }
+        ],
+        "sat": [
+          {
+            "open": "11:00",
+            "close": "21:30"
+          }
+        ]
+      },
+      "aliases": [
+        "kabab hut",
+        "kebab hut",
+        "kabob hut",
+        "the kabab hut"
+      ]
+    },
+    {
+      "restaurantId": "44444444-4444-4444-8444-444444444444",
+      "name": "Desi Wok",
+      "spokenName": "Desi Wok",
+      "ivrDigit": "3",
+      "menuFile": "data/menus/desi-wok-menu.v1.json",
+      "timezone": "America/New_York",
+      "prepMinutes": 35,
+      "maxOrderCents": 25000,
+      "hours": {
+        "sun": [
+          {
+            "open": "00:00",
+            "close": "02:00"
+          }
+        ],
+        "mon": [
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ],
+        "tue": [
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ],
+        "wed": [
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ],
+        "thu": [
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ],
+        "fri": [
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ],
+        "sat": [
+          {
+            "open": "00:00",
+            "close": "02:00"
+          },
+          {
+            "open": "13:00",
+            "close": "23:59"
+          }
+        ]
+      },
+      "aliases": [
+        "desi wok",
+        "the desi wok",
+        "desi walk"
+      ]
+    }
+  ],
+  "pickerGroups": [
+    {
+      "id": "55555555-5555-4555-8555-555555555555",
+      "name": "staging-three-restaurant-picker",
+      "options": [
+        {
+          "digit": "1",
+          "restaurantId": "11111111-1111-4111-8111-111111111111"
+        },
+        {
+          "digit": "2",
+          "restaurantId": "33333333-3333-4333-8333-333333333333"
+        },
+        {
+          "digit": "3",
+          "restaurantId": "44444444-4444-4444-8444-444444444444"
+        }
+      ]
+    }
+  ]
+}

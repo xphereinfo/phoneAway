@@ -1,4 +1,5 @@
 import type { WorkersAiRunner } from "./adapters/flux-stt.js";
+import { D1KvCatalogSource } from "./adapters/kv-catalog-source.js";
 import { KvD1MenuSourceAdapter } from "./adapters/kv-menu-source.js";
 import { TwilioTelephonyAdapter } from "./adapters/twilio-telephony.js";
 import { createConfiguredLlmAdapter } from "./adapters/llm-router.js";
@@ -20,6 +21,7 @@ export default {
     const telephony = new TwilioTelephonyAdapter();
     const store = new D1KvCallStore(env.DB, env.KV, env.R2);
     const menuSource = new KvD1MenuSourceAdapter(env.KV, env.DB, env.R2);
+    const catalog = new D1KvCatalogSource(env.DB, env.KV, store, menuSource);
     const llm = createConfiguredLlmAdapter(env, env.AI as unknown as WorkersAiRunner);
 
     const streamTokenSecret = env.STREAM_TOKEN_SECRET ?? "";
@@ -43,6 +45,7 @@ export default {
       adminToken: env.ADMIN_TOKEN,
       llm,
       menuSource,
+      catalog,
       forwardToCallSession: async (callSid: string, forwardedReq: Request) => {
         const id = env.CALL_SESSION.idFromName(callSid);
         const stub = env.CALL_SESSION.get(id);

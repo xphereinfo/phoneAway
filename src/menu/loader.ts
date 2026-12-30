@@ -20,6 +20,7 @@ export interface SeedStagingOptions {
   prepMinutes?: number;
   maxOrderCents?: number;
   hours?: WeeklyHours;
+  restaurantName?: string;
   transferE164?: string | null;
   twilioNumberE164?: string | null;
   twilioNumberSid?: string | null;
@@ -78,7 +79,7 @@ export async function buildStagingSeedPlan(options: SeedStagingOptions): Promise
 
   const restaurant: Restaurant = {
     id: menu.restaurantId,
-    name: menu.restaurantName,
+    name: options.restaurantName ?? menu.restaurantName,
     status: "test",
     timezone: options.timezone ?? "America/New_York",
     taxRateBps: menu.taxRateBps,

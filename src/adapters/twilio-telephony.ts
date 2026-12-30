@@ -126,6 +126,23 @@ export class TwilioTelephonyAdapter implements TelephonyAdapter {
     return twimlResponse(`<Say>${escapeXml(message)}</Say><Hangup/>`);
   }
 
+  gatherSpeechAndDtmf(options: {
+    prompt: string;
+    actionUrl: string;
+    hints?: string;
+    timeoutSeconds?: number;
+  }): Response {
+    const timeout = options.timeoutSeconds ?? 5;
+    const hints = options.hints
+      ? ` hints="${escapeXml(options.hints)}"`
+      : "";
+    return twimlResponse(
+      `<Gather input="dtmf speech" numDigits="1" timeout="${timeout}" speechTimeout="auto" bargeIn="true" action="${escapeXml(options.actionUrl)}" method="POST"${hints}>` +
+        `<Say>${escapeXml(options.prompt)}</Say>` +
+        `</Gather>`
+    );
+  }
+
   transfer(toE164: string, announcement?: string): Response {
     const say = announcement ? `<Say>${escapeXml(announcement)}</Say>` : "";
     return twimlResponse(`${say}<Dial>${escapeXml(toE164)}</Dial>`);

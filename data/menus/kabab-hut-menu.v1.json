@@ -1,0 +1,3675 @@
+{
+  "schema": "menu.v1",
+  "version": 1,
+  "restaurantId": "33333333-3333-4333-8333-333333333333",
+  "restaurantName": "Kabab Hut",
+  "currency": "USD",
+  "taxRateBps": 600,
+  "publishedAt": "2026-12-30T04:41:50Z",
+  "categories": [
+    {
+      "id": "cat-kabab-hut-special",
+      "name": "Kabab Hut Special",
+      "sortOrder": 1
+    },
+    {
+      "id": "cat-sea-food",
+      "name": "Sea Food",
+      "sortOrder": 2
+    },
+    {
+      "id": "cat-curry-and-korai",
+      "name": "Curry & Korai",
+      "sortOrder": 3
+    },
+    {
+      "id": "cat-biryani",
+      "name": "Biryani",
+      "sortOrder": 4
+    },
+    {
+      "id": "cat-kabab-platter",
+      "name": "Kabab Platter",
+      "sortOrder": 5
+    },
+    {
+      "id": "cat-appetizers",
+      "name": "Appetizers",
+      "sortOrder": 6
+    },
+    {
+      "id": "cat-bread",
+      "name": "Bread",
+      "sortOrder": 7
+    },
+    {
+      "id": "cat-entree",
+      "name": "Entree",
+      "sortOrder": 8
+    },
+    {
+      "id": "cat-vegetarian",
+      "name": "Vegetarian",
+      "sortOrder": 9
+    },
+    {
+      "id": "cat-sides",
+      "name": "Sides",
+      "sortOrder": 10
+    },
+    {
+      "id": "cat-kids",
+      "name": "Kids",
+      "sortOrder": 11
+    },
+    {
+      "id": "cat-desserts",
+      "name": "Desserts",
+      "sortOrder": 12
+    },
+    {
+      "id": "cat-drinks",
+      "name": "Drinks",
+      "sortOrder": 13
+    },
+    {
+      "id": "cat-sweets",
+      "name": "Sweets",
+      "sortOrder": 14
+    }
+  ],
+  "modifierGroups": [
+    {
+      "id": "mg-how-spicy",
+      "name": "How Spicy",
+      "min": 0,
+      "max": 6,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-how-spicy-default",
+          "name": "Default",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-mild-spicy",
+          "name": "Mild Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-medium-spicy",
+          "name": "Medium Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-spicy",
+          "name": "Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-extra-spicy",
+          "name": "Extra Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-super-indian-spicy",
+          "name": "Super Indian Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-choose-bread",
+      "name": "Choose Bread",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [
+        "opt-choose-bread-naan"
+      ],
+      "options": [
+        {
+          "id": "opt-choose-bread-naan",
+          "name": "Naan",
+          "priceCents": 0,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "nan",
+            "plain naan"
+          ]
+        },
+        {
+          "id": "opt-choose-bread-extra-naan",
+          "name": "Extra Naan",
+          "priceCents": 189,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-garlic-naan",
+          "name": "Garlic Naan",
+          "priceCents": 200,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-aloo-naan-potato",
+          "name": "Aloo Naan (Potato)",
+          "priceCents": 200,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-cheese-naan",
+          "name": "Cheese Naan",
+          "priceCents": 200,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-onion-naan",
+          "name": "Onion Naan",
+          "priceCents": 200,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-bathura-fried-naan",
+          "name": "Bathura (Fried Naan)",
+          "priceCents": 100,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-no-naan",
+          "name": "No Naan",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-bread-puri-2pcs",
+          "name": "Puri(2pcs)",
+          "priceCents": 100,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "puri"
+          ]
+        },
+        {
+          "id": "opt-choose-bread-paratha",
+          "name": "Paratha",
+          "priceCents": 100,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "parotta"
+          ]
+        },
+        {
+          "id": "opt-choose-bread-keema-naan",
+          "name": "Keema Naan",
+          "priceCents": 300,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-add-drinks",
+      "name": "Add Drinks",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [
+        "opt-add-drinks-no-drink"
+      ],
+      "options": [
+        {
+          "id": "opt-add-drinks-no-drink",
+          "name": "No Drink",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-can-soda",
+          "name": "Can Soda",
+          "priceCents": 99,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-bottled-water",
+          "name": "Bottled Water",
+          "priceCents": 99,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-mango-lassi",
+          "name": "Mango Lassi",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-mango-lassi-family-size",
+          "name": "Mango Lassi Family Size",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-mint-lemonade",
+          "name": "Mint Lemonade",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-mint-lemonade-large",
+          "name": "Mint Lemonade Large",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-yogurt-lassi-salted",
+          "name": "Yogurt Lassi Salted",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-add-drinks-yogurt-lassi-sweet",
+          "name": "Yogurt Lassi Sweet",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-dine-in-or-to-go",
+      "name": "Dine In or To Go",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [
+        "opt-dine-in-or-to-go-togo"
+      ],
+      "options": [
+        {
+          "id": "opt-dine-in-or-to-go-dine-in",
+          "name": "DINE IN",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-dine-in-or-to-go-togo",
+          "name": "TOGO",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-choose-sides",
+      "name": "Choose Sides",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [
+        "opt-choose-sides-rice-and-salad"
+      ],
+      "options": [
+        {
+          "id": "opt-choose-sides-rice-and-salad",
+          "name": "Rice & Salad",
+          "priceCents": 0,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "rice and salad"
+          ]
+        },
+        {
+          "id": "opt-choose-sides-chana-and-rice",
+          "name": "Chana & Rice",
+          "priceCents": 50,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "chana and rice",
+            "chickpea & rice",
+            "chickpea and rice"
+          ]
+        },
+        {
+          "id": "opt-choose-sides-chana-and-salad",
+          "name": "Chana & Salad",
+          "priceCents": 50,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "chana and salad",
+            "chickpea & salad",
+            "chickpea and salad"
+          ]
+        },
+        {
+          "id": "opt-choose-sides-double-rice",
+          "name": "Double Rice",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-sides-double-chana",
+          "name": "Double Chana",
+          "priceCents": 100,
+          "available": true,
+          "is86": false,
+          "spokenNicknames": [
+            "double chickpea"
+          ]
+        },
+        {
+          "id": "opt-choose-sides-double-salad",
+          "name": "Double Salad",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-choose-sides-no-sides",
+          "name": "No Sides",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-how-spicy-2",
+      "name": "How Spicy",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-how-spicy-default",
+          "name": "Default",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-mild-spicy",
+          "name": "Mild Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-medium-spicy",
+          "name": "Medium Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-spicy",
+          "name": "Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-extra-spicy",
+          "name": "Extra Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-how-spicy-super-indian-spicy",
+          "name": "Super Indian Spicy",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-no",
+      "name": "No",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-no-default",
+          "name": "Default",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-lettuce",
+          "name": "No Lettuce",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-onion",
+          "name": "No Onion",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-tomato",
+          "name": "No Tomato",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-cucumber",
+          "name": "No Cucumber",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-mayo",
+          "name": "No Mayo",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-ranch",
+          "name": "No Ranch",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-salad",
+          "name": "No Salad",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-rice",
+          "name": "No Rice",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-wrap-with",
+      "name": "Wrap With",
+      "min": 1,
+      "max": 1,
+      "defaultOptionIds": [
+        "opt-wrap-with-with-fries"
+      ],
+      "options": [
+        {
+          "id": "opt-wrap-with-with-fries",
+          "name": "With FRIES",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-wrap-with-with-rice",
+          "name": "With RICE",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-wrap-with-with-salad",
+          "name": "With SALAD",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-wrap-with-no-side",
+          "name": "No Side",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    },
+    {
+      "id": "mg-no-optional",
+      "name": "No",
+      "min": 0,
+      "max": 9,
+      "defaultOptionIds": [],
+      "options": [
+        {
+          "id": "opt-no-default",
+          "name": "Default",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-lettuce",
+          "name": "No Lettuce",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-onion",
+          "name": "No Onion",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-tomato",
+          "name": "No Tomato",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-cucumber",
+          "name": "No Cucumber",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-mayo",
+          "name": "No Mayo",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-ranch",
+          "name": "No Ranch",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-salad",
+          "name": "No Salad",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "opt-no-no-rice",
+          "name": "No Rice",
+          "priceCents": 0,
+          "available": true,
+          "is86": false
+        }
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "item-kaala-bhuna",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Kaala Bhuna",
+      "description": "Beef Kala Bhuna which in English literally means Black Fried. Bhuna is the process of cooking in which meat is fried on low flame along with spices. This preparation is a specialty of Chittagong or Chottogram. Comes with two paratha, chana masala & salad.",
+      "sizes": [
+        {
+          "id": "sz-kaala-bhuna-goat",
+          "name": "Goat",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kaala-bhuna-beef",
+          "name": "beef",
+          "priceCents": 1999,
+          "available": false,
+          "is86": true
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-how-spicy",
+        "mg-choose-bread"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "kala bhuna"
+      ]
+    },
+    {
+      "id": "item-chicken-walima-roast",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Chicken Walima Roast",
+      "description": "Quarter Chicken marinated with yogurt and cashew paste; traditionally slow roasted with aromatic spices. Served with house special Polao and hard boil fried egg.",
+      "priceCents": 1699,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-dine-in-or-to-go"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-goat-kachchi-biryani",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Goat Kachchi Biryani",
+      "description": "Kachchi biryani an ultimate dish for south asian wedding social gathering and grand celebration. layers of Baby goat meat , fragrance basmati rice and potatoes are infused with warm and delectable blends of aromatic spices to prepare kachchi biryani and each spoonful is a mouth-watering surprise. Treat yourself to an indulgent, celebratory meal.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-dine-in-or-to-go"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "goat kachchi biriyani",
+        "goat kacchi biryani",
+        "goat kacchi biriyani",
+        "goat katchi biryani",
+        "goat katchi biriyani"
+      ]
+    },
+    {
+      "id": "item-bhuna-khichuri",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Bhuna khichuri",
+      "description": "Bhuna khichuri.",
+      "sizes": [
+        {
+          "id": "sz-bhuna-khichuri-chicken-bhuna",
+          "name": "Chicken Bhuna",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-lamb-bhuna",
+          "name": "Lamb Bhuna",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-beef-kala-bhuna",
+          "name": "Beef kala Bhuna",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-goat-kala-bhuna",
+          "name": "Goat kala bhuna",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-shorshe-ilish",
+          "name": "Shorshe Ilish",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-egg",
+          "name": "Egg",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-khichuri-shahi-veggie",
+          "name": "Shahi Veggie",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-dine-in-or-to-go",
+        "mg-add-drinks"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bhuna khichdi"
+      ]
+    },
+    {
+      "id": "item-beef-tehari",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Beef Tehari",
+      "description": "Beef Tehari is an authentic Bangladeshi beef and rice dish that’s filled with the aromas of mustard oil and green chilies. It’s a one dish meal that hardly needs any accompaniments. It differs from biryani in the sense that biryani is a layered dish, while with a tehari, everything is combined well. The way the rice is prepared is also different. The special part of tehari is that the rice is cooked in the gravy of the beef curry. This makes it super flavorful and aromatic!",
+      "priceCents": 1599,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "beef tahiri"
+      ]
+    },
+    {
+      "id": "item-organic-bone-in-desi-chicken-korai",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Organic Bone in Desi Chicken korai",
+      "description": "Organic Local farm Fresh Tender bone-in chicken simmered in a rich blend of aromatic spices, creating a flavorful and hearty korai dish. Comes with naan.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-dine-in-or-to-go",
+        "mg-how-spicy",
+        "mg-choose-bread"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "organic bone in desi chicken karahi",
+        "organic bone in desi chicken kadai"
+      ]
+    },
+    {
+      "id": "item-organic-desi-chicken-resala",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Organic Desi Chicken Resala",
+      "description": "Organic Local farm Fresh Tender bone-in chicken simmered in a rich blend of aromatic spices, Cashew Nut & Almond, creating a flavorful and hearty Creamy Rich dish. Comes with polao or Naan.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-dine-in-or-to-go",
+        "mg-how-spicy"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "organic desi chicken rezala"
+      ]
+    },
+    {
+      "id": "item-goat-rezala",
+      "categoryId": "cat-kabab-hut-special",
+      "name": "Goat Rezala",
+      "description": "Rich and creamy Goat Resala made with tender farm-fresh baby goat, slow-cooked in an aromatic Bengali-style gravy with warm spices.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-choose-bread",
+        "mg-dine-in-or-to-go",
+        "mg-how-spicy",
+        "mg-choose-sides",
+        "mg-add-drinks"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "goat resala"
+      ]
+    },
+    {
+      "id": "item-fish-masala",
+      "categoryId": "cat-sea-food",
+      "name": "10. Fish Masala",
+      "description": "Crispy Deep-Fried Tilapia or Red Snapper, Bathed in Our Special Spicy Sauce and Perfectly Paired with Fragrant Rice – A Flavorful Delight from Kababhut!",
+      "sizes": [
+        {
+          "id": "sz-fish-masala-grilled-pompano",
+          "name": "Grilled Pompano",
+          "priceCents": 1999,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-fish-masala-grilled-talapia",
+          "name": "Grilled Talapia",
+          "priceCents": 1999,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-fish-masala-talapia-masala",
+          "name": "Talapia Masala",
+          "priceCents": 1599,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fish-masala-red-snapper",
+          "name": "Red snapper",
+          "priceCents": 1999,
+          "available": false,
+          "is86": true
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-curry-special",
+      "categoryId": "cat-curry-and-korai",
+      "name": "17. Curry Special",
+      "description": "Savor the rich flavors of our Traditional Curry Special, where you can choose your favorite Meat or Fish. This mouthwatering meal includes fluffy Naan Bread, fragrant Rice, a crisp Salad, and an irresistible cilantro chutney. The perfect combination of taste and satisfaction will leave your taste buds dancing with delight. Indulge in the Exquisite \"Curry Special\" Experience!",
+      "sizes": [
+        {
+          "id": "sz-curry-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-goat",
+          "name": "Goat",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-salmon",
+          "name": "Salmon",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-curry-special-veggie",
+          "name": "Veggie",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "curry special",
+        "curry"
+      ]
+    },
+    {
+      "id": "item-gobi-manchurian",
+      "categoryId": "cat-curry-and-korai",
+      "name": "31. Gobi Manchurian",
+      "description": "Indulge in the delectable flavors of our Gobi Manchurian – a crispy, savory delight that's perfect for your next meal. Made from fresh cauliflower florets coated in a flavorful Manchurian sauce, our Gobi Manchurian is the ultimate fusion of Indian and Chinese cuisine, delivering a mouthwatering experience that will leave you craving more.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "gobi manchurian",
+        "cauliflower manchurian"
+      ]
+    },
+    {
+      "id": "item-coconut-shrimp",
+      "categoryId": "cat-curry-and-korai",
+      "name": "25. Coconut Shrimp",
+      "description": "Indulge in our delectable Coconut Shrimp Platter – a mouthwatering feast with fragrant rice, warm bread, and a fresh garden salad. Dive into the tropical flavors of perfectly crispy coconut-coated shrimp that will transport your taste buds to paradise.",
+      "priceCents": 1699,
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "coconut shrimp"
+      ]
+    },
+    {
+      "id": "item-dal-makhani",
+      "categoryId": "cat-curry-and-korai",
+      "name": "Dal Makhani",
+      "description": "Dal Makhani.",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-choose-bread",
+        "mg-how-spicy",
+        "mg-add-drinks",
+        "mg-choose-sides"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "daal makhani"
+      ]
+    },
+    {
+      "id": "item-bhuna-special",
+      "categoryId": "cat-curry-and-korai",
+      "name": "20. Bhuna Special",
+      "description": "Indulge in Our Delectable \"Bhuna Special\" - Your Choice of Tender Meat (Chicken, Goat, Lamb, or Beef) Simmered in a Rich and Spicy Gravy, Served with Freshly Baked Naan, Fluffy Rice, and a Refreshing Side Salad. A Flavorful Feast Awaits!",
+      "sizes": [
+        {
+          "id": "sz-bhuna-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-special-goat",
+          "name": "Goat",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bhuna-special-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-add-drinks",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bhuna special",
+        "bhuna"
+      ]
+    },
+    {
+      "id": "item-malai-kofta",
+      "categoryId": "cat-curry-and-korai",
+      "name": "30. Malai Kofta",
+      "description": "Indulge in Rich Creaminess with Malai Koftal - Heavenly Indian Dumplings in Luxurious Cream Sauce.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "malai kofta"
+      ]
+    },
+    {
+      "id": "item-vindaloo-special",
+      "categoryId": "cat-curry-and-korai",
+      "name": "22. Vindaloo Special",
+      "description": "Our Vindaloo sauce is a mouthwatering blend of caramelized onions, aromatic curry paste, creamy coconut milk, tangy vinegar, zesty ginger, spicy chilies and jalapeno, fragrant garlic, hearty chickpeas, wholesome lentils, and a medley of exquisite spices including garam masala, salt, pepper, paprika, and turmeric. Treat your taste buds to a sensational journey through India's rich culinary heritage with each bite of our Vindaloo Special. Indulge in the tantalizing flavors of our Vindaloo Special, where you get to select your preferred meat: chicken, lamb, beef, or goat.",
+      "sizes": [
+        {
+          "id": "sz-vindaloo-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-vindaloo-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-vindaloo-special-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-vindaloo-special-goat",
+          "name": "Goat",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-vindaloo-special-shrimp",
+          "name": "shrimp",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "vindaloo special",
+        "vindaloo"
+      ]
+    },
+    {
+      "id": "item-chilli-panner",
+      "categoryId": "cat-curry-and-korai",
+      "name": "34. Chilli Panner",
+      "description": "Experience the mouthwatering fusion of bold flavors with our sensational \"Chilli Paneer.\" This tempting dish combines succulent cubes of paneer, perfectly cooked and smothered in a rich, aromatic chili sauce. Each bite is a symphony of textures and tastes, with the creamy paneer complementing the fiery chili kick. Whether you're a spice lover or simply seeking a delectable vegetarian delight, our Chilli Paneer is a must-try that will leave your taste buds craving more.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chilli panner",
+        "chili panner",
+        "chilli paneer",
+        "chili paneer"
+      ]
+    },
+    {
+      "id": "item-karahi-special",
+      "categoryId": "cat-curry-and-korai",
+      "name": "19. Karahi Special",
+      "description": "Indulge in our delectable \"Karahi Special\" - Your Choice of Chicken, Goat, Lamb, or Beef!",
+      "sizes": [
+        {
+          "id": "sz-karahi-special-chicken-boneless",
+          "name": "Chicken Boneless",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-karahi-special-goat",
+          "name": "Goat",
+          "priceCents": 1799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-karahi-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-karahi-special-beef",
+          "name": "Beef",
+          "priceCents": 1799,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "karahi special",
+        "kadai special",
+        "karahi"
+      ]
+    },
+    {
+      "id": "item-fried-rice-special",
+      "categoryId": "cat-curry-and-korai",
+      "name": "23. Fried Rice Special",
+      "description": "Indulge in our delectable \"Fried Rice Special\" - a compelling symphony of flavors! Choose from various options: savory chicken, garden-fresh veggies, egg delight, veggie without egg, and succulent shrimp. Our secret lies in the fragrant Basmati rice, expertly fried to perfection with a medley of vegetables, onions, and our signature special sauce. A taste sensation like no other awaits you!",
+      "sizes": [
+        {
+          "id": "sz-fried-rice-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fried-rice-special-veggie",
+          "name": "Veggie",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fried-rice-special-egg",
+          "name": "Egg",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fried-rice-special-veggie-no-egg",
+          "name": "VEGGIE No Egg",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fried-rice-special-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fried-rice-special-paneer",
+          "name": "paneer",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "fried rice special",
+        "fried rice"
+      ]
+    },
+    {
+      "id": "item-lamb-shank",
+      "categoryId": "cat-curry-and-korai",
+      "name": "Lamb Shank",
+      "description": "Exquisite tenderness and rich flavors of our succulent Lamb Shank. Slow-cooked to perfection, this culinary masterpiece promises a melt-in-your-mouth experience that will tantalize your taste buds and leave you craving for more.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-tikka-masala",
+      "categoryId": "cat-curry-and-korai",
+      "name": "11. Tikka Masala",
+      "description": "Delight in our savory Tikka Masala! Your choice of tender Chicken or rich Paneer (Cheese) bathed in a delightfully sweet and tangy sauce. Served with warm Naan, fluffy Rice, a refreshing Salad, and zesty chutney for a complete and satisfying meal.",
+      "sizes": [
+        {
+          "id": "sz-tikka-masala-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-bihari-tikka-masala",
+          "name": "Bihari Tikka Masala",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-butter-chicken",
+          "name": "Butter chicken",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1599,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-veggie",
+          "name": "Veggie",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-tikka-masala-salmon",
+          "name": "Salmon",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "tikka masala"
+      ]
+    },
+    {
+      "id": "item-bhindi-masala",
+      "categoryId": "cat-curry-and-korai",
+      "name": "Bhindi Masala",
+      "description": "Flavorful world of our \"Bhindi Masala.\" Our carefully crafted blend of okra and aromatic spices creates a delightful culinary experience that will tantalize your taste buds. Whether you're a spice enthusiast or a newbie to Indian cuisine, our Bhindi Masala promises a delicious adventure in every bite.",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "okra masala"
+      ]
+    },
+    {
+      "id": "item-veggie-biriyani",
+      "categoryId": "cat-biryani",
+      "name": "33. Veggie Biriyani",
+      "description": "Indulge in the exquisite flavors of our mouthwatering Veggie Biriyani, a delightful blend of aromatic rice, fresh vegetables, and aromatic spices. Savor the essence of India's culinary heritage with every delectable bite.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "veggie biriyani",
+        "veggie biryani"
+      ]
+    },
+    {
+      "id": "item-biryani-special",
+      "categoryId": "cat-biryani",
+      "name": "09. Biryani Special",
+      "description": "Enhance your culinary journey with our delectable \"Biryani Special\" featuring an array of mouthwatering choices: Savory Chicken Biryani Flavorful Lamb Biryani Tender Goat Biryani Succulent Salmon Biryani Juicy Shrimp Biryani Wholesome Veggie Biryani Rich Beef Biryani Creamy Paneer Biryani Exquisite Egg Biryani Indulge in the perfect blend of spices and flavors in each delectable bite. Elevate your dining experience with our diverse Biryani options!",
+      "sizes": [
+        {
+          "id": "sz-biryani-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-goat",
+          "name": "Goat",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-salmon",
+          "name": "Salmon",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-veggie",
+          "name": "Veggie",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-paneer-biryani",
+          "name": "Paneer Biryani",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-biryani-special-egg-biryani",
+          "name": "Egg Biryani",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "biryani special",
+        "biriyani special",
+        "biryani"
+      ]
+    },
+    {
+      "id": "item-clay-pot-dum-biryani",
+      "categoryId": "cat-biryani",
+      "name": "Clay Pot Dum Biryani",
+      "description": "Indulge in the rich and diverse flavors of our Clay Pot Dhum Biryani, available in a tempting array of options, including Chicken, Mutton, Vegetable, Shrimp, Lamb, and Beef. Served exclusively in an authentic clay pot with a delectable special naan topping for dine-in customers, this exquisite dish can also be conveniently taken home in a microwaveable container. Experience the magic of traditional biryani elevated to perfection.",
+      "sizes": [
+        {
+          "id": "sz-clay-pot-dum-biryani-chicken-bone-in",
+          "name": "Chicken Bone-in",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-chicken-boneless",
+          "name": "Chicken Boneless",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-mutton",
+          "name": "Mutton",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-vegetable",
+          "name": "Vegetable",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-lamb",
+          "name": "Lamb",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-beef",
+          "name": "Beef",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-salmon",
+          "name": "Salmon",
+          "priceCents": 2499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-paneer",
+          "name": "Paneer",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-clay-pot-dum-biryani-egg",
+          "name": "EGG",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2",
+        "mg-dine-in-or-to-go",
+        "mg-choose-bread"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "clay pot dum biriyani"
+      ]
+    },
+    {
+      "id": "item-royal-beef",
+      "categoryId": "cat-kabab-platter",
+      "name": "05. Royal Beef",
+      "description": "Explore a delightful array of beef boti kababs and savor the legendary Royal Bengal beef, a special creation from Kabab Hut. Indulge in the exquisite world of Beef Kababs!",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "royal beef"
+      ]
+    },
+    {
+      "id": "item-sheek-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "04. Sheek Kabab",
+      "description": "Indulge in a delectable array of Sheek Kababs! Discover mouthwatering variations crafted from your choice of succulent chicken, tender lamb, and flavorful beef.",
+      "sizes": [
+        {
+          "id": "sz-sheek-kabab-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-sheek-kabab-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-sheek-kabab-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "sheek kabab",
+        "sheek kebab",
+        "sheek kebabs",
+        "seekh kabab",
+        "seekh kebab",
+        "seekh kebabs",
+        "shish kabab",
+        "shish kebab",
+        "shish kebabs"
+      ]
+    },
+    {
+      "id": "item-chicken-tikka-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "02. Chicken Tikka Kabab",
+      "description": "Indulge in the exquisite flavors of our Chicken Tikka Kabab! Tender boneless chicken breast is lovingly marinated in creamy yogurt and a blend of freshly ground spices, then expertly baked in a traditional clay oven. Served with warm Naan, fragrant rice, a crisp garden salad, and delectable chutney for a complete and satisfying meal that will transport your taste buds to India's culinary paradise.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chicken tikka kabab",
+        "chicken tikka kebab",
+        "chicken tikka kebabs"
+      ]
+    },
+    {
+      "id": "item-chapli-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "24. Chapli Kabab",
+      "description": "These succulent creations are seasoned with our secret blend of 22 authentic Bengali spices and then expertly shallow-fried to perfection. Served alongside fluffy naan, fragrant rice, and a fresh, crisp salad, this dish is a symphony of taste that will transport your palate to culinary bliss. Indulge in our savory Chapli Kabab - an irresistible fusion of flavors! Our delicious patties are made from ground chicken, lamb, and beef, blended with aromatic onions and peppers.",
+      "sizes": [
+        {
+          "id": "sz-chapli-kabab-chicken",
+          "name": "Chicken",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-chapli-kabab-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-chapli-kabab-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chapli kabab",
+        "chapli kebab",
+        "chapli kebabs"
+      ]
+    },
+    {
+      "id": "item-tandoori-shrimp",
+      "categoryId": "cat-kabab-platter",
+      "name": "Tandoori Shrimp",
+      "description": "Tandoori Shrimp.",
+      "priceCents": 1899,
+      "modifierGroupIds": [
+        "mg-dine-in-or-to-go",
+        "mg-choose-bread",
+        "mg-how-spicy",
+        "mg-choose-sides",
+        "mg-add-drinks"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "tanduri shrimp"
+      ]
+    },
+    {
+      "id": "item-lamb-chops",
+      "categoryId": "cat-kabab-platter",
+      "name": "06. Lamb Chops",
+      "description": "Indulge in the Juicy Delight of our Tender Lamb Chops!",
+      "sizes": [
+        {
+          "id": "sz-lamb-chops-lamb-chops-new-zeland",
+          "name": "Lamb chops NEW ZELAND",
+          "priceCents": 2499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lamb-chops-regular-price",
+          "name": "Regular Price",
+          "priceCents": 1999,
+          "available": false,
+          "is86": true
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "lamb chops"
+      ]
+    },
+    {
+      "id": "item-tandoori-lamb",
+      "categoryId": "cat-kabab-platter",
+      "name": "07. Tandoori Lamb",
+      "description": "Experience the rich and tantalizing taste of our succulent Tandoori Lamb. This culinary masterpiece is marinated in aromatic spices, yogurt, and herbs and then grilled to perfection in a traditional tandoor oven. Each tender bite is a journey through the vibrant flavors of India, with a smoky and slightly spicy kick that will leave your taste buds craving for more. Elevate your dining experience with our Tandoori Lamb today!",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "tandoori lamb",
+        "tanduri lamb"
+      ]
+    },
+    {
+      "id": "item-chicken-malai-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "15. Chicken Malai Kabab",
+      "description": "Tender boneless chicken breast is expertly marinated in a rich blend of creamy yogurt, luscious cream, and aromatic spices. Served with freshly baked Naan, fragrant rice, crisp salad, and tantalizing chutney, it's a culinary delight you won't want to miss. Indulge in the exquisite flavors of our Chicken Malai Kabab!",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chicken malai kabab",
+        "chicken malai kebab",
+        "chicken malai kebabs"
+      ]
+    },
+    {
+      "id": "item-paneer-tikka-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "26. Paneer Tikka Kabab",
+      "description": "Savor this mouthwatering dish's smoky goodness, perfect for vegetarians and non-vegetarians alike. Indulge in the exquisite flavors of our Paneer Tikka Kabab! Made with premium-quality paneer marinated in a rich blend of spices and grilled to perfection, this delectable appetizer is a vegetarian delight that will tantalize your taste buds.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "paneer tikka kabab",
+        "paneer tikka kebab"
+      ]
+    },
+    {
+      "id": "item-tandoori-chicken",
+      "categoryId": "cat-kabab-platter",
+      "name": "01. Tandoori Chicken",
+      "description": "Experience the exquisite flavors of our signature dish, 'Tandoori Chicken.' Our succulent chicken leg and thigh are marinated perfectly with a blend of yogurt, zesty lemon, and our secret spice mix. Then, they're expertly baked in a traditional Tandoori Clay Pot Oven, ensuring a smoky, charred goodness that's second to none. This delectable dish is served with soft Naan, fragrant Rice, a crisp Salad, and a refreshing cilantro chutney. It's a complete feast transporting your taste buds to a world of pure delight.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2",
+        "mg-dine-in-or-to-go"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "tandoori chicken",
+        "tanduri chicken"
+      ]
+    },
+    {
+      "id": "item-bihari-tikka-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "03. Bihari Tikka Kabab",
+      "description": "Indulge in the mouthwatering goodness of our Bihari Tikka Kabab, expertly marinated and grilled to perfection. Experience the rich blend of authentic spices in every bite. Order now for a culinary journey you won't forget!",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bihari tikka kabab",
+        "bihari tikka kebab",
+        "bihari tikka kebabs"
+      ]
+    },
+    {
+      "id": "item-whole-tandoori-chicken",
+      "categoryId": "cat-kabab-platter",
+      "name": "16. Whole Tandoori Chicken",
+      "description": "Indulge in the Exquisite Flavor of Our Whole Tandoori Chicken! Savor a succulent 3-lb chicken lovingly marinated in creamy yogurt, zesty lemon, and our compelling blend of secret spices. Slow-baked to perfection in an authentic Tandoori clay pot oven, this culinary masterpiece is served with fresh Naan and refreshing mint-cilantro chutney. A culinary adventure awaits!",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-how-spicy-2",
+        "mg-choose-bread"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "whole tandoori chicken",
+        "whole tanduri chicken"
+      ]
+    },
+    {
+      "id": "item-kabab-hut-combo",
+      "categoryId": "cat-kabab-platter",
+      "name": "12. Kabab Hut Combo",
+      "description": "We are introducing our mouthwatering \"Kabab Hut Combo\"! Savor the perfect blend of flavors with our Combination Platter featuring tender Chicken Tikka, succulent Chicken Sheekh, and flavorful Tandoori Lamb Kabab. This delightful feast comes complete with freshly baked Naan, fragrant Rice, crisp Salad, and a selection of delectable Chutneys. Treat your taste buds to an unforgettable culinary journey today!",
+      "priceCents": 1599,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "kabab hut combo",
+        "kebab hut combo",
+        "kebabs hut combo"
+      ]
+    },
+    {
+      "id": "item-paneer-tikka-kababs",
+      "categoryId": "cat-kabab-platter",
+      "name": "Paneer Tikka Kababs",
+      "description": "Enhance Your Taste Buds with Irresistible Paneer Tikka Kababs!",
+      "priceCents": 1299,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-green-chili-tandoori",
+      "categoryId": "cat-kabab-platter",
+      "name": "Green Chili Tandoori",
+      "description": "An irresistible fusion of smoky, spicy, and savory sensations. Experience the ultimate culinary adventure with this mouthwatering delight, expertly crafted to satisfy your taste buds.",
+      "priceCents": 1499,
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2",
+        "mg-dine-in-or-to-go"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "green chilli tandoori",
+        "green chili tanduri",
+        "green chilli tanduri"
+      ]
+    },
+    {
+      "id": "item-tandoori-salmon",
+      "categoryId": "cat-kabab-platter",
+      "name": "08. Tandoori Salmon",
+      "description": "Indulge in the Irresistible Flavors of our Tandoori Salmon.",
+      "priceCents": 1999,
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "tandoori salmon",
+        "tanduri salmon"
+      ]
+    },
+    {
+      "id": "item-bengal-kabab",
+      "categoryId": "cat-kabab-platter",
+      "name": "13. Bengal Kabab",
+      "description": "Discover the exquisite flavors of Bengal with our \"Bengal Kabab\"! Indulge in the fiery goodness of our authentic Bengali-style minced chicken kabab, served alongside freshly baked naan, fragrant rice, hearty chana (chickpeas), and a tempting chutney. Immerse yourself in the taste of tradition, one bite at a time.",
+      "sizes": [
+        {
+          "id": "sz-bengal-kabab-chicken",
+          "name": "Chicken",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bengal-kabab-lamb",
+          "name": "Lamb",
+          "priceCents": 1599,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bengal-kabab-beef",
+          "name": "Beef",
+          "priceCents": 1599,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2",
+        "mg-dine-in-or-to-go"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bengal kabab",
+        "bengal kebab",
+        "bengal kebabs"
+      ]
+    },
+    {
+      "id": "item-chaat",
+      "categoryId": "cat-appetizers",
+      "name": "Chaat",
+      "description": "Savor Samosa Chaat and Papri Chaat - A Taste Explosion!",
+      "sizes": [
+        {
+          "id": "sz-chaat-samosa-chaat",
+          "name": "Samosa Chaat",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-chaat-papri-chaat",
+          "name": "Papri Chaat",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-pakora",
+      "categoryId": "cat-appetizers",
+      "name": "Pakora",
+      "description": "Indulge in our delectable assortment of Pakoras! From savory Chicken Pakora to delightful Veggie Pakora, we have a mouthwatering range of options to satisfy your cravings.",
+      "sizes": [
+        {
+          "id": "sz-pakora-chicken-pakora",
+          "name": "Chicken pakora",
+          "priceCents": 499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-pakora-veggie-pakora",
+          "name": "Veggie pakora",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-veggie-samosa",
+      "categoryId": "cat-appetizers",
+      "name": "Veggie Samosa",
+      "description": "Bursting with a delectable blend of fresh vegetables and aromatic spices, our savory pastry pockets will tantalize your taste buds. Whether you're a devoted vegetarian or simply craving a flavorful snack, our Veggie Samosas are the perfect choice for a satisfying and wholesome treat.",
+      "priceCents": 299,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-wings",
+      "categoryId": "cat-appetizers",
+      "name": "Wings",
+      "description": "Indulge in an array of delectable wing options, from sizzling Tandoori Wings to spicy Chili Wings, perfect for satisfying your cravings.",
+      "sizes": [
+        {
+          "id": "sz-wings-tandoori-wings",
+          "name": "Tandoori Wings",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wings-chili-wings",
+          "name": "Chili Wings",
+          "priceCents": 899,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-bread-basket",
+      "categoryId": "cat-bread",
+      "name": "Bread Basket",
+      "description": "Upgrade your dining table with our beautifully crafted Rustic Bread Basket. Made from high-quality, eco-friendly materials, this charming basket adds a touch of elegance to your meals and keeps your bread fresh and accessible. Whether hosting a dinner party or enjoying a family meal, our Bread Basket is the perfect addition to your tableware collection. Elevate your dining experience today with this stylish and functional bread basket.",
+      "priceCents": 999,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-paratha",
+      "categoryId": "cat-bread",
+      "name": "Paratha",
+      "description": "Savor the authentic taste of our freshly prepared Paratha, a beloved Indian flatbread that's crispy on the outside and soft on the inside. Made with love and the finest ingredients, they are ready to elevate your mealtime experience. Explore the diverse world of Parathas today!",
+      "sizes": [
+        {
+          "id": "sz-paratha-regular",
+          "name": "Regular",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-paratha-regular-price",
+          "name": "Regular Price",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "parotta"
+      ]
+    },
+    {
+      "id": "item-naan",
+      "categoryId": "cat-bread",
+      "name": "Naan",
+      "description": "Indulge in the Irresistible Flavors of Our Authentic Naan Bread!",
+      "priceCents": 189,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "nan",
+        "plain naan"
+      ]
+    },
+    {
+      "id": "item-garlic-naan",
+      "categoryId": "cat-bread",
+      "name": "Garlic Naan",
+      "description": "Experience the perfect blend of soft, oven-baked goodness and aromatic garlic in our delicious Garlic Naan. Satisfy your cravings today!",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-onion-naan",
+      "categoryId": "cat-bread",
+      "name": "Onion Naan",
+      "description": "Made with fresh, aromatic onions and handcrafted with care, our Onion Naan is the perfect accompaniment to elevate your meal. Savor the delicious blend of soft, fluffy bread and the rich essence of onions for a culinary experience like no other.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-aloo-naan",
+      "categoryId": "cat-bread",
+      "name": "Aloo Naan",
+      "description": "Exquisite flavors of our mouthwatering Aloo Naan – a delightful fusion of soft, fluffy bread stuffed with savory spiced potatoes. Savor the perfect blend of aromatic spices and wholesome ingredients, expertly crafted to satisfy your cravings for authentic Indian cuisine. Whether enjoyed as a side dish or a satisfying main course, our Aloo Naan promises to elevate your dining experience to a new level of deliciousness.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-keema-naan",
+      "categoryId": "cat-bread",
+      "name": "Keema Naan",
+      "description": "Keema Naan – an irresistible fusion of soft, oven-baked bread infused with aromatic spices and succulent minced meat. Savor the perfect balance of textures and tastes in every bite, making it an unforgettable addition to your culinary journey.",
+      "priceCents": 499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-kashmiri-naan",
+      "categoryId": "cat-bread",
+      "name": "Kashmiri Naan",
+      "description": "Delight Your Taste Buds with Kashmiri Naan - A Culinary Journey to the Heart of India.",
+      "priceCents": 499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-whole-wheat-naan",
+      "categoryId": "cat-bread",
+      "name": "Whole Wheat Naan",
+      "description": "Crafted with care and tradition, our soft and aromatic naan bread is made from premium whole wheat flour, offering a delicious and nutritious meal option. Whether you enjoy it with curry, as a wrap, or a tasty side, our Whole Wheat Naan is the perfect addition to your culinary adventures. Taste the difference of quality ingredients and savor the rich, authentic flavors that only come from the finest whole wheat. Elevate your dining experience with our Whole Wheat Naan today!",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-cheese-naan",
+      "categoryId": "cat-bread",
+      "name": "Cheese Naan",
+      "description": "Cheese Naan - Savor the Perfect Blend of Cheese and Authentic Flavors",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-bhatura",
+      "categoryId": "cat-bread",
+      "name": "Bhatura",
+      "description": "Irresistible Flavors of Bhatura – Light, Fluffy, and Perfectly Fried to Golden Perfection. A Must-Try Addition to Your Authentic Indian Cuisine Experience!",
+      "priceCents": 299,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bhature",
+        "bathura"
+      ]
+    },
+    {
+      "id": "item-poori-2pcs",
+      "categoryId": "cat-bread",
+      "name": "Poori (2pcs)",
+      "description": "Delicious Poori Delights - A Pair of Fluffy, Golden-Fried Goodness!",
+      "priceCents": 299,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "poori",
+        "puri"
+      ]
+    },
+    {
+      "id": "item-naan-basket-garlic-aloo-onion-flavors",
+      "categoryId": "cat-bread",
+      "name": "Naan Basket: Garlic / Aloo / Onion Flavors",
+      "description": "Explore our delicious Naan Basket featuring a delightful trio of flavors - Garlic Naan, Aloo Naan, and Onion Naan. Satisfy your cravings with these mouthwatering choices today!",
+      "priceCents": 999,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "naan basket garlic aloo onion flavors"
+      ]
+    },
+    {
+      "id": "item-polao",
+      "categoryId": "cat-entree",
+      "name": "Polao",
+      "description": "Enhance your culinary adventures with our delectable \"Polao\" dish – a delightful twist on traditional Hilsha or Chicken recipes.",
+      "sizes": [
+        {
+          "id": "sz-polao-murge",
+          "name": "Murge",
+          "priceCents": 1699,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-polao-hilsa",
+          "name": "Hilsa",
+          "priceCents": 1899,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-dine-in-or-to-go",
+        "mg-how-spicy",
+        "mg-add-drinks"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "pulao",
+        "pilaf"
+      ]
+    },
+    {
+      "id": "item-dal-bhuna",
+      "categoryId": "cat-entree",
+      "name": "Dal Bhuna",
+      "description": "Authentic Dal Bhuna's rich and aromatic flavors are a beloved Indian classic. This hearty dish features perfectly cooked lentils and a blend of spices that will transport your taste buds straight to India. Whether you're a seasoned fan of Indian cuisine or a newbie looking to explore its wonders, our Dal Bhuna will satisfy your cravings for something deliciously exotic. Experience the warmth of traditional Indian cooking in every bite!",
+      "priceCents": 1199,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "daal bhuna"
+      ]
+    },
+    {
+      "id": "item-fish-masala-2",
+      "categoryId": "cat-entree",
+      "name": "Fish masala",
+      "description": "This delightful fusion of tender Tilapia fillets and aromatic spices will transport your taste buds to a culinary paradise. Savor the perfect blend of health and taste with our Tilapia Masala - a fish-food sensation.",
+      "sizes": [
+        {
+          "id": "sz-fish-masala-2-red-snapper-masala",
+          "name": "Red Snapper Masala",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-fish-masala-2-tilapia-masala",
+          "name": "Tilapia Masala",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-wraps",
+      "categoryId": "cat-entree",
+      "name": "14. Wraps",
+      "description": "Indulge in our mouthwatering \"Wraps\"! Choose succulent Meat or fresh Fish wrapped in warm, fluffy Naan Bread, generously layered with crisp Lettuce, ripe Tomato, zesty Onions, and our signature special sauce. Customize your meal with a side of your choice: crispy Fries, aromatic Rice, or a healthy Salad. Elevate your dining experience today!",
+      "sizes": [
+        {
+          "id": "sz-wraps-chicken",
+          "name": "Chicken",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-bihari",
+          "name": "Bihari",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-malai-chicken-kabab",
+          "name": "malai chicken kabab",
+          "priceCents": 1099,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-chicken-tikka-tacco",
+          "name": "Chicken Tikka Tacco",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-lamb",
+          "name": "Lamb",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-beef",
+          "name": "Beef",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-salmon",
+          "name": "Salmon",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-paneer",
+          "name": "Paneer",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-veggie",
+          "name": "Veggie",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-falafel",
+          "name": "Falafel",
+          "priceCents": 949,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-chicken-sheek-kabab",
+          "name": "Chicken sheek kabab",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-beef-sheek-kabab",
+          "name": "Beef sheek kabab",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-lamb-sheek-kabab",
+          "name": "Lamb sheek kabab",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-royal-beef",
+          "name": "Royal beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-wraps-chicken-tikka-masala",
+          "name": "chicken tikka masala",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-no",
+        "mg-add-drinks",
+        "mg-how-spicy-2",
+        "mg-wrap-with"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "wraps"
+      ]
+    },
+    {
+      "id": "item-korma-special",
+      "categoryId": "cat-entree",
+      "name": "18. Korma Special",
+      "description": "This delectable dish is served alongside warm Naan Bread, fragrant Rice, a refreshing Salad, and a delightful Mint-Cilantro Chutney to elevate your dining experience. Indulge in our exquisite Korma Special, where you can select your preferred Meat, Fish, or Veggie option.",
+      "sizes": [
+        {
+          "id": "sz-korma-special-chicken",
+          "name": "Chicken",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-korma-special-lamb",
+          "name": "Lamb",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-korma-special-goat",
+          "name": "Goat",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-korma-special-beef",
+          "name": "Beef",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-korma-special-salmon",
+          "name": "Salmon",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-korma-special-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1999,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "korma special",
+        "qorma special",
+        "korma"
+      ]
+    },
+    {
+      "id": "item-chilli-chicken",
+      "categoryId": "cat-entree",
+      "name": "21. Chilli Chicken",
+      "description": "Indulge in our delectable Chili Chicken dish, featuring succulent chicken breast chunks perfectly fried with a medley of peppers and onions, all smothered in a tantalizingly sweet and spicy sauce. This delightful meal includes a side of fluffy Naan, fragrant rice, a crisp garden salad, and a flavorful chutney to elevate your dining experience.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chilli chicken",
+        "chili chicken"
+      ]
+    },
+    {
+      "id": "item-chick-salad",
+      "categoryId": "cat-entree",
+      "name": "38. Chick salad",
+      "description": "Indulge in our delectable Chick Salad, a harmonious fusion of succulent chicken and crisp, garden-fresh greens. A tantalizing symphony of flavors awaits!",
+      "priceCents": 699,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chick salad",
+        "chicken salad"
+      ]
+    },
+    {
+      "id": "item-kathi-roll",
+      "categoryId": "cat-entree",
+      "name": "Kathi Roll",
+      "description": "Freshly made Paratha rolled with choice with your veggie or meat.",
+      "sizes": [
+        {
+          "id": "sz-kathi-roll-chicken",
+          "name": "Chicken",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-chicken-sheek-kabab",
+          "name": "Chicken sheek kabab",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-chicken-malai",
+          "name": "Chicken MAlai",
+          "priceCents": 1099,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-bihari-chicken",
+          "name": "Bihari chicken",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-lamb",
+          "name": "Lamb",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-lamb-sheek-kabab",
+          "name": "Lamb sheek kabab",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-beef",
+          "name": "Beef",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-royal-beef",
+          "name": "Royal Beef",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-beef-sheek-kabab",
+          "name": "Beef sheek kabab",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-veggie",
+          "name": "Veggie",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-paneer",
+          "name": "Paneer",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-falafel",
+          "name": "Falafel",
+          "priceCents": 999,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-shrimp",
+          "name": "Shrimp",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-salmon",
+          "name": "Salmon",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-kathi-roll-chicken-tikka-masala",
+          "name": "chicken tikka masala",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-wrap-with",
+        "mg-no-optional",
+        "mg-how-spicy"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chana-masala",
+      "categoryId": "cat-vegetarian",
+      "name": "29. Chana Masala",
+      "description": "Transform your meals with our flavorful Chana Masala. Bursting with aromatic spices and tender chickpeas, this classic Indian dish will take your taste buds on a journey to the streets of Delhi. Whether you're a spice enthusiast or just looking to spice up your dinner routine, our Chana Masala is the perfect addition to your pantry. Elevate your culinary adventures today!",
+      "priceCents": 1099,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chana masala",
+        "chickpea masala"
+      ]
+    },
+    {
+      "id": "item-veggie-korma",
+      "categoryId": "cat-vegetarian",
+      "name": "35. Veggie Korma",
+      "description": "Savor the Exquisite Flavors of Our Delicious Veggie Korma.",
+      "priceCents": 1399,
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "veggie korma",
+        "veggie qorma"
+      ]
+    },
+    {
+      "id": "item-paneer-tikka-masala",
+      "categoryId": "cat-vegetarian",
+      "name": "40. Paneer Tikka Masala",
+      "description": "Indulge in the irresistible flavors of our Paneer Tikka Masala – a rich and creamy delight that combines tender paneer with our signature buttery sauce. Explore a world of delectable variations of this classic dish, and treat your taste buds to the ultimate culinary experience.",
+      "sizes": [
+        {
+          "id": "sz-paneer-tikka-masala-paneer-tikka-masala",
+          "name": "Paneer Tikka Masala",
+          "priceCents": 1399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-paneer-tikka-masala-butter-paneer",
+          "name": "Butter Paneer",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [
+        "mg-add-drinks",
+        "mg-choose-sides",
+        "mg-choose-bread",
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "paneer tikka masala"
+      ]
+    },
+    {
+      "id": "item-side-chana",
+      "categoryId": "cat-sides",
+      "name": "Side Chana",
+      "description": "Enhance your dishes with our savory Side Chana, packed with taste and nutrition. Elevate your meals today!",
+      "priceCents": 399,
+      "modifierGroupIds": [
+        "mg-how-spicy-2"
+      ],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "side chickpea"
+      ]
+    },
+    {
+      "id": "item-side-fries",
+      "categoryId": "cat-sides",
+      "name": "Side Fries",
+      "description": "Side Fries – the perfect crispy companions to elevate any meal! These golden fries are expertly seasoned and cooked to perfection for a delectable taste experience that'll leave you craving more.",
+      "priceCents": 299,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-side-rice",
+      "categoryId": "cat-sides",
+      "name": "Side Rice",
+      "description": "The perfect addition to elevate any meal! This mouthwatering blend of fluffy rice grains is seasoned to perfection, making it an irresistible accompaniment for your favorite dishes.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-side-salad",
+      "categoryId": "cat-sides",
+      "name": "Side Salad",
+      "description": "Delectable Side Salad, bursting with fresh, crisp greens and an array of colorful veggies, all tossed in a delightful dressing. It is a perfect addition to your meal for a healthy and satisfying experience.",
+      "priceCents": 199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-nuggets-and-fries",
+      "categoryId": "cat-kids",
+      "name": "Nuggets & Fries",
+      "description": "Indulge in our mouthwatering Nuggets & Fries combo! Crispy golden nuggets paired with perfectly seasoned fries – a match made in food heaven. Satisfy your cravings today with this delectable duo!",
+      "priceCents": 499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "nuggets and fries"
+      ]
+    },
+    {
+      "id": "item-kids-combo",
+      "categoryId": "cat-kids",
+      "name": "Kids Combo",
+      "description": "Treat your little ones to a mouthwatering Kids Combo with their favorite drinks, crispy french fries, savory sauce, and tender nuggets. It's the ultimate meal for happy, satisfied kids! Order now for a delightful dining experience.",
+      "priceCents": 699,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-chicken-nuggets",
+      "categoryId": "cat-kids",
+      "name": "Chicken Nuggets",
+      "description": "Chicken Nuggets – golden, crispy, and irresistibly delicious! Made with tender, juicy chicken, these nuggets are the perfect snack or meal option for chicken lovers of all ages. Whether you're looking for a quick bite or a crowd-pleasing party appetizer, our Chicken Nuggets will satisfy your cravings. Get ready to savor the flavor!",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-gulab-jamun",
+      "categoryId": "cat-desserts",
+      "name": "Gulab Jamun",
+      "description": "Gulab Jamun - soft, sweet dumplings soaked in aromatic sugar syrup. Perfectly crafted to satisfy your sweet cravings, our Gulab Jamun is a heavenly treat that'll transport your taste buds to blissful perfection.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-rice-pudding",
+      "categoryId": "cat-desserts",
+      "name": "Rice Pudding",
+      "description": "Delicious Rice Pudding: A Creamy Treat to Satisfy Your Sweet Cravings.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-rash-malai",
+      "categoryId": "cat-desserts",
+      "name": "Rash Malai",
+      "description": "This dessert will transport your taste buds to a world of creamy, melt-in-your-mouth goodness. Savor the perfect blend of rich, velvety textures and the subtle sweetness of this traditional delicacy, crafted to perfection.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-jilabi",
+      "categoryId": "cat-desserts",
+      "name": "Jilabi",
+      "description": "These golden, syrup-soaked spirals of fried dough are the perfect treat for anyone with a sweet tooth. Crispy on the outside, soft on the inside, and soaked in a heavenly syrup, our Jilabi will transport your taste buds to a world of pure sweetness.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": false,
+      "is86": true,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "jalebi"
+      ]
+    },
+    {
+      "id": "item-dessert",
+      "categoryId": "cat-desserts",
+      "name": "Dessert",
+      "description": "Our exquisite dessert selection includes mouthwatering Caramel Pudding, succulent Gulab Jamun, creamy Rice Pudding, delectable Rasgulla, heavenly Baklava, and irresistible Jalebi. Don't miss out on our generously sized Jalebi for the whole family to savor!",
+      "sizes": [
+        {
+          "id": "sz-dessert-caramel-pudding",
+          "name": "Caramel pudding",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-gulab-jamun",
+          "name": "Gulab Jamun",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-rice-pudding",
+          "name": "Rice pudding",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-rash-malai",
+          "name": "Rash Malai",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-sweet-yogurt",
+          "name": "Sweet Yogurt",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-kheer-mohan",
+          "name": "kheer Mohan.",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-malai-sana-balusha",
+          "name": "malai sana balusha",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-shahi-jelabi",
+          "name": "Shahi Jelabi",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-rus-gulla",
+          "name": "Rus Gulla",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-mawa-balushai",
+          "name": "Mawa Balushai",
+          "priceCents": 499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-kacha-sana",
+          "name": "Kacha Sana",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-brown-cham-cham",
+          "name": "Brown Cham Cham",
+          "priceCents": 499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-kala-jamun",
+          "name": "Kala Jamun",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-shondesh",
+          "name": "Shondesh",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-rus-gulla-heart",
+          "name": "Rus Gulla Heart",
+          "priceCents": 1299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-brown-sumsum-heart",
+          "name": "brown sumsum heart",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-vogh-sagar",
+          "name": "Vogh Sagar",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-heart-sweet",
+          "name": "Heart Sweet",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-gajar-halwa-carrot",
+          "name": "Gajar halwa (carrot)",
+          "priceCents": 399,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-dessert-vogh-sagar-heart",
+          "name": "Vogh Sagar Heart",
+          "priceCents": 1499,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-dessert-white-cloud",
+          "name": "white cloud",
+          "priceCents": 499,
+          "available": false,
+          "is86": true
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-masala-chai",
+      "categoryId": "cat-drinks",
+      "name": "Masala Chai",
+      "description": "Indulge in the aromatic delight of our exquisite Masala Chai blend. Savor the rich blend of premium tea leaves infused with a harmonious mix of spices that dance on your palate. Our Masala Chai promises a warming and stimulating experience perfect for any time of day.",
+      "priceCents": 249,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "chai",
+        "masala tea"
+      ]
+    },
+    {
+      "id": "item-mint-lemonade",
+      "categoryId": "cat-drinks",
+      "name": "Mint Lemonade",
+      "description": "This refreshing blend of zesty lemons and cool mint leaves will tantalize your taste buds, revitalizing and energizing you. Quench your thirst with the perfect balance of tangy citrus and soothing mint in every sip. Experience the ultimate summer refreshment with Mint Lemonade!",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-coconut-juice",
+      "categoryId": "cat-drinks",
+      "name": "Coconut Juice",
+      "description": "Pure Refreshment: Experience the Taste of Paradise with Coconut Juice.",
+      "priceCents": 399,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-soda",
+      "categoryId": "cat-drinks",
+      "name": "Soda",
+      "description": "Perfect for any moment, our fizzy delight is sure to satisfy your cravings. Grab yours now",
+      "sizes": [
+        {
+          "id": "sz-soda-can-soda",
+          "name": "CAN Soda",
+          "priceCents": 149,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-soda-bottle-soda",
+          "name": "Bottle Soda",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-soda-gatorade",
+          "name": "Gatorade",
+          "priceCents": 299,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-soda-cocacola-500ml",
+          "name": "Cocacola 500ml",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "soft drink",
+        "pop"
+      ]
+    },
+    {
+      "id": "item-bottle-water",
+      "categoryId": "cat-drinks",
+      "name": "Bottle Water",
+      "description": "Hydrate on the Go and Stay Refreshed.",
+      "sizes": [
+        {
+          "id": "sz-bottle-water-deer-park-water-bottle",
+          "name": "Deer Park Water Bottle",
+          "priceCents": 99,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bottle-water-smart-water",
+          "name": "Smart water",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bottle-water-fiji-natural-artesian-water",
+          "name": "FIJI Natural Artesian Water",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bottle-water-perrier-carbonated-mineral-water",
+          "name": "Perrier Carbonated Mineral Water",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bottle-water-essentia-water",
+          "name": "Essentia Water",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-bottle-water-s-pelegrino-sparkling-natural-mineral-water",
+          "name": "S. PELEGRINO ,Sparkling Natural Mineral Water",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bottled water",
+        "water"
+      ]
+    },
+    {
+      "id": "item-lassi",
+      "categoryId": "cat-drinks",
+      "name": "Lassi",
+      "description": "Savor the rich and refreshing taste of our signature Lassi. Made with the finest ingredients and traditional recipes, our Lassi is the perfect blend of yogurt, spices, and sweetness. Whether you're looking for a cool and satisfying drink or a creamy accompaniment to your favorite meal, our Lassi is the ultimate choice.",
+      "sizes": [
+        {
+          "id": "sz-lassi-mango-lassi-16-oz",
+          "name": "Mango Lassi. 16 oz",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-mango-lassi-family-size",
+          "name": "Mango Lassi FAMILY SIZE",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-mint-lemonade-16-oz",
+          "name": "Mint lemonade 16 Oz",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-mint-lemomade-family-size",
+          "name": "Mint Lemomade Family Size",
+          "priceCents": 799,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-strawberry-lassi",
+          "name": "Strawberry lassi",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-masala-milk-tea",
+          "name": "MASALA MILK TEA",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-yogurt-lassi-sweet",
+          "name": "Yogurt Lassi Sweet.",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-yogurt-lassi-salt",
+          "name": "Yogurt Lassi Salt",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-coconut-juice",
+          "name": "Coconut juice",
+          "priceCents": 399,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-pure-leaf-sweet-tea",
+          "name": "Pure Leaf Sweet tea",
+          "priceCents": 299,
+          "available": true,
+          "is86": false
+        },
+        {
+          "id": "sz-lassi-jeerapani",
+          "name": "Jeerapani",
+          "priceCents": 399,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-lassi-starbucks-coffee-281-ml",
+          "name": "STARBUCKS Coffee 281 ML",
+          "priceCents": 399,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-lassi-tropicana-100-orange-juice",
+          "name": "Tropicana 100% Orange Juice",
+          "priceCents": 399,
+          "available": false,
+          "is86": true
+        },
+        {
+          "id": "sz-lassi-everfresh-pure-100-orange-juice",
+          "name": "Everfresh Pure 100% Orange Juice",
+          "priceCents": 399,
+          "available": false,
+          "is86": true
+        }
+      ],
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "mango lassi",
+        "yogurt drink"
+      ]
+    },
+    {
+      "id": "item-ras-gulla",
+      "categoryId": "cat-sweets",
+      "name": "Ras Gulla",
+      "description": "Fresh, bright, milky, and mild Queso fresco (a.k.a. “fresh cheese”, or “Homemade cottage cheese” “Chenna) balls gracefully cooked in boiling frothed lightly sweetened sugar syrup to become full bodied, more soft, moistened and juicy spherical spongy dessert balls. Mouthful feeling, full-flavoured, rich, mellow full-bodied and matured dessert most popular in Indian Sub-continent for over 5 centuries traditionally made by highly skilled Bengal sweet chefs.",
+      "priceCents": 1199,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "rasgulla"
+      ]
+    },
+    {
+      "id": "item-ras-malai",
+      "categoryId": "cat-sweets",
+      "name": "Ras Malai",
+      "description": "Ras Malai is a lightly sweetened softy dessert made out of sugary white cream small balls of cottage and ricotta cheese, bathed in clotted cream (malai) flavoured with cardamom, saffron and pistachio. This sweet is dearly cherished for its mild sweetness combined with serene creamy aromatic feel, just melt down in the mouth.",
+      "priceCents": 1499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-kacha-sana",
+      "categoryId": "cat-sweets",
+      "name": "Kacha Sana",
+      "description": "Kancha Sana is another top-notch addition in Sweet’s dessert table. Made out of fresh white cottage cheese with very little sugar, the Kancha Sana won the hearts of every sweet lover. Try a bite of this scrumptious delight and enjoy the marvellous texture of lightly sweetened relish in your mouth.",
+      "priceCents": 1499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": []
+    },
+    {
+      "id": "item-vogh-sagor",
+      "categoryId": "cat-sweets",
+      "name": "Vogh Sagor",
+      "description": "Vogh Sagar is a choice steak, made out of milky cream and semolina plunged in sugar syrup and sprinkled with homemade fresh ricotta cheese. Take one complete bite and experience absolute heavenly melting of this scrumptious sweetened delight in your mouth.",
+      "priceCents": 1499,
+      "modifierGroupIds": [],
+      "allergens": [],
+      "allergenText": "The restaurant's online menu does not provide allergen information for this item.",
+      "dietaryTags": [],
+      "available": true,
+      "is86": false,
+      "allowNotes": true,
+      "spokenNicknames": [
+        "bhog sagor"
+      ]
+    }
+  ]
+}

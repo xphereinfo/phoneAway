@@ -32,8 +32,9 @@ export function formatTimeSpoken(hhmm: string): string {
   const [hStr, mStr] = hhmm.split(":");
   const h24 = Number(hStr);
   const m = Number(mStr);
-  const period = h24 >= 12 ? "PM" : "AM";
-  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  const normalizedHour = h24 === 24 ? 0 : h24;
+  const period = normalizedHour >= 12 ? "PM" : "AM";
+  const h12 = normalizedHour % 12 === 0 ? 12 : normalizedHour % 12;
   if (m === 0) return `${h12} ${period}`;
   if (m < 10) return `${h12} oh ${m} ${period}`;
   return `${h12}:${String(m).padStart(2, "0")} ${period}`;
