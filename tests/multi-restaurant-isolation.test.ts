@@ -264,7 +264,7 @@ describe("multi-restaurant menu, order, and config isolation", () => {
       desiCfg.hours,
       null,
       desiCfg.timezone,
-      new Date("2026-12-30T04:30:00Z") // 23:30 ET Tuesday, Desi Wok pickup close 23:59
+      new Date("2026-12-30T04:30:00Z") // 23:30 ET Tuesday, Desi Wok close 24:00
     );
     expect(desiLate.isOpenNow).toBe(true);
 
