@@ -146,6 +146,26 @@ Review the returned JSON per model (`correctAnswers`, `totalQuestions`, `toolCal
 
 ---
 
+## Three-restaurant staging picker
+
+After this change lands, apply the add-only migration, publish all three menus, and map the existing staging Twilio number to the picker group. Do not invent a new phone number.
+
+```bash
+npx wrangler d1 migrations apply phoneaway-staging-db --remote
+npm run seed:staging -- --all
+npm run seed:staging -- --picker --twilio-number "+1XXXXXXXXXX"
+```
+
+`--all` writes each restaurant row from `data/restaurants.json` (hours, timezone, prep minutes) and publishes KV keys:
+
+- `11111111-1111-4111-8111-111111111111:menu:active` (Cedar & Spice Kitchen)
+- `33333333-3333-4333-8333-333333333333:menu:active` (Kabab Hut)
+- `44444444-4444-4444-8444-444444444444:menu:active` (Desi Wok)
+
+`--picker` inserts `picker_group` / `picker_option` rows and sets the existing staging `phone_number` to `routing_mode = 'picker'`. A different number can still be seeded without `--picker` to skip the menu and go straight to one restaurant.
+
+Do not set `transfer_e164` to the restaurants' public phone numbers.
+
 ## Later Steps (Not Needed for Initial Staging Deploy)
 
 - **Add Twilio number & transfer number (D2, D5):** Once Mahmudul supplies them, run:

@@ -1,6 +1,8 @@
+import type { CatalogSource } from "./adapters/catalog-source.js";
 import type { LlmAdapter } from "./adapters/llm.js";
 import type { MenuSourceAdapter } from "./adapters/menu-source.js";
-import type { TelephonyAdapter } from "./adapters/telephony.js";
+import { StoreCatalogSource } from "./adapters/store-catalog-source.js";
+import type { InboundCallWebhook, TelephonyAdapter } from "./adapters/telephony.js";
 import {
   ARCHITECTURE_CANDIDATE_MODELS,
   runBudgetGuardedWorkerBenchmark,
@@ -23,7 +25,14 @@ import {
   type AccessJwtVerifier,
 } from "./security/reviewer-access.js";
 import { mintStreamToken } from "./security/stream-token.js";
+import {
+  buildPickerHints,
+  buildPickerPrompt,
+  matchPickerInput,
+  pickerFallbackText,
+} from "./picker/restaurant-picker.js";
 import type { CallStore } from "./storage/call-store.js";
+import type { PhoneNumberMapping, PickerGroup, Restaurant } from "./types/domain.js";
 import { logStructured } from "./telemetry/metrics.js";
 import {
   renderOrderTicketHtml,
@@ -53,11 +62,157 @@ export interface WorkerRouterDeps {
   llm?: LlmAdapter;
   /** Optional MenuSourceAdapter for `POST /admin/benchmark`. */
   menuSource?: MenuSourceAdapter;
+  /** Swappable restaurant + menu catalog. Defaults to a CallStore wrapper. */
+  catalog?: CatalogSource;
   /** Route WebSocket upgrade to the per-call CallSession Durable Object. */
   forwardToCallSession: (callSid: string, request: Request) => Promise<Response>;
   nowMs?: () => number;
   /** Optional Cloudflare Access JWT verifier hook for offline tests. */
   verifyAccessJwt?: AccessJwtVerifier;
+}
+
+function catalogFromDeps(deps: WorkerRouterDeps): CatalogSource {
+  return deps.catalog ?? new StoreCatalogSource(deps.store, deps.menuSource);
+}
+
+function playRestaurantPicker(
+  deps: WorkerRouterDeps,
+  url: URL,
+  group: PickerGroup,
+  attempt: number,
+  invalidCount: number,
+  prefix?: string
+): Response {
+  const actionUrl =
+    `${url.origin}/webhooks/twilio/picker?attempt=${attempt}&invalid=${invalidCount}`;
+  return deps.telephony.gatherSpeechAndDtmf({
+    prompt: buildPickerPrompt(group, prefix),
+    actionUrl,
+    hints: buildPickerHints(group),
+    timeoutSeconds: 5,
+  });
+}
+
+async function pickerFallbackResponse(
+  deps: WorkerRouterDeps,
+  url: URL,
+  group: PickerGroup,
+  catalog: CatalogSource,
+  gatherAgain = false
+): Promise<Response> {
+  let transferE164: string | null = null;
+  for (const option of group.options) {
+    const restaurant = await catalog.getRestaurant(option.restaurantId);
+    if (restaurant?.transferE164) {
+      transferE164 = restaurant.transferE164;
+      break;
+    }
+  }
+
+  const message = pickerFallbackText(group, Boolean(transferE164));
+  if (gatherAgain) {
+    return deps.telephony.gatherSpeechAndDtmf({
+      prompt: message.replace(/ Goodbye\.$/, ""),
+      actionUrl: `${url.origin}/webhooks/twilio/picker?attempt=3&invalid=0`,
+      hints: buildPickerHints(group),
+    });
+  }
+  if (transferE164) {
+    return deps.telephony.transfer(transferE164, message);
+  }
+  return deps.telephony.sayAndHangup(message);
+}
+
+async function admitRestaurantCall(args: {
+  deps: WorkerRouterDeps;
+  url: URL;
+  inbound: InboundCallWebhook;
+  restaurant: Restaurant;
+  phoneNumber: PhoneNumberMapping;
+  nowMs: () => number;
+}): Promise<Response> {
+  const { deps, url, inbound, restaurant, phoneNumber, nowMs } = args;
+  const nowDate = new Date(nowMs());
+  const utcDate = nowDate.toISOString().slice(0, 10);
+
+  const usedToday = await deps.store.getDailyNeurons(restaurant.id, utcDate);
+  if (usedToday >= deps.config.dailyNeuronBudget) {
+    logStructured("warn", "budget.guard_triggered", {
+      restaurantId: restaurant.id,
+      provider_call_id: inbound.providerCallId,
+      neurons_used_today: usedToday,
+      daily_budget: deps.config.dailyNeuronBudget,
+    });
+
+    if (restaurant.transferE164) {
+      return deps.telephony.transfer(restaurant.transferE164, CACHED_LINES.quotaFallback);
+    }
+    return deps.telephony.sayAndHangup(CACHED_LINES.quotaFallbackNoTransfer);
+  }
+
+  const fromHash = await hashPhoneNumber(inbound.fromE164, restaurant.id, deps.callerHashSalt);
+  const fromMasked = maskPhoneNumber(inbound.fromE164);
+  const forwardedFromMasked = inbound.forwardedFromE164
+    ? maskPhoneNumber(inbound.forwardedFromE164)
+    : null;
+
+  const { call } = await deps.store.upsertCallStart({
+    id: crypto.randomUUID(),
+    restaurantId: restaurant.id,
+    phoneNumberId: phoneNumber.id,
+    provider: inbound.provider,
+    providerCallId: inbound.providerCallId,
+    fromHash,
+    fromMasked,
+    forwardedFromMasked,
+    startedAt: nowDate.toISOString(),
+    answeredAt: nowDate.toISOString(),
+    endedAt: null,
+    durationS: null,
+    outcome: null,
+    transferReason: null,
+    menuSnapshotId: null,
+    sttModel: deps.config.sttModel,
+    llmModel: deps.config.llmModel,
+    ttsModel: deps.config.ttsModel,
+    voice: deps.config.ttsVoice,
+    configVersion: deps.config.configVersion,
+    latencyP50Ms: null,
+    latencyP95Ms: null,
+    bargeIns: 0,
+    falseBargeIns: 0,
+    neuronsUsed: 0,
+    estCostMicrousd: 0,
+    recordingR2Key: null,
+    retentionUntil: computeRetentionUntil(nowDate, deps.config.retentionDays),
+    evalConsent: false,
+    createdAt: nowDate.toISOString(),
+  });
+
+  const token = await mintStreamToken(
+    inbound.providerCallId,
+    call.restaurantId,
+    deps.streamTokenSecret,
+    60,
+    nowMs()
+  );
+
+  const wsProtocol = url.protocol === "http:" ? "ws:" : "wss:";
+  const streamUrl = `${wsProtocol}//${url.host}/call/${encodeURIComponent(inbound.providerCallId)}`;
+  const actionUrl = `${url.origin}/webhooks/twilio/action`;
+
+  logStructured("info", "webhook.voice_answered", {
+    restaurantId: call.restaurantId,
+    callId: call.id,
+    provider_call_id: inbound.providerCallId,
+    from_masked: fromMasked,
+  });
+
+  return deps.telephony.answerWithStream(streamUrl, actionUrl, {
+    callId: call.id,
+    restaurantId: call.restaurantId,
+    t: token,
+  });
 }
 
 function twilioWebhookAuthFailure(
@@ -126,99 +281,125 @@ export async function handleWorkerFetch(
       return new Response("Missing CallSid or To", { status: 400 });
     }
 
-    // Step 2: Identify restaurant strictly by `To` (never `ForwardedFrom`, never default restaurant)
-    const lookup = await deps.store.lookupRestaurantByNumber(inbound.toE164);
-    if (!lookup || lookup.restaurant.status === "paused" || lookup.restaurant.status === "offboarded") {
+    // Step 2: Identify routing strictly by `To` (never `ForwardedFrom`, never default restaurant).
+    // Direct numbers skip the picker. Picker numbers play Gather first and do not load a menu yet.
+    const catalog = catalogFromDeps(deps);
+    const route = await catalog.lookupInboundRoute(inbound.toE164);
+    if (!route) {
       return deps.telephony.sayAndHangup(CACHED_LINES.unknownNumber);
     }
 
-    const { restaurant, phoneNumber } = lookup;
-    const nowDate = new Date(nowMs());
-    const utcDate = nowDate.toISOString().slice(0, 10);
-
-    // Step 3: Guard daily Workers AI neuron budget before admitting a new call (Section 10 & 14.4)
-    const usedToday = await deps.store.getDailyNeurons(restaurant.id, utcDate);
-    if (usedToday >= deps.config.dailyNeuronBudget) {
-      logStructured("warn", "budget.guard_triggered", {
-        restaurantId: restaurant.id,
+    if (route.routingMode === "picker") {
+      logStructured("info", "webhook.voice_picker", {
+        restaurantId: "picker",
+        pickerGroupId: route.pickerGroup.id,
         provider_call_id: inbound.providerCallId,
-        neurons_used_today: usedToday,
-        daily_budget: deps.config.dailyNeuronBudget,
+        option_count: route.pickerGroup.options.length,
       });
-
-      if (restaurant.transferE164) {
-        return deps.telephony.transfer(restaurant.transferE164, CACHED_LINES.quotaFallback);
-      }
-      return deps.telephony.sayAndHangup(CACHED_LINES.quotaFallbackNoTransfer);
+      return playRestaurantPicker(deps, url, route.pickerGroup, 1, 0);
     }
 
-    // Idempotent call record creation by providerCallId (handles Twilio webhook retry, Section 10)
-    const fromHash = await hashPhoneNumber(inbound.fromE164, restaurant.id, deps.callerHashSalt);
-    const fromMasked = maskPhoneNumber(inbound.fromE164);
-    const forwardedFromMasked = inbound.forwardedFromE164
-      ? maskPhoneNumber(inbound.forwardedFromE164)
-      : null;
+    if (route.restaurant.status === "paused" || route.restaurant.status === "offboarded") {
+      return deps.telephony.sayAndHangup(CACHED_LINES.unknownNumber);
+    }
 
-    const { call } = await deps.store.upsertCallStart({
-      id: crypto.randomUUID(),
-      restaurantId: restaurant.id,
-      phoneNumberId: phoneNumber.id,
-      provider: inbound.provider,
-      providerCallId: inbound.providerCallId,
-      fromHash,
-      fromMasked,
-      forwardedFromMasked,
-      startedAt: nowDate.toISOString(),
-      answeredAt: nowDate.toISOString(),
-      endedAt: null,
-      durationS: null,
-      outcome: null,
-      transferReason: null,
-      menuSnapshotId: null,
-      sttModel: deps.config.sttModel,
-      llmModel: deps.config.llmModel,
-      ttsModel: deps.config.ttsModel,
-      voice: deps.config.ttsVoice,
-      configVersion: deps.config.configVersion,
-      latencyP50Ms: null,
-      latencyP95Ms: null,
-      bargeIns: 0,
-      falseBargeIns: 0,
-      neuronsUsed: 0,
-      estCostMicrousd: 0,
-      recordingR2Key: null,
-      retentionUntil: computeRetentionUntil(nowDate, deps.config.retentionDays),
-      evalConsent: false,
-      createdAt: nowDate.toISOString(),
+    return admitRestaurantCall({
+      deps,
+      url,
+      inbound,
+      restaurant: route.restaurant,
+      phoneNumber: route.phoneNumber,
+      nowMs,
     });
+  }
 
-    // Step 4: Mint single-use 60 s token bound to CallSid + restaurantId.
-    // Twilio Media Streams strips query strings from <Stream url>, so pass `t` as a <Parameter>
-    // (delivered in the WebSocket `start` event's `customParameters.t` and verified by CallSession).
-    const token = await mintStreamToken(
-      inbound.providerCallId,
-      restaurant.id,
-      deps.streamTokenSecret,
-      60,
-      nowMs()
+  // Picker Gather result: DTMF digit or spoken number/name, then start the chosen restaurant.
+  if (request.method === "POST" && url.pathname === "/webhooks/twilio/picker") {
+    const inbound = await deps.telephony.parseInbound(request);
+    const pickerAuthFailure = twilioWebhookAuthFailure(deps);
+    if (pickerAuthFailure) return pickerAuthFailure;
+    if (deps.twilioAuthToken) {
+      const validSig = await deps.telephony.verify(
+        request,
+        inbound.rawParams,
+        deps.twilioAuthToken
+      );
+      if (!validSig) {
+        return new Response("Invalid Twilio signature", { status: 403 });
+      }
+    }
+
+    if (!inbound.providerCallId || !inbound.toE164) {
+      return new Response("Missing CallSid or To", { status: 400 });
+    }
+
+    const catalog = catalogFromDeps(deps);
+    const route = await catalog.lookupInboundRoute(inbound.toE164);
+    if (!route || route.routingMode !== "picker") {
+      return deps.telephony.sayAndHangup(CACHED_LINES.unknownNumber);
+    }
+
+    const attempt = Math.max(1, Number(url.searchParams.get("attempt") ?? "1") || 1);
+    const invalidCount = Math.max(0, Number(url.searchParams.get("invalid") ?? "0") || 0);
+    const match = matchPickerInput(
+      route.pickerGroup,
+      inbound.rawParams["Digits"],
+      inbound.rawParams["SpeechResult"]
     );
 
-    const wsProtocol = url.protocol === "http:" ? "ws:" : "wss:";
-    const streamUrl = `${wsProtocol}//${url.host}/call/${encodeURIComponent(inbound.providerCallId)}`;
-    const actionUrl = `${url.origin}/webhooks/twilio/action`;
+    if (match.kind === "matched") {
+      const restaurant = await catalog.getRestaurant(match.option.restaurantId);
+      if (!restaurant || restaurant.status === "paused" || restaurant.status === "offboarded") {
+        return playRestaurantPicker(
+          deps,
+          url,
+          route.pickerGroup,
+          attempt,
+          invalidCount + 1,
+          "That restaurant is not available right now."
+        );
+      }
+      return admitRestaurantCall({
+        deps,
+        url,
+        inbound,
+        restaurant,
+        phoneNumber: route.phoneNumber,
+        nowMs,
+      });
+    }
 
-    logStructured("info", "webhook.voice_answered", {
-      restaurantId: restaurant.id,
-      callId: call.id,
-      provider_call_id: inbound.providerCallId,
-      from_masked: fromMasked,
-    });
+    if (attempt >= 3) {
+      return pickerFallbackResponse(deps, url, route.pickerGroup, catalog, false);
+    }
 
-    return deps.telephony.answerWithStream(streamUrl, actionUrl, {
-      callId: call.id,
-      restaurantId: restaurant.id,
-      t: token,
-    });
+    if (match.kind === "invalid") {
+      if (invalidCount >= 2) {
+        return pickerFallbackResponse(deps, url, route.pickerGroup, catalog, false);
+      }
+      return playRestaurantPicker(
+        deps,
+        url,
+        route.pickerGroup,
+        attempt,
+        invalidCount + 1,
+        "Sorry, I didn't catch that."
+      );
+    }
+
+    // No input: repeat once, then a helpful fallback instead of a silent hangup.
+    if (attempt < 2) {
+      return playRestaurantPicker(
+        deps,
+        url,
+        route.pickerGroup,
+        attempt + 1,
+        invalidCount,
+        "I didn't get a selection."
+      );
+    }
+
+    return pickerFallbackResponse(deps, url, route.pickerGroup, catalog, true);
   }
 
   // WebSocket upgrade route: GET /call/:callSid (no query token; Twilio strips <Stream> query strings).
@@ -270,7 +451,7 @@ export async function handleWorkerFetch(
       : null;
 
     if (call && call.outcome === "transfer") {
-      const restaurant = await deps.store.getRestaurantById(call.restaurantId);
+      const restaurant = await catalogFromDeps(deps).getRestaurant(call.restaurantId);
       if (restaurant?.transferE164) {
         return deps.telephony.transfer(restaurant.transferE164);
       }
@@ -461,7 +642,7 @@ export async function handleWorkerFetch(
     if (!restaurantId) {
       return new Response("restaurantId query parameter is required", { status: 400 });
     }
-    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    const restaurant = await catalogFromDeps(deps).getRestaurant(restaurantId);
     if (!restaurant) {
       return new Response("Restaurant not found", { status: 404 });
     }
@@ -492,7 +673,7 @@ export async function handleWorkerFetch(
       return new Response("orderId and restaurantId are required", { status: 400 });
     }
 
-    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    const restaurant = await catalogFromDeps(deps).getRestaurant(restaurantId);
     if (!restaurant) {
       return new Response("Restaurant not found", { status: 404 });
     }
@@ -799,7 +980,8 @@ export async function handleWorkerFetch(
         ? body.restaurantId.trim()
         : DEFAULT_TEST_RESTAURANT_ID;
 
-    const restaurant = await deps.store.getRestaurantById(restaurantId);
+    const catalog = catalogFromDeps(deps);
+    const restaurant = await catalog.getRestaurant(restaurantId);
     if (!restaurant) {
       return Response.json(
         { error: "restaurant_not_found", restaurantId },
@@ -807,7 +989,7 @@ export async function handleWorkerFetch(
       );
     }
 
-    const activeMenu = await deps.menuSource.activeSnapshot(restaurantId);
+    const activeMenu = await catalog.getActiveMenu(restaurantId);
     if (!activeMenu) {
       return Response.json(
         {

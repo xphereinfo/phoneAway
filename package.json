@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "validate:menu": "tsx scripts/validate-menu.ts data/menus/test-restaurant-menu.v1.json",
+    "validate:menu": "tsx scripts/validate-menu.ts --all",
     "seed:local": "tsx scripts/seed-staging.ts --local",
     "seed:staging": "tsx scripts/seed-staging.ts --remote",
     "provision:staging": "tsx scripts/provision-staging.ts",

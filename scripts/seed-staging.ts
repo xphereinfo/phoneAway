@@ -3,14 +3,23 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildStagingSeedPlan } from "../src/menu/loader.js";
+import {
+  buildPickerNumberSql,
+  buildPickerSeedSql,
+  findRestaurantConfig,
+  loadRestaurantCatalogConfig,
+} from "../src/menu/restaurant-config.js";
+import type { MenuSnapshotV1 } from "../src/types/menu.js";
 
 /**
- * Admin script that validates the test `menu.v1` snapshot and loads it into D1, R2, and KV
+ * Admin script that validates `menu.v1` snapshots and loads them into D1, R2, and KV
  * (Section 11.1). Supports:
  *   --local        Seed local Wrangler D1/R2/KV state (default)
  *   --remote       Seed remote staging D1/R2/KV on the existing XphereInfo Cloudflare account
  *   --dry-run      Validate and print the seed plan without executing Wrangler commands
  *   --menu <path>  Path to menu.v1 JSON (default data/menus/test-restaurant-menu.v1.json)
+ *   --all          Seed every restaurant in data/restaurants.json
+ *   --picker       Map --twilio-number to the staging picker group instead of one restaurant
  *   --transfer-e164 <+1...>  Optional test transfer phone number (D5)
  *   --twilio-number <+1...>  Optional upgraded Twilio test number (D2)
  *   --twilio-sid <PN...>     Optional Twilio IncomingPhoneNumber SID
@@ -26,35 +35,47 @@ function runWrangler(wranglerArgs: string[]): void {
   execFileSync("npx", ["wrangler", ...wranglerArgs], { stdio: "inherit" });
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const isRemote = args.includes("--remote");
-  const isDryRun = args.includes("--dry-run");
-  const withR2 = args.includes("--with-r2");
-  const menuArg = getArg(args, "--menu") ?? "data/menus/test-restaurant-menu.v1.json";
-  const transferE164 = getArg(args, "--transfer-e164") ?? null;
-  const twilioNumberE164 = getArg(args, "--twilio-number") ?? null;
-  const twilioNumberSid = getArg(args, "--twilio-sid") ?? null;
-  const validatedBy = getArg(args, "--validated-by") ?? "staging-seed-cli";
-
-  const raw = await readFile(resolve(process.cwd(), menuArg), "utf8");
+async function seedOneMenu(options: {
+  menuPath: string;
+  validatedBy: string;
+  transferE164: string | null;
+  twilioNumberE164: string | null;
+  twilioNumberSid: string | null;
+  isRemote: boolean;
+  isDryRun: boolean;
+  withR2: boolean;
+}): Promise<void> {
+  const raw = await readFile(resolve(process.cwd(), options.menuPath), "utf8");
   const parsed: unknown = JSON.parse(raw);
+  const menu = parsed as MenuSnapshotV1;
+  const catalog = await loadRestaurantCatalogConfig();
+  const restaurantConfig = findRestaurantConfig(catalog, menu.restaurantId);
 
   const plan = await buildStagingSeedPlan({
     menu: parsed,
-    validatedBy,
-    transferE164,
-    twilioNumberE164,
-    twilioNumberSid,
+    validatedBy: options.validatedBy,
+    transferE164: options.transferE164,
+    twilioNumberE164: options.twilioNumberE164,
+    twilioNumberSid: options.twilioNumberSid,
+    timezone: restaurantConfig?.timezone,
+    prepMinutes: restaurantConfig?.prepMinutes,
+    maxOrderCents: restaurantConfig?.maxOrderCents,
+    hours: restaurantConfig?.hours,
+    restaurantName: restaurantConfig?.name,
   });
 
   console.log(
-    `Validated ${menuArg}: ${plan.itemCount} items, version v${plan.kvMenuValue.menu.version}, checksum ${plan.checksum.slice(0, 12)}...`
+    `Validated ${options.menuPath}: ${plan.itemCount} items, version v${plan.kvMenuValue.menu.version}, checksum ${plan.checksum.slice(0, 12)}...`
   );
+  if (restaurantConfig) {
+    console.log(
+      `Using config hours for ${restaurantConfig.name} (${restaurantConfig.timezone}, prep ${restaurantConfig.prepMinutes} min).`
+    );
+  }
 
-  if (isDryRun) {
+  if (options.isDryRun) {
     console.log("\n--- DRY RUN: D1 SQL ---\n" + plan.d1Sql);
-    if (withR2) {
+    if (options.withR2) {
       console.log(`\n--- DRY RUN: R2 key ---\n${plan.r2Key}`);
     } else {
       console.log("\n--- DRY RUN: R2 skipped (pass --with-r2 once R2 is enabled on the account) ---");
@@ -63,7 +84,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const targetFlag = isRemote ? "--remote" : "--local";
+  const targetFlag = options.isRemote ? "--remote" : "--local";
   const workDir = await mkdtemp(join(tmpdir(), "phoneaway-seed-"));
 
   try {
@@ -75,11 +96,9 @@ async function main(): Promise<void> {
     await writeFile(menuJsonPath, JSON.stringify(plan.kvMenuValue.menu, null, 2), "utf8");
     await writeFile(kvMenuPath, JSON.stringify(plan.kvMenuValue), "utf8");
 
-    // 1. Apply D1 seed SQL
     runWrangler(["d1", "execute", "phoneaway-staging-db", targetFlag, "--file", sqlPath]);
 
-    // 2. Upload versioned menu snapshot to R2 only when R2 is enabled (--with-r2)
-    if (withR2) {
+    if (options.withR2) {
       runWrangler([
         "r2",
         "object",
@@ -95,7 +114,6 @@ async function main(): Promise<void> {
       console.log("Skipping R2 upload (R2 not enabled yet; pass --with-r2 once bound).");
     }
 
-    // 3. Point restaurant's active menu snapshot in KV
     runWrangler([
       "kv",
       "key",
@@ -108,7 +126,6 @@ async function main(): Promise<void> {
       kvMenuPath,
     ]);
 
-    // 4. Cache number-to-restaurant mapping in KV only if a real Twilio number was provided
     if (plan.kvNumberKey && plan.kvNumberValue) {
       const kvNumPath = join(workDir, "kv-number.json");
       await writeFile(kvNumPath, JSON.stringify(plan.kvNumberValue), "utf8");
@@ -125,9 +142,105 @@ async function main(): Promise<void> {
       ]);
     }
 
-    console.log(`Staging seed complete (${isRemote ? "remote" : "local"}).`);
+    console.log(`Staging seed complete for ${plan.restaurant.name} (${options.isRemote ? "remote" : "local"}).`);
   } finally {
     await rm(workDir, { recursive: true, force: true });
+  }
+}
+
+async function seedPicker(options: {
+  twilioNumberE164: string;
+  twilioNumberSid: string | null;
+  isRemote: boolean;
+  isDryRun: boolean;
+}): Promise<void> {
+  const catalog = await loadRestaurantCatalogConfig();
+  const group = catalog.pickerGroups[0];
+  if (!group) throw new Error("data/restaurants.json has no pickerGroups");
+  const anchor = catalog.restaurants[0];
+  if (!anchor) throw new Error("data/restaurants.json has no restaurants");
+
+  const nowIso = new Date().toISOString();
+  const sql = [
+    buildPickerSeedSql(catalog, nowIso, group.id),
+    "",
+    buildPickerNumberSql({
+      phoneNumberId: "22222222-2222-4222-8222-222222222222",
+      anchorRestaurantId: anchor.restaurantId,
+      pickerGroupId: group.id,
+      e164: options.twilioNumberE164,
+      providerSid: options.twilioNumberSid,
+      nowIso,
+    }),
+  ].join("\n");
+
+  if (options.isDryRun) {
+    console.log("\n--- DRY RUN: picker SQL ---\n" + sql);
+    return;
+  }
+
+  const targetFlag = options.isRemote ? "--remote" : "--local";
+  const workDir = await mkdtemp(join(tmpdir(), "phoneaway-picker-seed-"));
+  try {
+    const sqlPath = join(workDir, "picker-seed.sql");
+    await writeFile(sqlPath, sql, "utf8");
+    runWrangler(["d1", "execute", "phoneaway-staging-db", targetFlag, "--file", sqlPath]);
+    console.log(`Picker mapping seeded for ${options.twilioNumberE164} (${options.isRemote ? "remote" : "local"}).`);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const isRemote = args.includes("--remote");
+  const isDryRun = args.includes("--dry-run");
+  const withR2 = args.includes("--with-r2");
+  const seedAll = args.includes("--all");
+  const seedPickerFlag = args.includes("--picker");
+  const menuArg = getArg(args, "--menu") ?? "data/menus/test-restaurant-menu.v1.json";
+  const transferE164 = getArg(args, "--transfer-e164") ?? null;
+  const twilioNumberE164 = getArg(args, "--twilio-number") ?? null;
+  const twilioNumberSid = getArg(args, "--twilio-sid") ?? null;
+  const validatedBy = getArg(args, "--validated-by") ?? "staging-seed-cli";
+
+  if (seedAll) {
+    const catalog = await loadRestaurantCatalogConfig();
+    for (const restaurant of catalog.restaurants) {
+      await seedOneMenu({
+        menuPath: restaurant.menuFile,
+        validatedBy,
+        transferE164,
+        twilioNumberE164: seedPickerFlag ? null : twilioNumberE164,
+        twilioNumberSid,
+        isRemote,
+        isDryRun,
+        withR2,
+      });
+    }
+  } else {
+    await seedOneMenu({
+      menuPath: menuArg,
+      validatedBy,
+      transferE164,
+      twilioNumberE164: seedPickerFlag ? null : twilioNumberE164,
+      twilioNumberSid,
+      isRemote,
+      isDryRun,
+      withR2,
+    });
+  }
+
+  if (seedPickerFlag) {
+    if (!twilioNumberE164) {
+      throw new Error("--picker requires --twilio-number <+1...>");
+    }
+    await seedPicker({
+      twilioNumberE164,
+      twilioNumberSid,
+      isRemote,
+      isDryRun,
+    });
   }
 }
 

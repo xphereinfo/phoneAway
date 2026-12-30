@@ -1,5 +1,6 @@
 import { FluxSttAdapter, type WorkersAiRunner } from "../adapters/flux-stt.js";
 import { createConfiguredTtsAdapter } from "../adapters/tts-router.js";
+import { D1KvCatalogSource } from "../adapters/kv-catalog-source.js";
 import { KvD1MenuSourceAdapter } from "../adapters/kv-menu-source.js";
 import { TicketOrderSinkAdapter } from "../adapters/ticket-order-sink.js";
 import { TwilioTelephonyAdapter } from "../adapters/twilio-telephony.js";
@@ -57,7 +58,9 @@ export class CallSession implements DurableObject {
     }
 
     const store = new D1KvCallStore(this.env.DB, this.env.KV, this.env.R2);
-    const restaurant = await store.getRestaurantById(restaurantId);
+    const menuSource = new KvD1MenuSourceAdapter(this.env.KV, this.env.DB, this.env.R2);
+    const catalog = new D1KvCatalogSource(this.env.DB, this.env.KV, store, menuSource);
+    const restaurant = await catalog.getRestaurant(restaurantId);
     if (!restaurant) {
       return new Response("Unknown restaurant", { status: 404 });
     }
@@ -89,7 +92,8 @@ export class CallSession implements DurableObject {
         stt: new FluxSttAdapter(aiRunner),
         llm: createConfiguredLlmAdapter(this.env, aiRunner),
         tts: createConfiguredTtsAdapter(this.env, aiRunner),
-        menuSource: new KvD1MenuSourceAdapter(this.env.KV, this.env.DB, this.env.R2),
+        menuSource,
+        catalog,
         store,
         config,
         streamTokenSecret: this.env.STREAM_TOKEN_SECRET ?? "",

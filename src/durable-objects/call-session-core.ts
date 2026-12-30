@@ -1,4 +1,5 @@
 import type { LlmAdapter, LlmMessage, LlmResponse, LlmToolCall } from "../adapters/llm.js";
+import type { CatalogSource } from "../adapters/catalog-source.js";
 import type { ActiveMenuSnapshot, MenuSourceAdapter } from "../adapters/menu-source.js";
 import type { OrderSinkAdapter } from "../adapters/order-sink.js";
 import type { SttAdapter, SttEvent, SttSession } from "../adapters/stt.js";
@@ -72,6 +73,7 @@ export interface CallSessionDeps {
   llm: LlmAdapter;
   tts: TtsAdapter;
   menuSource: MenuSourceAdapter;
+  catalog?: CatalogSource;
   store: CallStore;
   config: RuntimeConfig;
   /** Worker secret STREAM_TOKEN_SECRET used to verify `start.customParameters.t` (fail-closed). */
@@ -1458,7 +1460,9 @@ export class CallSessionCore {
     try {
       const greetingPromise = this.playGreeting();
       const menuAndFluxPromise = (async () => {
-        this.activeMenu = await this.deps.menuSource.activeSnapshot(restaurant.id);
+        this.activeMenu = this.deps.catalog
+          ? await this.deps.catalog.getActiveMenu(restaurant.id)
+          : await this.deps.menuSource.activeSnapshot(restaurant.id);
         this.fluxKeyterms = this.activeMenu ? buildFluxKeyterms(this.activeMenu.menu) : [];
 
         if (this.activeMenu) {

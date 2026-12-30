@@ -6,6 +6,7 @@
 export type RestaurantStatus = "test" | "active" | "paused" | "offboarded";
 export type TelephonyProvider = "twilio" | "telnyx" | "sip";
 export type PhoneNumberMode = "test" | "forwarded" | "ported" | "native";
+export type PhoneRoutingMode = "direct" | "picker";
 export type CallOutcome = "order" | "question" | "transfer" | "abandoned" | "error" | "closed";
 export type OrderStatus = "draft" | "confirmed" | "cancelled" | "submitted" | "failed";
 
@@ -48,6 +49,24 @@ export interface PhoneNumberMapping {
   publishedE164: string | null;
   activeFrom: string;
   activeTo: string | null;
+  routingMode?: PhoneRoutingMode;
+  pickerGroupId?: string | null;
+}
+
+export interface PickerOption {
+  id: string;
+  pickerGroupId: string;
+  restaurantId: string;
+  digit: string;
+  spokenName: string;
+  aliases: string[];
+  sortOrder: number;
+}
+
+export interface PickerGroup {
+  id: string;
+  name: string;
+  options: PickerOption[];
 }
 
 export interface CallTurnRecord {

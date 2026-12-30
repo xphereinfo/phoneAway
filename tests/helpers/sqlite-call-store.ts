@@ -129,7 +129,8 @@ export class SqliteCallStore implements CallStore {
            p.id AS pn_id, p.e164 AS pn_e164, p.provider AS pn_provider,
            p.provider_sid AS pn_provider_sid, p.mode AS pn_mode,
            p.published_e164 AS pn_published_e164, p.active_from AS pn_active_from,
-           p.active_to AS pn_active_to
+           p.active_to AS pn_active_to, p.routing_mode AS pn_routing_mode,
+           p.picker_group_id AS pn_picker_group_id
          FROM phone_number p
          INNER JOIN restaurant r ON r.id = p.restaurant_id
          WHERE p.e164 = ? AND p.active_to IS NULL
@@ -138,6 +139,7 @@ export class SqliteCallStore implements CallStore {
       .get(e164) as Record<string, unknown> | undefined;
 
     if (!row) return null;
+    if (row["pn_routing_mode"] === "picker") return null;
 
     return {
       restaurant: {
@@ -167,6 +169,8 @@ export class SqliteCallStore implements CallStore {
         publishedE164: (row["pn_published_e164"] as string | null) ?? null,
         activeFrom: String(row["pn_active_from"]),
         activeTo: (row["pn_active_to"] as string | null) ?? null,
+        routingMode: "direct",
+        pickerGroupId: (row["pn_picker_group_id"] as string | null) ?? null,
       },
     };
   }

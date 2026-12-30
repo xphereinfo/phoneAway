@@ -65,6 +65,17 @@ export interface TelephonyAdapter {
   /** Return provider response that speaks a short message and hangs up (unknown number, etc.). */
   sayAndHangup(message: string): Response;
 
+  /**
+   * Return provider response that plays `prompt` and collects DTMF + speech.
+   * `bargeIn` lets the caller press a key while the prompt is still playing.
+   */
+  gatherSpeechAndDtmf(options: {
+    prompt: string;
+    actionUrl: string;
+    hints?: string;
+    timeoutSeconds?: number;
+  }): Response;
+
   /** Return provider response that transfers the caller to `toE164`. */
   transfer(toE164: string, announcement?: string): Response;
 
