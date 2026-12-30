@@ -218,6 +218,16 @@ async function createCallHarness(opts: {
   };
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error("Timed out waiting for the blocked LLM turn or filler line");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
   it("Fix 1: parses each tool call once when Workers AI populates both choices[0].message.tool_calls and top-level tool_calls", async () => {
     const aiRequests: Array<Record<string, unknown>> = [];
@@ -684,9 +694,16 @@ describe("Dec 10 live test call fixes (Fixes 1–6)", () => {
     expect(await h1.core.checkSilenceTimeout()).toBe("none");
 
     // 2. Caller finishes turn -> filler plays after 25ms -> then LLM finishes and queues read-back in ONE TTS call!
+    // The filler timer starts only after the turn begins, so wait until the LLM is blocked and
+    // "One moment." has actually been spoken. A fixed 45 ms sleep can release the model first,
+    // which cancels the filler and leaves only the read-back.
     const speaksBeforeTurn = h1.spokenCalls.length;
     h1.say("Small margherita pizza for Mahmudul.");
-    await new Promise((r) => setTimeout(r, 45)); // lets filler fire
+    await waitUntil(
+      () =>
+        typeof releaseLlm === "function" &&
+        h1.spokenCalls.slice(speaksBeforeTurn).some((call) => call.text === "One moment.")
+    );
     releaseLlm();
     await h1.core.flushPendingTurns();
 
